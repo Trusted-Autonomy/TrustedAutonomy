@@ -78,7 +78,7 @@ impl TokenScope {
 }
 
 /// One entry in `daemon-tokens.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TokenRecord {
     /// Plaintext secret. Only present on legacy entries, and in memory on the
     /// record returned by a fresh mint; never serialized for digest entries.
@@ -97,6 +97,29 @@ pub struct TokenRecord {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<DateTime<Utc>>,
+}
+
+// Hand-written so a `{:?}` of a legacy entry never prints its plaintext secret.
+impl std::fmt::Debug for TokenRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenRecord")
+            .field(
+                "token",
+                &if self.token.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("digest", &self.digest)
+            .field("id", &self.id)
+            .field("scope", &self.scope)
+            .field("created_at", &self.created_at)
+            .field("label", &self.label)
+            .field("expires_at", &self.expires_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
 }
 
 /// Lowercase SHA-256 hex of a secret.
@@ -331,5 +354,12 @@ mod tests {
             TokenScope::parse_mintable("Relay").unwrap(),
             TokenScope::Relay
         );
+    }
+
+    #[test]
+    fn debug_output_does_not_contain_a_legacy_plaintext_secret() {
+        let json = r#"[{"token":"ta_legacy_secret","scope":"write","created_at":"2026-01-01T00:00:00Z","label":null}]"#;
+        let recs: Vec<TokenRecord> = serde_json::from_str(json).unwrap();
+        assert!(!format!("{:?}", recs[0]).contains("ta_legacy_secret"));
     }
 }
