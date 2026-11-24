@@ -285,16 +285,18 @@ impl SourceSnapshot {
                     continue;
                 }
 
-                let abs_path = entry.path();
-                if abs_path.is_dir() {
-                    pending.push(rel_path);
-                } else {
-                    let snapshot = if lazy && !crate::shared_files::is_shared_file(&rel_path_str) {
-                        FileSnapshot::capture_metadata(root, &rel_path_str)?
-                    } else {
-                        FileSnapshot::capture(root, &rel_path_str)?
-                    };
-                    files.insert(rel_path_str, snapshot);
+                match entry_kind(&entry) {
+                    EntryKind::Dir => pending.push(rel_path),
+                    EntryKind::Skip => {}
+                    EntryKind::File => {
+                        let snapshot =
+                            if lazy && !crate::shared_files::is_shared_file(&rel_path_str) {
+                                FileSnapshot::capture_metadata(root, &rel_path_str)?
+                            } else {
+                                FileSnapshot::capture(root, &rel_path_str)?
+                            };
+                        files.insert(rel_path_str, snapshot);
+                    }
                 }
             }
         }
@@ -375,11 +377,12 @@ impl SourceSnapshot {
                     continue;
                 }
 
-                let abs_path = entry.path();
-                if abs_path.is_dir() {
-                    pending.push(rel_path);
-                } else {
-                    current_files.insert(rel_path_str, ());
+                match entry_kind(&entry) {
+                    EntryKind::Dir => pending.push(rel_path),
+                    EntryKind::Skip => {}
+                    EntryKind::File => {
+                        current_files.insert(rel_path_str, ());
+                    }
                 }
             }
         }
@@ -413,6 +416,28 @@ impl SourceSnapshot {
     /// Count the number of files in the snapshot.
     pub fn file_count(&self) -> usize {
         self.files.len()
+    }
+}
+
+/// How the snapshot walkers treat one directory entry.
+enum EntryKind {
+    /// A real directory: descend into it.
+    Dir,
+    /// A regular file, or a symlink that resolves to a file: record it.
+    File,
+    /// A symlink to a directory (not followed, so the walk stays inside the
+    /// tree and cannot loop) or a dangling symlink.
+    Skip,
+}
+
+fn entry_kind(entry: &fs::DirEntry) -> EntryKind {
+    match entry.file_type() {
+        Ok(t) if t.is_dir() => EntryKind::Dir,
+        Ok(t) if t.is_symlink() => match fs::metadata(entry.path()) {
+            Ok(target) if target.is_file() => EntryKind::File,
+            _ => EntryKind::Skip,
+        },
+        _ => EntryKind::File,
     }
 }
 
@@ -738,5 +763,51 @@ mod tests {
         let json = serde_json::to_value(&lazy).unwrap();
         let back: SourceSnapshot = serde_json::from_value(json).unwrap();
         assert!(back.files["a.txt"].matches_file(&dir.path().join("a.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_does_not_descend_into_symlinked_directories() {
+        let outside = TempDir::new().unwrap();
+        create_test_file(
+            outside.path(),
+            "elsewhere/data.txt",
+            "not part of the project",
+        );
+
+        let project = TempDir::new().unwrap();
+        create_test_file(project.path(), "src/main.rs", "fn main() {}");
+        std::os::unix::fs::symlink(
+            outside.path().join("elsewhere"),
+            project.path().join("linked"),
+        )
+        .unwrap();
+
+        for snapshot in [
+            SourceSnapshot::capture(project.path(), |_| false).unwrap(),
+            SourceSnapshot::capture_lazy(project.path(), |_| false).unwrap(),
+        ] {
+            let mut paths: Vec<&String> = snapshot.files.keys().collect();
+            paths.sort();
+            assert_eq!(paths, vec!["src/main.rs"], "got {paths:?}");
+        }
+
+        let snapshot = SourceSnapshot::capture(project.path(), |_| false).unwrap();
+        let conflicts = snapshot
+            .detect_conflicts(project.path(), |_| false)
+            .unwrap();
+        assert!(conflicts.is_empty(), "got {conflicts:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_terminates_on_a_directory_symlink_cycle() {
+        let project = TempDir::new().unwrap();
+        create_test_file(project.path(), "a.txt", "one");
+        std::os::unix::fs::symlink(".", project.path().join("loop")).unwrap();
+
+        let snapshot = SourceSnapshot::capture(project.path(), |_| false)
+            .expect("a symlink cycle must not fail the snapshot");
+        assert_eq!(snapshot.file_count(), 1);
     }
 }
