@@ -1033,16 +1033,24 @@ fn build_response(
         }
         ActionOutcome::CapturedForReview => {
             obj.insert("outcome".into(), "captured_for_review".into());
-            obj.insert(
-                "message".into(),
+            obj.insert("queued_for_review".into(), goal_run_id.is_some().into());
+            let message = if goal_run_id.is_some() {
                 format!(
                     "Action '{}' captured for human review. It will appear under \
                      'Pending Actions' in `ta draft view`. The action will only be \
                      executed after human approval.",
                     action_type
                 )
-                .into(),
-            );
+            } else {
+                format!(
+                    "Action '{}' was logged but NOT queued for human review: no \
+                     goal_run_id was supplied, so it will not appear in `ta draft view` \
+                     and will not be executed. Resubmit with the goal_run_id of the \
+                     active goal to have it queued.",
+                    action_type
+                )
+            };
+            obj.insert("message".into(), message.into());
         }
         ActionOutcome::Executed { result } => {
             obj.insert("outcome".into(), "executed".into());
@@ -2376,5 +2384,51 @@ else:
             text.contains("ta rules sign"),
             "the refusal names the fix: {text}"
         );
+    }
+
+    /// A review-captured action that names no goal is not queued for
+    /// `ta draft view`, so the response must not say it is.
+    #[test]
+    fn review_capture_without_a_goal_says_it_is_not_queued() {
+        let dir = tempdir().unwrap();
+        let state = make_state(dir.path());
+        let call = |goal_run_id: Option<String>| {
+            let params = ExternalActionParams {
+                action_type: "email".into(),
+                payload: json!({"to": "a@b.com", "subject": "s", "body": "b"}),
+                goal_run_id,
+                target_uri: None,
+                dry_run: false,
+                budget: None,
+                connector: None,
+                session_token: None,
+            };
+            let result = handle_external_action(&state, params).unwrap();
+            let text = match &result.content[0].raw {
+                RawContent::Text(t) => t.text.clone(),
+                other => panic!("unexpected content: {other:?}"),
+            };
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+
+        let without_goal = call(None);
+        assert_eq!(without_goal["outcome"], "captured_for_review");
+        assert_eq!(without_goal["queued_for_review"], false, "{without_goal}");
+        let message = without_goal["message"].as_str().unwrap();
+        assert!(
+            !message.contains("will appear under"),
+            "must not promise a review entry that was never queued: {message}"
+        );
+        assert!(
+            message.contains("goal_run_id"),
+            "must say how to get it queued: {message}"
+        );
+
+        let with_goal = call(Some(Uuid::new_v4().to_string()));
+        assert_eq!(with_goal["queued_for_review"], true, "{with_goal}");
+        assert!(with_goal["message"]
+            .as_str()
+            .unwrap()
+            .contains("will appear under"));
     }
 }
