@@ -1,7 +1,8 @@
 //! OllamaChannel — writes agent_context.md; queues notes for restart.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use super::guard::contained_join;
 use super::{
     AgentContext, AgentContextChannel, ChannelCapabilities, ChannelType, HumanNote, NoteDelivery,
 };
@@ -19,16 +20,17 @@ impl OllamaChannel {
         OllamaChannel { staging_path }
     }
 
-    fn context_path(&self) -> PathBuf {
-        self.staging_path.join(".ta/agent_context.md")
+    fn context_path(&self) -> anyhow::Result<PathBuf> {
+        contained_join(&self.staging_path, Path::new(".ta/agent_context.md"))
     }
 
-    fn notes_dir(&self) -> PathBuf {
-        self.staging_path.join(".ta/advisor-notes")
+    fn note_path(&self, goal_id: &str) -> anyhow::Result<PathBuf> {
+        let rel = Path::new(".ta/advisor-notes").join(format!("{goal_id}-queued.md"));
+        contained_join(&self.staging_path, &rel)
     }
 
     fn append_to_context_file(&self, section: &str) -> anyhow::Result<()> {
-        let path = self.context_path();
+        let path = self.context_path()?;
         if path.exists() {
             let existing = std::fs::read_to_string(&path)?;
             std::fs::write(&path, format!("{}{}", existing, section))?;
@@ -39,7 +41,7 @@ impl OllamaChannel {
 
 impl AgentContextChannel for OllamaChannel {
     fn inject_initial(&self, ctx: &AgentContext) -> anyhow::Result<()> {
-        let path = self.context_path();
+        let path = self.context_path()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -48,9 +50,10 @@ impl AgentContextChannel for OllamaChannel {
     }
 
     fn inject_note(&self, note: &HumanNote) -> anyhow::Result<NoteDelivery> {
-        let notes_dir = self.notes_dir();
-        std::fs::create_dir_all(&notes_dir)?;
-        let path = notes_dir.join(format!("{}-queued.md", note.goal_id));
+        let path = self.note_path(&note.goal_id)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -70,7 +73,7 @@ impl AgentContextChannel for OllamaChannel {
     }
 
     fn restore(&self, _staging_path: &std::path::Path) -> anyhow::Result<()> {
-        let path = self.context_path();
+        let path = self.context_path()?;
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
@@ -158,5 +161,19 @@ mod tests {
             .unwrap();
         let content = std::fs::read_to_string(dir.path().join(".ta/agent_context.md")).unwrap();
         assert!(content.contains("## Verification Failures"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_does_not_write_through_symlinked_context_file() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(staging.join(".ta")).unwrap();
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, staging.join(".ta/agent_context.md")).unwrap();
+        let ch = OllamaChannel::new(staging);
+        assert!(ch.inject_failure_context("\n## Failures\n").is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
     }
 }

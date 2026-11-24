@@ -1,7 +1,8 @@
 //! GenericFileChannel — writes to manifest-declared context_file; queues notes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use super::guard::contained_join;
 use super::{
     AgentContext, AgentContextChannel, ChannelCapabilities, ChannelType, HumanNote, NoteDelivery,
 };
@@ -23,22 +24,27 @@ impl GenericFileChannel {
         }
     }
 
-    fn context_path(&self) -> PathBuf {
-        self.staging_path.join(&self.context_file)
+    fn context_path(&self) -> anyhow::Result<PathBuf> {
+        contained_join(&self.staging_path, Path::new(&self.context_file)).map_err(|e| {
+            e.context(format!(
+                "invalid `context_file` '{}' for the generic file channel",
+                self.context_file
+            ))
+        })
     }
 
-    fn backup_path(&self) -> PathBuf {
-        self.staging_path
-            .join(".ta")
-            .join(format!("{}.backup", self.context_file.replace('/', "_")))
+    fn backup_path(&self) -> anyhow::Result<PathBuf> {
+        let name = format!("{}.backup", self.context_file.replace(['/', '\\'], "_"));
+        contained_join(&self.staging_path, &Path::new(".ta").join(name))
     }
 
-    fn notes_dir(&self) -> PathBuf {
-        self.staging_path.join(".ta/advisor-notes")
+    fn note_path(&self, goal_id: &str) -> anyhow::Result<PathBuf> {
+        let rel = Path::new(".ta/advisor-notes").join(format!("{goal_id}-queued.md"));
+        contained_join(&self.staging_path, &rel)
     }
 
     fn append_to_context_file(&self, section: &str) -> anyhow::Result<()> {
-        let path = self.context_path();
+        let path = self.context_path()?;
         if path.exists() {
             let existing = std::fs::read_to_string(&path)?;
             std::fs::write(&path, format!("{}{}", existing, section))?;
@@ -49,8 +55,8 @@ impl GenericFileChannel {
 
 impl AgentContextChannel for GenericFileChannel {
     fn inject_initial(&self, ctx: &AgentContext) -> anyhow::Result<()> {
-        let ctx_path = self.context_path();
-        let backup = self.backup_path();
+        let ctx_path = self.context_path()?;
+        let backup = self.backup_path()?;
 
         // Backup original if present.
         let original = if ctx_path.exists() {
@@ -78,9 +84,10 @@ impl AgentContextChannel for GenericFileChannel {
     }
 
     fn inject_note(&self, note: &HumanNote) -> anyhow::Result<NoteDelivery> {
-        let notes_dir = self.notes_dir();
-        std::fs::create_dir_all(&notes_dir)?;
-        let path = notes_dir.join(format!("{}-queued.md", note.goal_id));
+        let path = self.note_path(&note.goal_id)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -100,8 +107,8 @@ impl AgentContextChannel for GenericFileChannel {
     }
 
     fn restore(&self, _staging_path: &std::path::Path) -> anyhow::Result<()> {
-        let ctx_path = self.context_path();
-        let backup = self.backup_path();
+        let ctx_path = self.context_path()?;
+        let backup = self.backup_path()?;
 
         if backup.exists() {
             let original = std::fs::read_to_string(&backup)?;
@@ -203,5 +210,77 @@ mod tests {
         ch.restore(dir.path()).unwrap();
         let content = std::fs::read_to_string(dir.path().join("context.md")).unwrap();
         assert_eq!(content, "# Original\n");
+    }
+
+    fn ctx(dir: &std::path::Path, content: &str) -> AgentContext {
+        AgentContext {
+            goal_id: "g1".to_string(),
+            title: "T".to_string(),
+            content: content.to_string(),
+            staging_path: dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn context_file_outside_staging_is_rejected() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        for bad in ["../outside.md", "sub/../../outside.md"] {
+            let ch = GenericFileChannel::new(staging.clone(), bad);
+            let err = ch.inject_initial(&ctx(&staging, "# X\n")).unwrap_err();
+            assert!(err.to_string().contains("context_file"), "{err}");
+        }
+        assert!(!root.path().join("outside.md").exists());
+        let abs = root.path().join("abs.md");
+        let ch = GenericFileChannel::new(staging.clone(), abs.to_string_lossy());
+        assert!(ch.inject_initial(&ctx(&staging, "# X\n")).is_err());
+        assert!(!abs.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_does_not_write_through_symlinked_context_file() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("context.md"), "# Original\n").unwrap();
+        let ch = GenericFileChannel::new(staging.clone(), "context.md");
+        ch.inject_initial(&ctx(&staging, "# Injected\n")).unwrap();
+
+        // Between injection and restore the staged file becomes a symlink.
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::remove_file(staging.join("context.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, staging.join("context.md")).unwrap();
+
+        assert!(ch.restore(&staging).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_does_not_write_through_symlinked_context_file() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, staging.join("context.md")).unwrap();
+        let ch = GenericFileChannel::new(staging.clone(), "context.md");
+        assert!(ch.inject_failure_context("\n## Failures\n").is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    }
+
+    #[test]
+    fn note_goal_id_with_separators_is_rejected() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let ch = GenericFileChannel::new(staging.clone(), "context.md");
+        let note = HumanNote::new("../../escaped", "hello");
+        assert!(ch.inject_note(&note).is_err());
+        assert!(!root.path().join("escaped-queued.md").exists());
+        assert!(!staging.join("escaped-queued.md").exists());
     }
 }

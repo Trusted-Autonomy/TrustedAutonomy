@@ -1,7 +1,8 @@
 //! ClaudeCodeChannel — injects context into CLAUDE.md, polls via advisor-notes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use super::guard::contained_join;
 use super::{
     AgentContext, AgentContextChannel, ChannelCapabilities, ChannelType, HumanNote, NoteDelivery,
 };
@@ -31,10 +32,14 @@ impl ClaudeCodeChannel {
         self.staging_path.join(BACKUP_SUFFIX)
     }
 
-    pub fn notes_path(&self, goal_id: &str) -> PathBuf {
-        self.staging_path
-            .join(".ta/advisor-notes")
-            .join(format!("{}.md", goal_id))
+    /// A path inside staging that TA may write: relative, no `..`, no symlinked component.
+    fn checked_path(&self, rel: &str) -> anyhow::Result<PathBuf> {
+        contained_join(&self.staging_path, Path::new(rel))
+    }
+
+    pub fn notes_path(&self, goal_id: &str) -> anyhow::Result<PathBuf> {
+        let rel = Path::new(".ta/advisor-notes").join(format!("{}.md", goal_id));
+        contained_join(&self.staging_path, &rel)
     }
 
     /// The context TA injected into the staged CLAUDE.md, WITHOUT the
@@ -67,7 +72,7 @@ impl ClaudeCodeChannel {
     }
 
     fn append_to_context_file(&self, section: &str) -> anyhow::Result<()> {
-        let path = self.claude_md_path();
+        let path = self.checked_path("CLAUDE.md")?;
         if path.exists() {
             let existing = std::fs::read_to_string(&path)?;
             std::fs::write(&path, format!("{}{}", existing, section))?;
@@ -78,8 +83,8 @@ impl ClaudeCodeChannel {
 
 impl AgentContextChannel for ClaudeCodeChannel {
     fn inject_initial(&self, ctx: &AgentContext) -> anyhow::Result<()> {
-        let claude_md = self.claude_md_path();
-        let backup = self.backup_path();
+        let claude_md = self.checked_path("CLAUDE.md")?;
+        let backup = self.checked_path(BACKUP_SUFFIX)?;
 
         // If a backup already exists from a previous injection, restore from it first.
         if backup.exists() {
@@ -122,7 +127,7 @@ impl AgentContextChannel for ClaudeCodeChannel {
     }
 
     fn inject_note(&self, note: &HumanNote) -> anyhow::Result<NoteDelivery> {
-        let notes_path = self.notes_path(&note.goal_id);
+        let notes_path = self.notes_path(&note.goal_id)?;
         if let Some(parent) = notes_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -150,8 +155,8 @@ impl AgentContextChannel for ClaudeCodeChannel {
     }
 
     fn restore(&self, _staging_path: &std::path::Path) -> anyhow::Result<()> {
-        let claude_md = self.claude_md_path();
-        let backup = self.backup_path();
+        let claude_md = self.checked_path("CLAUDE.md")?;
+        let backup = self.checked_path(BACKUP_SUFFIX)?;
 
         if !backup.exists() {
             return Ok(());
@@ -271,7 +276,7 @@ mod tests {
         let note = HumanNote::new("test-goal-1", "Please fix the login bug");
         let delivery = ch.inject_note(&note).unwrap();
         assert_eq!(delivery, NoteDelivery::LivePolled);
-        let path = ch.notes_path("test-goal-1");
+        let path = ch.notes_path("test-goal-1").unwrap();
         assert!(path.exists());
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("Please fix the login bug"));
@@ -324,5 +329,70 @@ mod tests {
             .unwrap();
         let content = std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap();
         assert!(content.contains("## Verification Failures"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_does_not_write_through_symlinked_claude_md() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("CLAUDE.md"), "# Original\n").unwrap();
+        let ch = ClaudeCodeChannel::new(staging.clone());
+        let ctx = AgentContext {
+            goal_id: "g1".to_string(),
+            title: "T".to_string(),
+            content: "# Injected\n".to_string(),
+            staging_path: staging.clone(),
+        };
+        ch.inject_initial(&ctx).unwrap();
+
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::remove_file(staging.join("CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, staging.join("CLAUDE.md")).unwrap();
+
+        assert!(ch.restore(&staging).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_does_not_write_through_symlinked_claude_md() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, staging.join("CLAUDE.md")).unwrap();
+        let ch = ClaudeCodeChannel::new(staging.clone());
+        assert!(ch.inject_failure_context("\n## Failures\n").is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn note_does_not_write_through_symlinked_notes_dir() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(staging.join(".ta")).unwrap();
+        let outside_dir = root.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, staging.join(".ta/advisor-notes")).unwrap();
+        let ch = ClaudeCodeChannel::new(staging);
+        assert!(ch.inject_note(&HumanNote::new("g1", "hello")).is_err());
+        assert!(!outside_dir.join("g1.md").exists());
+    }
+
+    #[test]
+    fn note_goal_id_with_separators_is_rejected() {
+        let root = TempDir::new().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let ch = ClaudeCodeChannel::new(staging);
+        assert!(ch
+            .inject_note(&HumanNote::new("../../escaped", "hello"))
+            .is_err());
+        assert!(!root.path().join("escaped.md").exists());
     }
 }

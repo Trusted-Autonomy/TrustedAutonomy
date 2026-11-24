@@ -1,6 +1,7 @@
 pub mod claude_code;
 pub mod codex;
 pub mod generic_file;
+mod guard;
 pub mod ollama;
 
 pub use claude_code::ClaudeCodeChannel;
