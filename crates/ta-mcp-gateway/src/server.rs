@@ -568,8 +568,17 @@ impl GatewayState {
                         log.with_attestation(Box::new(backend))
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "Failed to load attestation key — audit events will not be signed");
-                        log
+                        // The operator asked for signed audit events; running
+                        // unsigned would silently drop that protection.
+                        return Err(GatewayError::Other(format!(
+                            "audit attestation is enabled ([audit] attestation = true in {}) but the \
+                             signing key could not be loaded or created in {}: {}. Fix the \
+                             directory (keys_dir) or permissions, or set attestation = false to \
+                             run without signed audit events.",
+                            workflow_toml.display(),
+                            keys_dir.display(),
+                            e
+                        )));
                     }
                 }
             } else {
@@ -2555,6 +2564,24 @@ fn normalize_workspace_relative(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn attestation_key_failure_refuses_to_start_unsigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let ta = dir.path().join(".ta");
+        std::fs::create_dir_all(&ta).unwrap();
+        // keys_dir lives beneath a regular file, so it can never be created.
+        std::fs::write(dir.path().join("blocker"), "x").unwrap();
+        std::fs::write(
+            ta.join("workflow.toml"),
+            "[audit]\nattestation = true\nkeys_dir = \"blocker/keys\"\n",
+        )
+        .unwrap();
+        let err = GatewayState::new(GatewayConfig::for_project(dir.path()))
+            .err()
+            .expect("must not start with attestation enabled but no key");
+        assert!(err.to_string().contains("attestation"), "got: {err}");
+    }
     use super::*;
     use ta_changeset::PRStatus;
     use tempfile::tempdir;
