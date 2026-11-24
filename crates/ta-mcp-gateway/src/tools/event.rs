@@ -52,25 +52,51 @@ pub fn handle_event_subscribe(
     let events_dir = state.config.workspace_root.join(".ta").join("events");
     let event_store = FsEventStore::new(&events_dir);
 
+    // A filter the caller supplied but we cannot read must fail the call: ignoring
+    // it would return every goal's events while the caller believes the result is
+    // scoped.
+    let goal_id = params
+        .goal_id
+        .as_deref()
+        .map(|s| {
+            s.parse::<uuid::Uuid>().map_err(|e| {
+                McpError::invalid_params(
+                    format!(
+                        "goal_id '{s}' is not a valid goal UUID ({e}). Pass the goal_run_id \
+                         returned by ta_goal_start, or omit goal_id to query all goals."
+                    ),
+                    None,
+                )
+            })
+        })
+        .transpose()?;
+    let since = params
+        .since
+        .as_deref()
+        .map(|s| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .map_err(|e| {
+                    McpError::invalid_params(
+                        format!(
+                            "since '{s}' is not an RFC 3339 timestamp ({e}). Pass the cursor \
+                             from a previous call or a time like 2026-01-01T00:00:00Z."
+                        ),
+                        None,
+                    )
+                })
+        })
+        .transpose()?;
+
     match params.action.as_str() {
         "query" | "watch" => {
-            let mut filter = ta_events::store::EventQueryFilter {
+            let filter = ta_events::store::EventQueryFilter {
                 event_types: params.event_types.unwrap_or_default(),
-                goal_id: None,
-                since: None,
+                goal_id,
+                since,
                 until: None,
                 limit: Some(params.limit.unwrap_or(20)),
             };
-
-            if let Some(ref goal_id_str) = params.goal_id {
-                filter.goal_id = goal_id_str.parse::<uuid::Uuid>().ok();
-            }
-
-            if let Some(ref since_str) = params.since {
-                filter.since = chrono::DateTime::parse_from_rfc3339(since_str)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&chrono::Utc));
-            }
 
             let events = event_store
                 .query(&filter)
@@ -111,15 +137,11 @@ pub fn handle_event_subscribe(
             let limit = params.limit.unwrap_or(10);
             let filter = ta_events::store::EventQueryFilter {
                 event_types: params.event_types.unwrap_or_default(),
-                goal_id: None,
-                since: None,
+                goal_id,
+                since,
                 until: None,
                 limit: Some(limit),
             };
-
-            if let Some(ref goal_id_str) = params.goal_id {
-                let _ = goal_id_str; // Used in filter above if needed
-            }
 
             let events = event_store
                 .query(&filter)
@@ -327,5 +349,89 @@ mod tests {
         let results = store.query(&filter).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].payload.goal_id(), Some(goal_id));
+    }
+
+    /// Two goals' events in one workspace, and a state rooted there.
+    fn two_goal_state() -> (
+        tempfile::TempDir,
+        std::sync::Arc<std::sync::Mutex<crate::server::GatewayState>>,
+        uuid::Uuid,
+        uuid::Uuid,
+    ) {
+        let dir = tempdir().unwrap();
+        let store = FsEventStore::new(dir.path().join(".ta").join("events"));
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for (goal_id, title) in [(a, "goal a"), (b, "goal b")] {
+            store
+                .append(&EventEnvelope::new(SessionEvent::GoalStarted {
+                    goal_id,
+                    title: title.into(),
+                    agent_id: "test".into(),
+                    phase: None,
+                }))
+                .unwrap();
+        }
+        let mut config = crate::config::GatewayConfig::for_project(dir.path());
+        config.credential_vault_use_keychain = false;
+        let state = crate::server::GatewayState::new(config).unwrap();
+        (dir, std::sync::Arc::new(std::sync::Mutex::new(state)), a, b)
+    }
+
+    fn subscribe(
+        state: &std::sync::Arc<std::sync::Mutex<crate::server::GatewayState>>,
+        action: &str,
+        goal_id: &str,
+    ) -> Result<serde_json::Value, rmcp::ErrorData> {
+        let result = super::handle_event_subscribe(
+            state,
+            super::EventSubscribeParams {
+                action: action.into(),
+                event_types: None,
+                goal_id: Some(goal_id.into()),
+                since: None,
+                limit: None,
+            },
+        )?;
+        let text = match &result.content[0].raw {
+            rmcp::model::RawContent::Text(t) => t.text.clone(),
+            other => panic!("unexpected content: {other:?}"),
+        };
+        Ok(serde_json::from_str(&text).unwrap())
+    }
+
+    #[test]
+    fn latest_with_a_goal_id_returns_only_that_goals_events() {
+        let (_dir, state, a, _b) = two_goal_state();
+        let response = subscribe(&state, "latest", &a.to_string()).unwrap();
+        let events = response["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{response}");
+        assert_eq!(events[0]["goal_id"], a.to_string());
+    }
+
+    #[test]
+    fn a_goal_id_that_is_not_a_uuid_is_rejected_not_ignored() {
+        let (_dir, state, _a, _b) = two_goal_state();
+        for action in ["query", "watch", "latest"] {
+            let err = subscribe(&state, action, "not-a-goal-id")
+                .expect_err("an unparsable goal_id must not widen the query");
+            assert!(err.message.contains("goal_id"), "{action}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn a_since_that_is_not_rfc3339_is_rejected_not_ignored() {
+        let (_dir, state, a, _b) = two_goal_state();
+        let err = super::handle_event_subscribe(
+            &state,
+            super::EventSubscribeParams {
+                action: "query".into(),
+                event_types: None,
+                goal_id: Some(a.to_string()),
+                since: Some("yesterday".into()),
+                limit: None,
+            },
+        )
+        .expect_err("an unparsable since must not widen the query");
+        assert!(err.message.contains("since"), "{}", err.message);
     }
 }
