@@ -194,15 +194,34 @@ fn call_hub(
         })?]))
 }
 
+/// The project root for tools that read configuration. The gateway-wide lock
+/// is released before the caller spawns the hub binary, so a slow hub cannot
+/// stall every other tool call.
+fn read_root(
+    state: &Arc<Mutex<GatewayState>>,
+    tool: &str,
+) -> Result<std::path::PathBuf, McpError> {
+    let state = state
+        .lock()
+        .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
+    state.read_tool_root(tool)
+}
+
+/// The workspace root, read under the lock and returned with the lock released.
+fn workspace_root(state: &Arc<Mutex<GatewayState>>) -> Result<std::path::PathBuf, McpError> {
+    let state = state
+        .lock()
+        .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
+    Ok(state.config.workspace_root.clone())
+}
+
 pub fn handle_community_search(
     state: &Arc<Mutex<GatewayState>>,
     params: CommunitySearchParams,
 ) -> Result<CallToolResult, McpError> {
-    let state = state
-        .lock()
-        .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
+    let root = read_root(state, "community_search")?;
     call_hub(
-        &state.read_tool_root("community_search")?,
+        &root,
         "community_search",
         json!({
             "query": params.query,
@@ -217,11 +236,9 @@ pub fn handle_community_get(
     state: &Arc<Mutex<GatewayState>>,
     params: CommunityGetParams,
 ) -> Result<CallToolResult, McpError> {
-    let state = state
-        .lock()
-        .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
+    let root = read_root(state, "community_get")?;
     call_hub(
-        &state.read_tool_root("community_get")?,
+        &root,
         "community_get",
         json!({
             "id": params.id,
@@ -234,11 +251,9 @@ pub fn handle_community_annotate(
     state: &Arc<Mutex<GatewayState>>,
     params: CommunityAnnotateParams,
 ) -> Result<CallToolResult, McpError> {
-    let state = state
-        .lock()
-        .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
+    let root = workspace_root(state)?;
     call_hub(
-        &state.config.workspace_root,
+        &root,
         "community_annotate",
         json!({
             "id": params.id,
@@ -253,11 +268,9 @@ pub fn handle_community_feedback(
     state: &Arc<Mutex<GatewayState>>,
     params: CommunityFeedbackParams,
 ) -> Result<CallToolResult, McpError> {
-    let state = state
-        .lock()
-        .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
+    let root = workspace_root(state)?;
     call_hub(
-        &state.config.workspace_root,
+        &root,
         "community_feedback",
         json!({
             "id": params.id,
@@ -272,11 +285,9 @@ pub fn handle_community_suggest(
     state: &Arc<Mutex<GatewayState>>,
     params: CommunitySuggestParams,
 ) -> Result<CallToolResult, McpError> {
-    let state = state
-        .lock()
-        .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
+    let root = workspace_root(state)?;
     call_hub(
-        &state.config.workspace_root,
+        &root,
         "community_suggest",
         json!({
             "title": params.title,
@@ -291,11 +302,47 @@ pub fn handle_community_suggest(
 mod tests {
     use super::*;
 
+    /// Both tests below set `TA_COMMUNITY_HUB_BINARY`; they serialise on this.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A hub call that is still running must not keep the gateway state
+    /// locked: every other tool call shares that lock.
+    #[cfg(unix)]
+    #[test]
+    fn slow_hub_call_does_not_hold_the_gateway_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow-hub.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 3\necho '{\"ok\":true}'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("TA_COMMUNITY_HUB_BINARY", &script);
+
+        let config = crate::config::GatewayConfig::for_project(dir.path());
+        let state = Arc::new(Mutex::new(GatewayState::new(config).unwrap()));
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            handle_community_get(
+                &worker_state,
+                CommunityGetParams {
+                    id: "x".into(),
+                    token_budget: None,
+                },
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let free = state.try_lock().is_ok();
+        worker.join().unwrap().unwrap();
+        std::env::remove_var("TA_COMMUNITY_HUB_BINARY");
+        assert!(free, "gateway state stayed locked while the hub call ran");
+    }
+
     // Both cases below touch TA_COMMUNITY_HUB_BINARY; kept in one test to avoid
     // the env-var races that parallel `set_var`/`remove_var` calls produce
     // (same hazard documented in server.rs's resolve_agent_id_priority_order).
     #[test]
     fn resolve_binary_env_override_and_not_configured_fallback() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("TA_COMMUNITY_HUB_BINARY", "/custom/path/ta-community-hub");
         assert_eq!(
             resolve_community_hub_binary().as_deref(),
