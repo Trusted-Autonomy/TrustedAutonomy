@@ -11,8 +11,9 @@
 /// available and enabled on the current machine.
 ///
 /// Detection strategy (Windows only):
-/// 1. Try to load `ProjectedFSLib.dll` — present only when `Client-ProjFS` is
-///    enabled. If `LoadLibraryW` succeeds the feature is enabled.
+/// 1. Try to load `ProjectedFSLib.dll` from System32 only — present only when
+///    `Client-ProjFS` is enabled. If `LoadLibraryExW` succeeds the feature is
+///    enabled.
 /// 2. If the DLL load fails, fall back to a registry probe: check
 ///    `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages`
 ///    for a package whose name contains `Client-ProjFS` with `CurrentState == 112`
@@ -36,13 +37,22 @@ fn windows_check() -> bool {
     // Primary check: try to load ProjectedFSLib.dll.
     // The DLL is present in System32 only when Client-ProjFS is installed.
     use windows::core::PCWSTR;
-    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
     let dll_name: Vec<u16> = "ProjectedFSLib.dll\0".encode_utf16().collect();
 
-    // SAFETY: dll_name is a valid null-terminated wide string. LoadLibraryW
-    // is safe to call with a well-formed string — it returns null on failure.
-    let hmod = unsafe { LoadLibraryW(PCWSTR(dll_name.as_ptr())) };
+    // SAFETY: dll_name is a valid null-terminated wide string and the file
+    // handle argument must be null. LoadLibraryExW returns an error on failure.
+    // The search is limited to System32 so a same-named DLL in the application
+    // directory or the current directory is never loaded.
+    let hmod = unsafe {
+        LoadLibraryExW(
+            PCWSTR(dll_name.as_ptr()),
+            HANDLE::default(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
 
     let dll_present = match hmod {
         Ok(h) if !h.is_invalid() => {
