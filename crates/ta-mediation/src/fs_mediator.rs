@@ -45,6 +45,38 @@ impl FsMediator {
                 uri: uri.to_string(),
             })
     }
+
+    /// Resolve the URI's relative path under `root`, refusing absolute paths,
+    /// `..` components, TA/VCS infrastructure directories and symlinks that
+    /// resolve outside `root`.
+    fn resolve_under(root: &Path, uri: &str, rel_path: &str) -> Result<PathBuf, MediationError> {
+        ta_workspace::path_safety::resolve_for_write(root, rel_path).map_err(|issue| {
+            MediationError::PathRejected {
+                uri: uri.to_string(),
+                reason: issue.describe(),
+            }
+        })
+    }
+
+    /// The staged file a mutation must point at: `staging_ref` is a plain
+    /// string on a deserialisable value, so it is checked against the path
+    /// `stage` derives from the URI rather than trusted.
+    fn checked_staged_path(
+        &self,
+        staged: &StagedMutation,
+        rel_path: &str,
+    ) -> Result<PathBuf, MediationError> {
+        let uri = &staged.action.target_uri;
+        let expected = Self::resolve_under(&self.staging_dir, uri, rel_path)?;
+        if Path::new(&staged.staging_ref) != expected {
+            return Err(MediationError::StagingRefMismatch {
+                uri: uri.clone(),
+                staging_ref: staged.staging_ref.clone(),
+                expected: expected.to_string_lossy().to_string(),
+            });
+        }
+        Ok(expected)
+    }
 }
 
 impl ResourceMediator for FsMediator {
@@ -54,16 +86,31 @@ impl ResourceMediator for FsMediator {
 
     fn stage(&self, action: ProposedAction) -> Result<StagedMutation, MediationError> {
         let rel_path = Self::relative_path(&action.target_uri)?;
+        let staged_path = Self::resolve_under(&self.staging_dir, &action.target_uri, rel_path)?;
 
-        // Extract content from parameters.
+        // FsMediator stages whole-file writes only. A missing `content` (or a
+        // delete, which this mediator does not implement) must not become an
+        // empty file that `apply` would write over the real target.
+        if action.verb == "delete" {
+            return Err(MediationError::StagingFailed {
+                uri: action.target_uri.clone(),
+                reason: "FsMediator does not support delete; staging it would write an empty \
+                         file over the target. Remove the file outside the mediator"
+                    .to_string(),
+            });
+        }
         let content = action
             .parameters
             .get("content")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .ok_or_else(|| MediationError::StagingFailed {
+                uri: action.target_uri.clone(),
+                reason: "parameter 'content' must be present and a string; pass the full new \
+                         file content (an empty string stages an empty file)"
+                    .to_string(),
+            })?;
 
         // Write to staging directory.
-        let staged_path = self.staging_dir.join(rel_path);
         if let Some(parent) = staged_path.parent() {
             fs::create_dir_all(parent).map_err(|source| MediationError::Io {
                 path: parent.to_path_buf(),
@@ -86,8 +133,10 @@ impl ResourceMediator for FsMediator {
 
     fn preview(&self, staged: &StagedMutation) -> Result<MutationPreview, MediationError> {
         let rel_path = Self::relative_path(&staged.action.target_uri)?;
-        let source_path = self.source_dir.join(rel_path);
-        let staged_path = Path::new(&staged.staging_ref);
+        let source_path =
+            Self::resolve_under(&self.source_dir, &staged.action.target_uri, rel_path)?;
+        let staged_path = self.checked_staged_path(staged, rel_path)?;
+        let staged_path = staged_path.as_path();
 
         let diff = if source_path.exists() && staged_path.exists() {
             let original = fs::read_to_string(&source_path).unwrap_or_default();
@@ -123,8 +172,10 @@ impl ResourceMediator for FsMediator {
 
     fn apply(&self, staged: &StagedMutation) -> Result<ApplyResult, MediationError> {
         let rel_path = Self::relative_path(&staged.action.target_uri)?;
-        let staged_path = Path::new(&staged.staging_ref);
-        let target_path = self.source_dir.join(rel_path);
+        let staged_path = self.checked_staged_path(staged, rel_path)?;
+        let staged_path = staged_path.as_path();
+        let target_path =
+            Self::resolve_under(&self.source_dir, &staged.action.target_uri, rel_path)?;
 
         if !staged_path.exists() {
             return Err(MediationError::ApplyFailed {
@@ -159,7 +210,9 @@ impl ResourceMediator for FsMediator {
     }
 
     fn rollback(&self, staged: &StagedMutation) -> Result<(), MediationError> {
-        let staged_path = Path::new(&staged.staging_ref);
+        let rel_path = Self::relative_path(&staged.action.target_uri)?;
+        let staged_path = self.checked_staged_path(staged, rel_path)?;
+        let staged_path = staged_path.as_path();
         if staged_path.exists() {
             fs::remove_file(staged_path).map_err(|source| MediationError::Io {
                 path: staged_path.to_path_buf(),
@@ -306,6 +359,89 @@ mod tests {
             mediator.classify(&delete),
             ActionClassification::StateChanging
         );
+    }
+
+    #[test]
+    fn uri_escaping_the_staging_root_is_rejected_and_writes_nothing() {
+        let (mediator, staging_path, source_path) = setup();
+        let outer = staging_path.parent().unwrap().to_path_buf();
+        let escape_name = format!("escaped-{}.txt", Uuid::new_v4());
+
+        for uri in [
+            format!("fs://workspace/../{escape_name}"),
+            format!("fs://workspace/a/../../{escape_name}"),
+            format!("fs://workspace//{}", outer.join(&escape_name).display()),
+            "fs://workspace/.git/hooks/pre-commit".to_string(),
+            "fs://workspace/.ta/state.json".to_string(),
+        ] {
+            let action = ProposedAction::new("fs", "write", &uri)
+                .with_parameters(serde_json::json!({"content": "x"}));
+            assert!(mediator.stage(action).is_err(), "{uri} must be rejected");
+        }
+        assert!(!outer.join(&escape_name).exists());
+        assert!(!source_path.join(".git").exists());
+        assert!(!staging_path.join(".git").exists());
+    }
+
+    #[test]
+    fn apply_refuses_a_uri_that_escapes_the_source_root() {
+        let (mediator, staging_path, source_path) = setup();
+        fs::write(staging_path.join("payload.txt"), "payload").unwrap();
+        let outer = source_path.parent().unwrap().to_path_buf();
+        let escape_name = format!("escaped-{}.txt", Uuid::new_v4());
+
+        let staged = StagedMutation {
+            mutation_id: Uuid::new_v4(),
+            action: ProposedAction::new("fs", "write", &format!("fs://workspace/../{escape_name}")),
+            staged_at: Utc::now(),
+            preview: None,
+            staging_ref: staging_path
+                .join("payload.txt")
+                .to_string_lossy()
+                .to_string(),
+        };
+        assert!(mediator.apply(&staged).is_err());
+        assert!(!outer.join(&escape_name).exists());
+    }
+
+    #[test]
+    fn apply_and_rollback_refuse_a_staging_ref_outside_the_staging_dir() {
+        let (mediator, _, source_path) = setup();
+        let elsewhere = tempdir().unwrap();
+        let secret = elsewhere.path().join("secret.txt");
+        fs::write(&secret, "private").unwrap();
+
+        let forged = StagedMutation {
+            mutation_id: Uuid::new_v4(),
+            action: ProposedAction::new("fs", "write", "fs://workspace/copied.txt"),
+            staged_at: Utc::now(),
+            preview: None,
+            staging_ref: secret.to_string_lossy().to_string(),
+        };
+        assert!(mediator.apply(&forged).is_err());
+        assert!(!source_path.join("copied.txt").exists());
+        assert!(mediator.rollback(&forged).is_err());
+        assert!(secret.exists(), "rollback must not delete outside staging");
+    }
+
+    #[test]
+    fn stage_requires_content_and_does_not_stage_empty_file_for_delete() {
+        let (mediator, staging_path, source_path) = setup();
+        fs::write(source_path.join("keep.txt"), "important").unwrap();
+
+        let no_content = ProposedAction::new("fs", "write", "fs://workspace/keep.txt");
+        assert!(mediator.stage(no_content).is_err());
+        let non_string = ProposedAction::new("fs", "write", "fs://workspace/keep.txt")
+            .with_parameters(serde_json::json!({"content": 42}));
+        assert!(mediator.stage(non_string).is_err());
+        let delete = ProposedAction::new("fs", "delete", "fs://workspace/keep.txt");
+        assert!(mediator.stage(delete).is_err());
+        assert!(!staging_path.join("keep.txt").exists());
+
+        // An explicitly empty string is still a valid whole-file write.
+        let empty = ProposedAction::new("fs", "write", "fs://workspace/empty.txt")
+            .with_parameters(serde_json::json!({"content": ""}));
+        assert!(mediator.stage(empty).is_ok());
     }
 
     #[test]
