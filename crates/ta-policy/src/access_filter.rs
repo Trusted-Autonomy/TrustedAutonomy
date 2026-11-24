@@ -8,7 +8,7 @@
 // Used by: daemon command routing, auto-approval paths, sandbox commands,
 // network policy, and channel access control.
 
-use glob::Pattern;
+use glob::{MatchOptions, Pattern};
 use serde::{Deserialize, Serialize};
 
 /// Reusable allow/deny filter. Deny always takes precedence.
@@ -62,7 +62,7 @@ impl AccessFilter {
     pub fn permits(&self, input: &str) -> bool {
         // Deny takes precedence.
         for pattern in &self.denied {
-            if matches_pattern(pattern, input) {
+            if matches_deny_pattern(pattern, input) {
                 return false;
             }
         }
@@ -146,8 +146,10 @@ fn pattern_nested_in(inner: &str, outer: &str) -> bool {
         && inner.starts_with(prefix)
 }
 
-/// Match a pattern against input. Supports glob patterns via the `glob` crate,
-/// with a fast path for simple cases (exact match, `*`, prefix `*`, suffix `*`).
+/// Match an allow pattern against input. Supports glob patterns via the `glob`
+/// crate, with a fast path for simple cases (exact match, `*`). A pattern that
+/// is not a valid glob matches nothing, which is the restrictive outcome for
+/// an allow list. Case-sensitive.
 fn matches_pattern(pattern: &str, input: &str) -> bool {
     // Fast paths for common simple patterns.
     if pattern == "*" {
@@ -161,6 +163,35 @@ fn matches_pattern(pattern: &str, input: &str) -> bool {
     Pattern::new(pattern)
         .map(|p| p.matches(input))
         .unwrap_or(false)
+}
+
+/// Match a deny pattern against input.
+///
+/// Matching ignores case, because on case-insensitive filesystems two names
+/// that differ only in case are the same file. A pattern that is not a valid
+/// glob matches everything: a deny entry that cannot be read must never leave
+/// the thing it was meant to protect permitted.
+fn matches_deny_pattern(pattern: &str, input: &str) -> bool {
+    if pattern == "*" || pattern.eq_ignore_ascii_case(input) {
+        return true;
+    }
+    match Pattern::new(pattern) {
+        Ok(p) => p.matches_with(
+            input,
+            MatchOptions {
+                case_sensitive: false,
+                ..MatchOptions::new()
+            },
+        ),
+        Err(e) => {
+            tracing::warn!(
+                pattern = %pattern,
+                error = %e,
+                "deny pattern is not a valid glob, so it denies everything; fix the pattern in the policy or config that defines it"
+            );
+            true
+        }
+    }
 }
 
 impl std::fmt::Display for AccessFilter {
@@ -320,6 +351,45 @@ mod tests {
         let b = AccessFilter::from_allowed(vec!["a?".to_string()]);
         let merged = a.tighten(&b);
         assert!(!merged.permits("abc"));
+    }
+
+    #[test]
+    fn invalid_deny_pattern_denies_instead_of_permitting() {
+        // `**.key` is not a valid glob (`**` must be a whole path component).
+        assert!(glob::Pattern::new("**.key").is_err());
+        let filter = AccessFilter::new(vec![], vec!["**.key".to_string()]);
+        assert!(!filter.permits("secrets/server.key"));
+        let filter = AccessFilter::new(vec!["**".to_string()], vec!["**.key".to_string()]);
+        assert!(!filter.permits("secrets/server.key"));
+    }
+
+    #[test]
+    fn invalid_allow_pattern_matches_nothing() {
+        let filter = AccessFilter::from_allowed(vec!["**.rs".to_string()]);
+        assert!(!filter.permits("src/lib.rs"));
+    }
+
+    #[test]
+    fn deny_patterns_match_regardless_of_case() {
+        let filter = AccessFilter::new(
+            vec![],
+            vec![
+                ".env".to_string(),
+                "*.pem".to_string(),
+                "secrets/**".to_string(),
+            ],
+        );
+        assert!(!filter.permits(".ENV"));
+        assert!(!filter.permits("certs/KEY.PEM"));
+        assert!(!filter.permits("Secrets/token.txt"));
+        assert!(filter.permits("src/lib.rs"));
+    }
+
+    #[test]
+    fn allow_patterns_stay_case_sensitive() {
+        let filter = AccessFilter::from_allowed(vec!["src/**".to_string()]);
+        assert!(filter.permits("src/lib.rs"));
+        assert!(!filter.permits("SRC/lib.rs"));
     }
     #[test]
     fn tighten_deduplicates_denied() {

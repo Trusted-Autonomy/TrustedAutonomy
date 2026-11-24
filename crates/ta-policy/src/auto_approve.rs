@@ -338,7 +338,7 @@ pub fn should_auto_approve_draft(draft: &DraftInfo, doc: &PolicyDocument) -> Aut
                 let reason = if conditions
                     .blocked_paths
                     .iter()
-                    .any(|p| AccessFilter::from_allowed(vec![p.clone()]).permits(bare))
+                    .any(|p| !AccessFilter::new(Vec::new(), vec![p.clone()]).permits(bare))
                 {
                     format!("path '{}' matches blocked_paths", bare)
                 } else {
@@ -823,6 +823,20 @@ mod tests {
                 !should_auto_approve_draft(&draft, &doc).is_approved(),
                 "phase {phase} must not be auto-approved when the project and agent phase lists share nothing"
             );
+        }
+    }
+
+    #[test]
+    fn blocked_paths_entry_that_is_not_a_valid_glob_never_auto_approves() {
+        let mut doc = make_doc(true);
+        // `**.pem` is not a valid glob; the entry must still block, not vanish.
+        doc.defaults.auto_approve.drafts.conditions.blocked_paths = vec!["**.pem".to_string()];
+        let draft = make_draft(&["certs/server.pem"]);
+        match should_auto_approve_draft(&draft, &doc) {
+            AutoApproveDecision::Denied { blockers } => {
+                assert!(blockers[0].contains("blocked_paths"), "{blockers:?}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 }
