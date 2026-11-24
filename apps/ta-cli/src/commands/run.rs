@@ -6347,8 +6347,8 @@ fn find_session_by_prefix(
 ///
 /// On Windows, npm-installed tools (Claude Code, npx, etc.) are `.cmd` batch files.
 /// `Command::new("claude")` only finds `claude.exe` and fails with NotFound.
-/// We use `which::which()` (which respects `PATHEXT`) and wrap `.cmd`/`.bat`
-/// files in `cmd.exe /c` so they execute correctly.
+/// We use `which::which()` (which respects `PATHEXT`) and launch the resolved
+/// `.cmd`/`.bat` path directly so each argument stays a single argument.
 fn resolve_agent_command(command: &str, args: &[String]) -> std::process::Command {
     #[cfg(windows)]
     {
@@ -6362,10 +6362,11 @@ fn resolve_agent_command(command: &str, args: &[String]) -> std::process::Comman
                 tracing::debug!(
                     command = command,
                     resolved = %resolved.display(),
-                    "Wrapping .cmd/.bat in cmd.exe /c"
+                    "Launching .cmd/.bat script directly"
                 );
-                let mut cmd = std::process::Command::new("cmd");
-                cmd.arg("/c").arg(resolved);
+                // The script is the program, so std quotes each argument for the
+                // batch interpreter instead of a hand-built `cmd /c` line.
+                let mut cmd = std::process::Command::new(resolved);
                 for arg in args {
                     cmd.arg(arg);
                 }
