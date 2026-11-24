@@ -132,13 +132,13 @@ impl StagingWorkspace {
 
         match original {
             Some(orig) => {
-                // Both exist — compute a diff.
-                let orig_str = String::from_utf8_lossy(orig);
-                let curr_str = String::from_utf8_lossy(&current);
-
-                if orig_str == curr_str {
+                // Both exist — compare bytes (a lossy text comparison would
+                // call two different invalid-UTF-8 contents identical).
+                if orig.as_slice() == current.as_slice() {
                     return Ok(None); // No change
                 }
+                let orig_str = String::from_utf8_lossy(orig);
+                let curr_str = String::from_utf8_lossy(&current);
 
                 Ok(Some(simple_unified_diff(
                     relative_path,
@@ -433,5 +433,25 @@ mod tests {
 
         ws.cleanup().unwrap();
         assert!(!staging_path.exists());
+    }
+
+    #[test]
+    fn diff_file_reports_a_change_between_non_utf8_contents() {
+        let dir = tempdir().unwrap();
+        let mut ws = StagingWorkspace::new("goal-1", dir.path()).unwrap();
+        ws.snapshot_original("blob.bin", vec![0xff, 0x01]);
+        ws.write_file("blob.bin", &[0xfe, 0x01]).unwrap();
+
+        assert!(ws.diff_file("blob.bin").unwrap().is_some());
+    }
+
+    #[test]
+    fn diff_file_reports_no_change_for_identical_bytes() {
+        let dir = tempdir().unwrap();
+        let mut ws = StagingWorkspace::new("goal-1", dir.path()).unwrap();
+        ws.snapshot_original("blob.bin", vec![0xff, 0x01]);
+        ws.write_file("blob.bin", &[0xff, 0x01]).unwrap();
+
+        assert!(ws.diff_file("blob.bin").unwrap().is_none());
     }
 }
