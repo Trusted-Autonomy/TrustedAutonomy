@@ -1335,7 +1335,8 @@ fn rule_matches(rule: &CompiledRule, item: &DraftItem, ctx: &DraftCtx<'_>) -> Tr
     match (&rule.matcher, &item.data) {
         (Matcher::Fs(patterns), ItemData::Fs { path }) => {
             let bare = crate::approval_rules::strip_uri_prefix(path);
-            if crate::approval_rules::first_matching_pattern(patterns, bare).is_some() {
+            if crate::approval_rules::first_matching_pattern(patterns, bare, rule.action).is_some()
+            {
                 Tri::Yes
             } else {
                 Tri::No

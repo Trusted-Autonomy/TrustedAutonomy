@@ -187,7 +187,9 @@ pub fn evaluate_approval_rules(
 /// Check a single bare path against the ordered rule list.
 fn match_path_against_rules(rules: &[ApprovalRule], bare_path: &str) -> ApprovalReason {
     for (idx, rule) in rules.iter().enumerate() {
-        if let Some(matched_pattern) = first_matching_pattern(&rule.patterns, bare_path) {
+        if let Some(matched_pattern) =
+            first_matching_pattern(&rule.patterns, bare_path, rule.action)
+        {
             return ApprovalReason {
                 path: bare_path.to_string(),
                 action: rule.action,
@@ -206,17 +208,39 @@ fn match_path_against_rules(rules: &[ApprovalRule], bare_path: &str) -> Approval
 }
 
 /// Return the first pattern in `patterns` that matches `path`, or None.
-pub(crate) fn first_matching_pattern(patterns: &[String], path: &str) -> Option<String> {
+///
+/// `action` is the action of the rule the patterns belong to. `approve` rules
+/// match case-sensitively and a pattern that is not a valid glob matches
+/// nothing, so an approval is never broader than what was written. `review`
+/// and `block` rules match ignoring case (on a case-insensitive filesystem
+/// `KEY.PEM` and `key.pem` are the same file) and a pattern that is not a
+/// valid glob matches every path, so the stop is never narrower than intended.
+pub(crate) fn first_matching_pattern(
+    patterns: &[String],
+    path: &str,
+    action: ApprovalAction,
+) -> Option<String> {
+    let restrictive = action != ApprovalAction::Approve;
     for pattern in patterns {
-        let opts = glob::MatchOptions {
-            require_literal_separator: true,
-            case_sensitive: true,
-            require_literal_leading_dot: false,
-        };
-        if let Ok(p) = glob::Pattern::new(pattern) {
-            if p.matches_with(path, opts) {
+        let p = match glob::Pattern::new(pattern) {
+            Ok(p) => p,
+            Err(e) if restrictive => {
+                tracing::warn!(
+                    pattern = %pattern,
+                    error = %e,
+                    "approval rule pattern is not a valid glob, so this {action} rule matches every path; fix the pattern in the constitution"
+                );
                 return Some(pattern.clone());
             }
+            Err(_) => continue,
+        };
+        let opts = glob::MatchOptions {
+            require_literal_separator: true,
+            case_sensitive: !restrictive,
+            require_literal_leading_dot: false,
+        };
+        if p.matches_with(path, opts) {
+            return Some(pattern.clone());
         }
         // Also try without require_literal_separator for single-component globs
         // like "*.md" so they match "README.md" at the top level.  Both the
@@ -226,13 +250,10 @@ pub(crate) fn first_matching_pattern(patterns: &[String], path: &str) -> Option<
         // src/auth/** block).
         let opts_flat = glob::MatchOptions {
             require_literal_separator: false,
-            case_sensitive: true,
-            require_literal_leading_dot: false,
+            ..opts
         };
-        if let Ok(p) = glob::Pattern::new(pattern) {
-            if p.matches_with(path, opts_flat) && !pattern.contains('/') && !path.contains('/') {
-                return Some(pattern.clone());
-            }
+        if p.matches_with(path, opts_flat) && !pattern.contains('/') && !path.contains('/') {
+            return Some(pattern.clone());
         }
     }
     None
@@ -447,6 +468,70 @@ mod tests {
         let result = evaluate_approval_rules(&rules, &["src/main.rs"]).unwrap();
         assert_eq!(result.action, ApprovalAction::Review);
         assert!(result.reasons[0].matched_rule_index.is_none());
+    }
+
+    #[test]
+    fn block_and_review_patterns_match_regardless_of_case() {
+        let rules = vec![
+            ApprovalRule {
+                patterns: vec![
+                    "*.pem".to_string(),
+                    "**/*.pem".to_string(),
+                    ".env".to_string(),
+                ],
+                action: ApprovalAction::Block,
+                ..Default::default()
+            },
+            ApprovalRule {
+                patterns: vec!["src/Auth/**".to_string()],
+                action: ApprovalAction::Review,
+                ..Default::default()
+            },
+            ApprovalRule {
+                patterns: vec!["**".to_string()],
+                action: ApprovalAction::Approve,
+                ..Default::default()
+            },
+        ];
+        for path in ["certs/KEY.PEM", "KEY.Pem", ".ENV"] {
+            let result = evaluate_approval_rules(&rules, &[path]).unwrap();
+            assert_eq!(result.action, ApprovalAction::Block, "{path}");
+        }
+        let result = evaluate_approval_rules(&rules, &["src/auth/login.rs"]).unwrap();
+        assert_eq!(result.action, ApprovalAction::Review);
+    }
+
+    #[test]
+    fn approve_patterns_stay_case_sensitive() {
+        let rules = vec![ApprovalRule {
+            patterns: vec!["docs/**".to_string()],
+            action: ApprovalAction::Approve,
+            ..Default::default()
+        }];
+        let result = evaluate_approval_rules(&rules, &["DOCS/guide.md"]).unwrap();
+        assert_eq!(result.action, ApprovalAction::Review);
+    }
+
+    #[test]
+    fn a_block_pattern_that_is_not_a_valid_glob_blocks_and_an_approve_one_matches_nothing() {
+        // `**.pem` and `**.md` are not valid globs.
+        let rules = vec![
+            ApprovalRule {
+                patterns: vec!["**.pem".to_string()],
+                action: ApprovalAction::Block,
+                ..Default::default()
+            },
+            ApprovalRule {
+                patterns: vec!["**.md".to_string()],
+                action: ApprovalAction::Approve,
+                ..Default::default()
+            },
+        ];
+        let result = evaluate_approval_rules(&rules, &["docs/guide.md"]).unwrap();
+        assert_eq!(result.action, ApprovalAction::Block);
+        let approve_only = &rules[1..];
+        let result = evaluate_approval_rules(approve_only, &["docs/guide.md"]).unwrap();
+        assert_eq!(result.action, ApprovalAction::Review);
     }
 
     #[test]
