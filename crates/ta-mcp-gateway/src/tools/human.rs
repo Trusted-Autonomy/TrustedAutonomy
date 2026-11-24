@@ -86,19 +86,25 @@ pub fn handle_ask_human(
 
         let root = state.config.workspace_root.clone();
 
-        // Find goal_id: look for any active agent session that has one, or
-        // fall back to the most recent goal in the store.
-        let goal_id = state
-            .active_agents
-            .values()
-            .find_map(|session| session.goal_run_id)
-            .or_else(|| {
-                state
-                    .goal_store
-                    .list()
-                    .ok()
-                    .and_then(|goals| goals.into_iter().last().map(|g| g.goal_run_id))
-            });
+        // Find goal_id: the calling agent's own goal, else the only active
+        // goal, else (no active agent sessions at all) the most recent goal
+        // in the store.
+        let goal_id = state.resolve_goal_for_question().or_else(|| {
+            if state
+                .active_agents
+                .values()
+                .any(|session| session.goal_run_id.is_some())
+            {
+                // Several active goals and no way to tell which is calling:
+                // leave the question unattributed rather than guess.
+                return None;
+            }
+            state
+                .goal_store
+                .list()
+                .ok()
+                .and_then(|goals| goals.into_iter().last().map(|g| g.goal_run_id))
+        });
 
         (root, goal_id)
     };

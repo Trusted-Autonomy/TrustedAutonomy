@@ -1292,6 +1292,22 @@ impl GatewayState {
         self.active_agents.get(&agent_id)?.goal_run_id
     }
 
+    /// Goal a human-facing question should be attributed to: the calling
+    /// agent's own goal (`TA_AGENT_ID`), else the only goal with an active
+    /// agent session. With several active goals and no way to tell which one
+    /// is calling, returns `None` rather than guessing.
+    pub fn resolve_goal_for_question(&self) -> Option<Uuid> {
+        if let Some(id) = self.resolve_current_goal_run_id() {
+            return Some(id);
+        }
+        let mut goals = self
+            .active_agents
+            .values()
+            .filter_map(|session| session.goal_run_id);
+        let first = goals.next()?;
+        goals.all(|g| g == first).then_some(first)
+    }
+
     /// Look up the current goal's resolved experiment-override value for
     /// `key`, if any. Generic: this method (and every caller of it) never
     /// hardcodes what a key means, only that some tool handler decided to
@@ -3990,6 +4006,35 @@ mod tests {
         }
 
         std::env::remove_var("TA_AGENT_ID");
+    }
+
+    #[test]
+    fn question_goal_is_the_calling_agents_goal_not_an_arbitrary_one() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let (server, _dir) = test_server();
+        let mine = Uuid::new_v4();
+        {
+            let mut state = server.state.lock().unwrap();
+            for i in 0..8 {
+                state.touch_agent_session(&format!("other-{i}"), "claude", Some(Uuid::new_v4()));
+            }
+            state.touch_agent_session("me", "claude", Some(mine));
+        }
+        std::env::set_var("TA_AGENT_ID", "me");
+        let resolved = server.state.lock().unwrap().resolve_goal_for_question();
+        std::env::remove_var("TA_AGENT_ID");
+        assert_eq!(resolved, Some(mine));
+    }
+
+    #[test]
+    fn question_goal_is_none_when_several_goals_and_caller_unknown() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let (server, _dir) = test_server();
+        std::env::remove_var("TA_AGENT_ID");
+        let mut state = server.state.lock().unwrap();
+        state.touch_agent_session("a", "claude", Some(Uuid::new_v4()));
+        state.touch_agent_session("b", "claude", Some(Uuid::new_v4()));
+        assert_eq!(state.resolve_goal_for_question(), None);
     }
 
     #[test]
