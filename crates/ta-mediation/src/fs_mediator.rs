@@ -139,8 +139,14 @@ impl ResourceMediator for FsMediator {
         let staged_path = staged_path.as_path();
 
         let diff = if source_path.exists() && staged_path.exists() {
-            let original = fs::read_to_string(&source_path).unwrap_or_default();
-            let modified = fs::read_to_string(staged_path).unwrap_or_default();
+            let read = |path: &Path| {
+                fs::read(path).map_err(|source| MediationError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            };
+            let original = read(&source_path)?;
+            let modified = read(staged_path)?;
             if original == modified {
                 None
             } else {
@@ -444,6 +450,22 @@ mod tests {
         assert!(mediator.stage(empty).is_ok());
     }
 
+    #[test]
+    fn preview_reports_a_change_between_non_utf8_files() {
+        let (mediator, staging_path, source_path) = setup();
+        fs::write(source_path.join("blob.bin"), [0xff, 0xfe, 0x01]).unwrap();
+        fs::write(staging_path.join("blob.bin"), [0xff, 0xfe, 0x02]).unwrap();
+
+        let staged = StagedMutation {
+            mutation_id: Uuid::new_v4(),
+            action: ProposedAction::new("fs", "write", "fs://workspace/blob.bin"),
+            staged_at: Utc::now(),
+            preview: None,
+            staging_ref: staging_path.join("blob.bin").to_string_lossy().to_string(),
+        };
+        let preview = mediator.preview(&staged).unwrap();
+        assert!(preview.diff.is_some(), "different bytes must show a diff");
+    }
     #[test]
     fn invalid_uri_rejected() {
         let (mediator, _, _) = setup();
