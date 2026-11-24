@@ -97,7 +97,13 @@ impl ToolCallInterceptor {
             .and_then(|v| v.as_str())
             .map(|s| {
                 if s.len() > 60 {
-                    format!("{}...", &s[..57])
+                    // Cut on a char boundary: a fixed byte offset can land inside
+                    // a multi-byte character.
+                    let mut end = 57;
+                    while !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}...", &s[..end])
                 } else {
                     s.to_string()
                 }
@@ -215,5 +221,17 @@ mod tests {
         let roundtrip: PendingAction = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip.tool_name, "test_tool");
         assert_eq!(roundtrip.kind, ActionKind::StateChanging);
+    }
+
+    #[test]
+    fn long_non_ascii_title_does_not_panic_and_is_truncated() {
+        let interceptor = ToolCallInterceptor::new();
+        // 2-byte characters: byte 57 is not a char boundary for this string.
+        let title = "\u{e9}".repeat(40);
+        let action = interceptor
+            .classify("external_tool", &serde_json::json!({ "title": title }))
+            .expect("external tool is captured");
+        assert!(action.description.contains("..."));
+        assert!(action.description.chars().count() < 120);
     }
 }
