@@ -201,7 +201,7 @@ impl RuntimeAdapter for BareProcessRuntime {
 /// batch-file wrappers.  `Command::new("claude")` only finds `claude.exe`,
 /// not `claude.cmd`, so spawn fails with NotFound even when the tool is
 /// on `PATH`.  We resolve via `which::which()` (which respects `PATHEXT`)
-/// and wrap `.cmd`/`.bat` files in `cmd.exe /c` so they execute correctly.
+/// and launch the resolved `.cmd`/`.bat` path through [`batch_script_command`].
 ///
 /// On non-Windows, or when `which` doesn't find the command, falls back to
 /// `Command::new(command)` (original behaviour — unchanged).
@@ -218,18 +218,28 @@ fn build_command(command: &str, args: &[String]) -> Command {
                 tracing::debug!(
                     command = command,
                     resolved = %resolved.display(),
-                    "Wrapping .cmd/.bat in cmd.exe /c"
+                    "Launching .cmd/.bat script"
                 );
-                let mut cmd = Command::new("cmd");
-                cmd.arg("/c").arg(resolved);
-                for arg in args {
-                    cmd.arg(arg);
-                }
-                return cmd;
+                return batch_script_command(&resolved, args);
             }
         }
     }
     let mut cmd = Command::new(command);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    cmd
+}
+
+/// Command that runs a resolved `.cmd`/`.bat` script with `args`.
+///
+/// The script path is the program itself, not an argument to a hand-built
+/// `cmd /c` line. On Windows the standard library then quotes each argument
+/// for the batch interpreter and rejects arguments it cannot quote safely, so
+/// prompt text containing quotes, `&` or `%VAR%` stays data.
+#[cfg(any(windows, test))]
+fn batch_script_command(script: &std::path::Path, args: &[String]) -> Command {
+    let mut cmd = Command::new(script);
     for arg in args {
         cmd.arg(arg);
     }
@@ -596,5 +606,15 @@ mod tests {
         rt.inject_credentials(handle.as_mut(), &creds)
             .expect("inject_credentials should succeed");
         let _ = handle.wait();
+    }
+
+    #[test]
+    fn batch_script_is_launched_directly_without_a_shell_wrapper() {
+        let script = std::path::Path::new("C:\\tools\\claude.cmd");
+        let args = vec!["--print".to_string(), "a \"b\" & c %PATH%".to_string()];
+        let cmd = batch_script_command(script, &args);
+        assert_eq!(cmd.get_program(), script.as_os_str());
+        let got: Vec<_> = cmd.get_args().collect();
+        assert_eq!(got, ["--print", "a \"b\" & c %PATH%"]);
     }
 }
