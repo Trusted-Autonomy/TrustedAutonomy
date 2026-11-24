@@ -26,6 +26,7 @@ pub mod checkpoint;
 pub mod drift;
 pub mod error;
 pub mod event;
+mod fsutil;
 pub mod hasher;
 pub mod ledger;
 pub mod log;

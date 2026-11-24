@@ -7,8 +7,8 @@
 // audit ledger at `.ta/goal-audit.jsonl` records one entry per goal
 // lifecycle completion. Hash chaining provides tamper detection.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::AuditError;
+use crate::fsutil::AppendLock;
 use crate::hasher;
 
 // ── AuditDisposition ──────────────────────────────────────────────────────────
@@ -186,14 +187,19 @@ impl AuditEntry {
 /// Each entry is hash-chained to the previous one for tamper detection.
 /// One entry per terminal goal lifecycle outcome.
 pub struct GoalAuditLedger {
-    writer: BufWriter<File>,
-    #[allow(dead_code)]
+    /// Opened for reading and appending. Appends and the re-read of the chain
+    /// head happen under an exclusive lock on this file.
+    file: File,
     path: PathBuf,
     last_hash: Option<String>,
     /// Timestamp of the most recently appended entry (for ordering validation).
     last_recorded_at: Option<DateTime<Utc>>,
     /// Number of entries in the ledger (existing plus appended this session).
     entry_count: usize,
+    /// Length of the file that `last_hash`, `last_recorded_at` and
+    /// `entry_count` describe. A different length means another writer
+    /// appended, and the state is re-read before the next append.
+    synced_len: u64,
     /// Signs the chain head into the state directory every few entries (CR-42).
     /// Present only for a project's real `.ta/goal-audit.jsonl` with an audit key.
     checkpoints: Option<crate::checkpoint::CheckpointSink>,
@@ -211,31 +217,31 @@ impl GoalAuditLedger {
             })?;
         }
 
-        let (last_hash, last_recorded_at, entry_count) = if path.exists() {
-            Self::read_tail_state(&path)?
-        } else {
-            (None, None, 0)
-        };
-
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|source| AuditError::OpenFailed {
-                path: path.clone(),
-                source,
-            })?;
+        let file = crate::fsutil::open_append(&path).map_err(|source| AuditError::OpenFailed {
+            path: path.clone(),
+            source,
+        })?;
 
         let checkpoints = Self::checkpoint_sink_for(&path);
 
-        Ok(Self {
-            writer: BufWriter::new(file),
+        let mut ledger = Self {
+            file,
             path,
-            last_hash,
-            last_recorded_at,
-            entry_count,
+            last_hash: None,
+            last_recorded_at: None,
+            entry_count: 0,
+            synced_len: 0,
             checkpoints,
-        })
+        };
+        {
+            let _lock =
+                AppendLock::acquire(&ledger.file).map_err(|source| AuditError::LockFailed {
+                    path: ledger.path.clone(),
+                    source,
+                })?;
+            ledger.resync()?;
+        }
+        Ok(ledger)
     }
 
     /// A checkpoint sink only for `<project>/.ta/goal-audit.jsonl` itself (not
@@ -259,30 +265,52 @@ impl GoalAuditLedger {
 
     /// Append an entry to the ledger, setting its hash chain link.
     ///
+    /// The chain head is re-read from the file under an exclusive lock when
+    /// another handle or process has appended since this one last looked, so
+    /// concurrent writers extend one chain instead of forking it. The
+    /// in-memory chain state only moves once the entry is on disk.
+    ///
     /// Returns `Err(AuditError::OutOfOrderTimestamp)` if the new entry's
     /// `recorded_at` is earlier than the previous entry's timestamp. Callers
     /// that need to handle clock-skew gracefully can use `append_unchecked`.
     pub fn append(&mut self, entry: &mut AuditEntry) -> Result<(), AuditError> {
-        // Ordering check: new entry must be ≥ last entry's recorded_at.
-        if let Some(ref prev_ts) = self.last_recorded_at {
-            if entry.recorded_at < *prev_ts {
-                return Err(AuditError::OutOfOrderTimestamp {
-                    index: self.entry_count,
-                    prev_ts: prev_ts.to_rfc3339(),
-                    entry_ts: entry.recorded_at.to_rfc3339(),
-                });
+        {
+            let _lock =
+                AppendLock::acquire(&self.file).map_err(|source| AuditError::LockFailed {
+                    path: self.path.clone(),
+                    source,
+                })?;
+            if self.file.metadata()?.len() != self.synced_len {
+                self.resync()?;
             }
+
+            // Ordering check: new entry must be ≥ last entry's recorded_at.
+            if let Some(prev_ts) = &self.last_recorded_at {
+                if entry.recorded_at < *prev_ts {
+                    return Err(AuditError::OutOfOrderTimestamp {
+                        index: self.entry_count,
+                        prev_ts: prev_ts.to_rfc3339(),
+                        entry_ts: entry.recorded_at.to_rfc3339(),
+                    });
+                }
+            }
+
+            entry.previous_hash = self.last_hash.clone();
+
+            let json = serde_json::to_string(entry)?;
+            let line = format!("{json}\n");
+            if let Err(e) = self.file.write_all(line.as_bytes()) {
+                // Do not leave a partial line behind: it would break the chain
+                // for every entry written after it.
+                let _ = self.file.set_len(self.synced_len);
+                return Err(e.into());
+            }
+
+            self.last_hash = Some(hasher::hash_str(&json));
+            self.last_recorded_at = Some(entry.recorded_at);
+            self.entry_count += 1;
+            self.synced_len += line.len() as u64;
         }
-
-        entry.previous_hash = self.last_hash.clone();
-
-        let json = serde_json::to_string(entry)?;
-        self.last_hash = Some(hasher::hash_str(&json));
-        self.last_recorded_at = Some(entry.recorded_at);
-        self.entry_count += 1;
-
-        writeln!(self.writer, "{}", json)?;
-        self.writer.flush()?;
 
         if let Some(sink) = &self.checkpoints {
             if self
@@ -358,16 +386,12 @@ impl GoalAuditLedger {
         Ok(true)
     }
 
-    /// Read the tail state (last hash, last recorded_at, entry count) from an existing ledger.
-    #[allow(clippy::type_complexity)]
-    fn read_tail_state(
-        path: &Path,
-    ) -> Result<(Option<String>, Option<DateTime<Utc>>, usize), AuditError> {
-        let file = File::open(path).map_err(|source| AuditError::OpenFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let reader = BufReader::new(file);
+    /// Re-read the chain head, last timestamp and entry count from the file.
+    /// The caller holds the append lock, so the file cannot change under it.
+    fn resync(&mut self) -> Result<(), AuditError> {
+        let len = self.file.metadata()?.len();
+        self.file.seek(SeekFrom::Start(0))?;
+        let reader = BufReader::new(&self.file);
         let mut last_line: Option<String> = None;
         let mut last_ts: Option<DateTime<Utc>> = None;
         let mut count = 0usize;
@@ -383,8 +407,11 @@ impl GoalAuditLedger {
             }
         }
 
-        let last_hash = last_line.map(|line| hasher::hash_str(&line));
-        Ok((last_hash, last_ts, count))
+        self.last_hash = last_line.map(|line| hasher::hash_str(&line));
+        self.last_recorded_at = last_ts;
+        self.entry_count = count;
+        self.synced_len = len;
+        Ok(())
     }
 
     /// Validate that all entries in the ledger have monotonically non-decreasing
@@ -923,5 +950,40 @@ mod tests {
             let parsed: AuditDisposition = s.parse().unwrap();
             assert_eq!(d, parsed);
         }
+    }
+
+    #[test]
+    fn failed_write_does_not_advance_chain_state() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("goal-audit.jsonl");
+        let mut ledger = GoalAuditLedger::open(&path).unwrap();
+        let mut first = make_entry("First", AuditDisposition::Applied);
+        ledger.append(&mut first).unwrap();
+        let hash_before = ledger.last_hash.clone();
+        let count_before = ledger.entry_count;
+
+        // Swap the file for a read-only handle so the next write fails.
+        ledger.file = File::open(&path).unwrap();
+        let mut second = make_entry("Second", AuditDisposition::Applied);
+        assert!(ledger.append(&mut second).is_err());
+
+        assert_eq!(ledger.last_hash, hash_before, "chain head must not move");
+        assert_eq!(ledger.entry_count, count_before, "count must not move");
+    }
+
+    #[test]
+    fn two_open_handles_keep_one_linear_chain() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("goal-audit.jsonl");
+        let mut a = GoalAuditLedger::open(&path).unwrap();
+        let mut b = GoalAuditLedger::open(&path).unwrap();
+        for i in 0..3 {
+            let mut e = make_entry(&format!("a{i}"), AuditDisposition::Applied);
+            a.append(&mut e).unwrap();
+            let mut e = make_entry(&format!("b{i}"), AuditDisposition::Applied);
+            b.append(&mut e).unwrap();
+        }
+        assert!(GoalAuditLedger::verify_chain(&path).unwrap());
+        assert_eq!(GoalAuditLedger::read_all(&path).unwrap().len(), 6);
     }
 }

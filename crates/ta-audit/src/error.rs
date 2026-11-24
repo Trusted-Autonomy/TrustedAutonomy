@@ -54,4 +54,15 @@ pub enum AuditError {
         prev_ts: String,
         entry_ts: String,
     },
+
+    /// The audit file could not be locked for appending.
+    #[error(
+        "failed to lock {path} for appending: {source}. Appends are serialised with a file lock \
+         so concurrent writers keep one hash chain; retry, and check that no other process is \
+         holding the file"
+    )]
+    LockFailed {
+        path: PathBuf,
+        source: std::io::Error,
+    },
 }

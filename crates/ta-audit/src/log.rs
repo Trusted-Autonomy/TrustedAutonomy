@@ -8,27 +8,34 @@
 // hash chain. This means any tampering (inserting, deleting, or modifying
 // events) can be detected by verifying the chain.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use crate::attestation::AttestationBackend;
 use crate::error::AuditError;
 use crate::event::AuditEvent;
+use crate::fsutil::AppendLock;
 use crate::hasher;
 
 /// An append-only audit log backed by a JSONL file.
 ///
-/// In Rust, `BufWriter` wraps a `File` and batches writes for performance.
-/// We flush after each event to ensure durability.
+/// Each event is written with a single write to a file opened for appending,
+/// under an exclusive lock, so the log is durable as far as the operating
+/// system's page cache.
 ///
 /// An optional `AttestationBackend` can be attached via `with_attestation()`.
 /// When set, every appended event is cryptographically signed before writing.
 pub struct AuditLog {
-    writer: BufWriter<File>,
+    /// Opened for reading and appending. The chain head is re-read and the
+    /// event appended under an exclusive lock on this file.
+    file: File,
     path: PathBuf,
     /// Hash of the last event written — used to set `previous_hash` on the next event.
     last_hash: Option<String>,
+    /// Length of the file that `last_hash` describes. A different length means
+    /// another writer appended, and `last_hash` is re-read before the next append.
+    synced_len: u64,
     /// Optional cryptographic attestation backend.
     attestation: Option<Box<dyn AttestationBackend>>,
 }
@@ -41,30 +48,31 @@ impl AuditLog {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AuditError> {
         let path = path.as_ref().to_path_buf();
 
-        // Recover the last hash from any existing log content.
-        let last_hash = if path.exists() {
-            Self::read_last_hash(&path)?
-        } else {
-            None
-        };
-
         // Open in append mode — this ensures we never overwrite existing data.
         // `create(true)` creates the file if it doesn't exist.
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|source| AuditError::OpenFailed {
-                path: path.clone(),
-                source,
-            })?;
+        let file = crate::fsutil::open_append(&path).map_err(|source| AuditError::OpenFailed {
+            path: path.clone(),
+            source,
+        })?;
 
-        Ok(Self {
-            writer: BufWriter::new(file),
+        let mut log = Self {
+            file,
             path,
-            last_hash,
+            last_hash: None,
+            synced_len: 0,
             attestation: None,
-        })
+        };
+
+        // Recover the last hash from any existing log content.
+        {
+            let _lock =
+                AppendLock::acquire(&log.file).map_err(|source| AuditError::LockFailed {
+                    path: log.path.clone(),
+                    source,
+                })?;
+            log.resync()?;
+        }
+        Ok(log)
     }
 
     /// Attach an attestation backend.  When set, every event appended after
@@ -79,8 +87,20 @@ impl AuditLog {
     /// Automatically sets the `previous_hash` field to chain this event
     /// to the last one.  If an attestation backend is configured, the event
     /// is signed (canonical form → signature) before serialization.
-    /// Flushes to disk after writing.
+    ///
+    /// The chain head is re-read from the file under an exclusive lock when
+    /// another handle or process has appended since this one last looked, so
+    /// concurrent writers extend one chain instead of forking it. The
+    /// in-memory chain head only moves once the event is written.
     pub fn append(&mut self, event: &mut AuditEvent) -> Result<(), AuditError> {
+        let _lock = AppendLock::acquire(&self.file).map_err(|source| AuditError::LockFailed {
+            path: self.path.clone(),
+            source,
+        })?;
+        if self.file.metadata()?.len() != self.synced_len {
+            self.resync()?;
+        }
+
         // Link this event to the previous one.
         event.previous_hash = self.last_hash.clone();
 
@@ -98,15 +118,18 @@ impl AuditLog {
 
         // Serialize to a single JSON line (no pretty-printing).
         let json = serde_json::to_string(event)?;
+        let line = format!("{json}\n");
 
-        // Compute and store the hash of this event for the next link.
+        // One write of the whole line. A partial line is cut back off so it
+        // cannot break the chain for the events written after it.
+        if let Err(e) = self.file.write_all(line.as_bytes()) {
+            let _ = self.file.set_len(self.synced_len);
+            return Err(e.into());
+        }
+
+        // Only now does the chain head move to this event.
         self.last_hash = Some(hasher::hash_str(&json));
-
-        // Write the JSON line followed by a newline.
-        writeln!(self.writer, "{}", json)?;
-
-        // Flush to ensure durability — data is written to the OS.
-        self.writer.flush()?;
+        self.synced_len += line.len() as u64;
 
         Ok(())
     }
@@ -179,23 +202,14 @@ impl AuditLog {
         &self.path
     }
 
-    /// Read the hash of the last event in an existing log file.
-    fn read_last_hash(path: &Path) -> Result<Option<String>, AuditError> {
-        let file = File::open(path).map_err(|source| AuditError::OpenFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let reader = BufReader::new(file);
-        let mut last_line: Option<String> = None;
-
-        for line in reader.lines() {
-            let line = line?;
-            if !line.trim().is_empty() {
-                last_line = Some(line);
-            }
-        }
-
-        Ok(last_line.map(|line| hasher::hash_str(&line)))
+    /// Re-read the hash of the last event from the file. The caller holds the
+    /// append lock, so the file cannot change under it.
+    fn resync(&mut self) -> Result<(), AuditError> {
+        let len = self.file.metadata()?.len();
+        self.last_hash =
+            crate::fsutil::last_nonblank_line(&mut self.file)?.map(|line| hasher::hash_str(&line));
+        self.synced_len = len;
+        Ok(())
     }
 }
 
@@ -300,5 +314,44 @@ mod tests {
         // Chain should still be valid
         assert!(AuditLog::verify_chain(&log_path).unwrap());
         assert_eq!(AuditLog::read_all(&log_path).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn two_open_handles_keep_one_linear_chain() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.jsonl");
+        let mut a = AuditLog::open(&log_path).unwrap();
+        let mut b = AuditLog::open(&log_path).unwrap();
+        for i in 0..3 {
+            let mut e = AuditEvent::new(format!("a{i}"), AuditAction::ToolCall);
+            a.append(&mut e).unwrap();
+            let mut e = AuditEvent::new(format!("b{i}"), AuditAction::ToolCall);
+            b.append(&mut e).unwrap();
+        }
+        assert!(AuditLog::verify_chain(&log_path).unwrap());
+        assert_eq!(AuditLog::read_all(&log_path).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn concurrent_writers_keep_one_linear_chain() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.jsonl");
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let path = log_path.clone();
+                std::thread::spawn(move || {
+                    let mut log = AuditLog::open(&path).unwrap();
+                    for i in 0..25 {
+                        let mut e = AuditEvent::new(format!("t{t}-{i}"), AuditAction::ToolCall);
+                        log.append(&mut e).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(AuditLog::verify_chain(&log_path).unwrap());
+        assert_eq!(AuditLog::read_all(&log_path).unwrap().len(), 100);
     }
 }
