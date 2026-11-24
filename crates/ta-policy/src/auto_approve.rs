@@ -429,6 +429,10 @@ fn resolve_agent_config<'a>(
     }
 }
 
+/// Placeholder phase used when the project and agent `allowed_phases` lists
+/// share no phase. It appears in the refusal message and equals no real phase.
+const NO_COMMON_PHASE: &str = "<no phase is allowed by both project and agent>";
+
 /// Merge conditions — take the most restrictive of each.
 fn merge_conditions(
     base: &crate::document::AutoApproveConditions,
@@ -464,17 +468,25 @@ fn merge_conditions(
         require_clean_clippy: base.require_clean_clippy || overlay.require_clean_clippy,
         test_command: overlay.test_command.clone(),
         lint_command: overlay.lint_command.clone(),
-        // Intersection of allowed phases (more restrictive).
+        // Intersection of allowed phases (more restrictive). An empty list means
+        // "any phase", so two lists that share nothing must not collapse to empty:
+        // they keep a placeholder no real phase equals, so every draft is refused.
         allowed_phases: if base.allowed_phases.is_empty() {
             overlay.allowed_phases.clone()
         } else if overlay.allowed_phases.is_empty() {
             base.allowed_phases.clone()
         } else {
-            base.allowed_phases
+            let shared: Vec<String> = base
+                .allowed_phases
                 .iter()
                 .filter(|p| overlay.allowed_phases.contains(p))
                 .cloned()
-                .collect()
+                .collect();
+            if shared.is_empty() {
+                vec![NO_COMMON_PHASE.to_string()]
+            } else {
+                shared
+            }
         },
         verification_timeout_secs: base
             .verification_timeout_secs
@@ -758,5 +770,59 @@ mod tests {
         let draft = make_draft(&["a.rs"]); // no plan_phase set
         let result = should_auto_approve_draft(&draft, &doc);
         assert!(!result.is_approved());
+    }
+
+    fn agent_override_with(conditions: AutoApproveConditions) -> AgentPolicyOverride {
+        AgentPolicyOverride {
+            auto_approve: Some(AutoApproveDraftConfig {
+                enabled: true,
+                conditions,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn agent_allowed_paths_disjoint_from_project_never_auto_approves() {
+        let mut doc = make_doc(true);
+        doc.defaults.auto_approve.drafts.conditions.allowed_paths = vec!["src/**".to_string()];
+        doc.agents.insert(
+            "narrow-agent".to_string(),
+            agent_override_with(AutoApproveConditions {
+                allowed_paths: vec!["docs/**".to_string()],
+                ..Default::default()
+            }),
+        );
+        for path in ["secrets/token.txt", "src/lib.rs", "docs/guide.md"] {
+            let mut draft = make_draft(&[path]);
+            draft.agent_id = "narrow-agent".to_string();
+            assert!(
+                !should_auto_approve_draft(&draft, &doc).is_approved(),
+                "{path} must not be auto-approved when the project and agent allow lists share nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_allowed_phases_disjoint_from_project_never_auto_approves() {
+        let mut doc = make_doc(true);
+        doc.defaults.auto_approve.drafts.conditions.allowed_phases = vec!["v1".to_string()];
+        doc.agents.insert(
+            "narrow-agent".to_string(),
+            agent_override_with(AutoApproveConditions {
+                allowed_phases: vec!["v2".to_string()],
+                ..Default::default()
+            }),
+        );
+        for phase in ["v1", "v2", "v3"] {
+            let mut draft = make_draft(&["a.rs"]);
+            draft.agent_id = "narrow-agent".to_string();
+            draft.plan_phase = Some(phase.to_string());
+            assert!(
+                !should_auto_approve_draft(&draft, &doc).is_approved(),
+                "phase {phase} must not be auto-approved when the project and agent phase lists share nothing"
+            );
+        }
     }
 }

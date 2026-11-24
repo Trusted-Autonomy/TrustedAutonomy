@@ -86,6 +86,11 @@ impl AccessFilter {
     /// Merge two filters with tighten-only semantics:
     /// - denied lists are unioned (more restrictions)
     /// - allowed lists are intersected (if both non-empty), or the non-empty one wins
+    ///
+    /// Two non-empty allow lists keep the patterns that one side nests inside
+    /// the other (see [`pattern_nested_in`]). An empty allow list means "allow
+    /// all", so when the two lists share nothing the merged filter denies
+    /// everything (`*` is added to `denied`) instead of becoming unrestricted.
     pub fn tighten(&self, other: &AccessFilter) -> AccessFilter {
         // Union of denied (more restrictions).
         let mut denied = self.denied.clone();
@@ -101,15 +106,44 @@ impl AccessFilter {
         } else if other.allowed.is_empty() {
             self.allowed.clone()
         } else {
-            self.allowed
-                .iter()
-                .filter(|p| other.allowed.contains(p))
-                .cloned()
-                .collect()
+            let mut kept: Vec<String> = Vec::new();
+            for (mine, theirs) in [
+                (&self.allowed, &other.allowed),
+                (&other.allowed, &self.allowed),
+            ] {
+                for p in mine {
+                    if theirs.iter().any(|q| pattern_nested_in(p, q)) && !kept.contains(p) {
+                        kept.push(p.clone());
+                    }
+                }
+            }
+            if kept.is_empty() {
+                let deny_all = "*".to_string();
+                if !denied.contains(&deny_all) {
+                    denied.push(deny_all);
+                }
+            }
+            kept
         };
 
         AccessFilter { allowed, denied }
     }
+}
+
+/// True when everything `inner` can match is also matched by `outer`.
+///
+/// Conservative: identical patterns, or an `outer` made of a literal prefix
+/// followed only by `*`s (`src/**`, `docs/*`, `*`) while `inner` starts with
+/// that same literal prefix. Anything else is treated as not nested, which for
+/// an intersection errs toward permitting less.
+fn pattern_nested_in(inner: &str, outer: &str) -> bool {
+    if inner == outer {
+        return true;
+    }
+    let prefix = outer.trim_end_matches('*');
+    prefix.len() < outer.len()
+        && !prefix.contains(['*', '?', '[', ']'])
+        && inner.starts_with(prefix)
 }
 
 /// Match a pattern against input. Supports glob patterns via the `glob` crate,
@@ -258,6 +292,35 @@ mod tests {
         assert_eq!(merged.allowed, vec!["only-this".to_string()]);
     }
 
+    #[test]
+    fn tighten_disjoint_allowed_lists_permits_nothing() {
+        let a = AccessFilter::from_allowed(vec!["src/**".to_string()]);
+        let b = AccessFilter::from_allowed(vec!["docs/**".to_string()]);
+        let merged = a.tighten(&b);
+        assert!(!merged.permits("src/lib.rs"));
+        assert!(!merged.permits("docs/readme.md"));
+        assert!(!merged.permits("secrets/token.txt"));
+    }
+
+    #[test]
+    fn tighten_keeps_the_narrower_of_nested_globs() {
+        let a = AccessFilter::from_allowed(vec!["src/**".to_string()]);
+        let b = AccessFilter::from_allowed(vec!["src/lib/**".to_string()]);
+        for merged in [a.tighten(&b), b.tighten(&a)] {
+            assert!(merged.permits("src/lib/mod.rs"));
+            assert!(!merged.permits("src/main.rs"));
+            assert!(!merged.permits("docs/readme.md"));
+        }
+    }
+
+    #[test]
+    fn tighten_does_not_treat_a_literal_class_match_as_nesting() {
+        // `a?` matches the text `a*`, but `a*` also matches `abc`, which `a?` does not.
+        let a = AccessFilter::from_allowed(vec!["a*".to_string()]);
+        let b = AccessFilter::from_allowed(vec!["a?".to_string()]);
+        let merged = a.tighten(&b);
+        assert!(!merged.permits("abc"));
+    }
     #[test]
     fn tighten_deduplicates_denied() {
         let a = AccessFilter::new(vec![], vec!["x".to_string()]);
