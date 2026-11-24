@@ -44,12 +44,16 @@ pub fn cache_root(project_root: &Path) -> PathBuf {
 
 /// True when `relative_path` (relative to the project root) is the build cache
 /// or inside it. Used to keep it out of reach of the agent's file tools.
+/// Components are compared the way a case-insensitive, Windows-tolerant
+/// filesystem would resolve them (trailing dots/spaces, stream suffixes, 8.3
+/// short names), so an aliased spelling is recognised too.
 pub fn is_cache_path(relative_path: &str) -> bool {
     let normalized = relative_path.replace('\\', "/");
     let mut parts = normalized.split('/').filter(|p| !p.is_empty() && *p != ".");
     matches!(
         (parts.next(), parts.next()),
-        (Some(a), Some(b)) if a.eq_ignore_ascii_case(".ta") && b.eq_ignore_ascii_case("build-cache")
+        (Some(a), Some(b)) if crate::path_safety::component_aliases(a, ".ta")
+            && crate::path_safety::component_aliases(b, "build-cache")
     )
 }
 
@@ -674,6 +678,29 @@ dependencies = ["serde"]
             assert!(is_cache_path(p), "{p}");
         }
         for p in ["src/lib.rs", ".ta/workflow.toml", ".ta", "build-cache/x"] {
+            assert!(!is_cache_path(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn cache_paths_are_recognised_through_filesystem_aliases() {
+        for p in [
+            ".ta./build-cache/k",
+            ".ta /build-cache/k",
+            ".ta/build-cache./k",
+            ".ta/build-cache /k",
+            ".ta/build-cache::$DATA",
+            ".ta\\BUILD-C~1\\k",
+            ".TA./Build-Cache./k",
+            ".t\u{200B}a/build-cache/k",
+        ] {
+            assert!(is_cache_path(p), "{p}");
+        }
+        for p in [
+            ".ta/build-cache.old/k",
+            ".tab/build-cache/k",
+            ".ta/builds/k",
+        ] {
             assert!(!is_cache_path(p), "{p}");
         }
     }
