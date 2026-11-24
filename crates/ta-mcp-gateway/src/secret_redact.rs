@@ -16,7 +16,19 @@ use serde_json::Value;
 pub const REDACTED: &str = "[REDACTED]";
 
 fn is_secret_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase().replace('-', "_");
+    // Normalise camelCase / kebab-case to snake_case (`accessToken` ->
+    // `access_token`) so one list covers every spelling.
+    let mut k = String::with_capacity(key.len() + 4);
+    for (i, c) in key.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            k.push('_');
+        }
+        k.push(if c == '-' {
+            '_'
+        } else {
+            c.to_ascii_lowercase()
+        });
+    }
     const EXACT: &[&str] = &[
         "token",
         "access_token",
@@ -32,6 +44,7 @@ fn is_secret_key(key: &str) -> bool {
         "passwd",
         "passphrase",
         "secret",
+        "secret_key",
         "client_secret",
         "authorization",
         "cookie",
@@ -41,7 +54,10 @@ fn is_secret_key(key: &str) -> bool {
         "credentials",
     ];
     EXACT.contains(&k.as_str())
+        || k.ends_with("_token")
         || k.ends_with("_secret")
+        || k.ends_with("_secret_key")
+        || k.ends_with("_access_key")
         || k.ends_with("_password")
         || k.ends_with("_api_key")
         || k.ends_with("_private_key")
@@ -57,7 +73,18 @@ const SECRET_PREFIXES: &[&str] = &[
     "xoxb-",
     "xoxp-",
     "xoxa-",
+    "xoxs-",
+    "xoxr-",
+    "ghu_",
+    "ghr_",
+    "glpat-",
+    "sk-proj-",
+    "AKIA",
 ];
+
+/// Prefixes too short to trust mid-word (`disk-...`): only matched at a
+/// word boundary.
+const BOUNDARY_PREFIXES: &[&str] = &["sk-"];
 
 fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '=')
@@ -89,6 +116,19 @@ pub fn redact_text(s: &str) -> String {
                     out.push_str(REDACTED);
                     rest = &rest[n..];
                     continue 'outer;
+                }
+            }
+        }
+        let at_boundary = !out.chars().next_back().is_some_and(is_token_char);
+        if at_boundary {
+            for p in BOUNDARY_PREFIXES {
+                if rest.starts_with(p) {
+                    let n = rest.find(|c: char| !is_token_char(c)).unwrap_or(rest.len());
+                    if n > p.len() + 8 {
+                        out.push_str(REDACTED);
+                        rest = &rest[n..];
+                        continue 'outer;
+                    }
                 }
             }
         }
@@ -257,5 +297,46 @@ mod tests {
             r#"{"password":"[REDACTED]"}"#
         );
         assert_eq!(redact_line("not json"), "not json");
+    }
+
+    #[test]
+    fn camel_case_and_common_token_key_names_are_redacted() {
+        let mut v = serde_json::json!({
+            "accessToken": "a", "clientSecret": "b", "github_token": "c",
+            "slack_token": "d", "secret_key": "e", "secretAccessKey": "f",
+            "input_tokens": 12, "max_tokens": 4096
+        });
+        redact_json(&mut v);
+        for k in [
+            "accessToken",
+            "clientSecret",
+            "github_token",
+            "slack_token",
+            "secret_key",
+            "secretAccessKey",
+        ] {
+            assert_eq!(v[k], REDACTED, "{k} must be redacted");
+        }
+        assert_eq!(v["input_tokens"], 12);
+        assert_eq!(v["max_tokens"], 4096);
+    }
+
+    #[test]
+    fn more_credential_shapes_in_text_are_redacted() {
+        for tok in [
+            "sk-proj-abcdefghijklmnop1234",
+            "ghu_abcdefghijklmnop1234",
+            "ghr_abcdefghijklmnop1234",
+            "xoxs-abcdefghijklmnop1234",
+            "glpat-abcdefghijklmnop1234",
+            "AKIAABCDEFGHIJKLMNOP",
+        ] {
+            let out = redact_text(&format!("key is {tok} ok"));
+            assert!(!out.contains(tok), "{tok} leaked: {out}");
+        }
+        assert_eq!(
+            redact_text("the disk-abcdefghijklmnop1234 mount"),
+            "the disk-abcdefghijklmnop1234 mount"
+        );
     }
 }
