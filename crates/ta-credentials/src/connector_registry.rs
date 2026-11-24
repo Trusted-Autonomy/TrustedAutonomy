@@ -65,23 +65,28 @@ pub struct ConnectorEntry {
 
 /// Every connector declared in `.ta/connectors.toml`, keyed by symbolic id.
 ///
-/// Access via [`ConnectorRegistry::load`] — returns an empty registry
-/// (never an error) when the file is missing or unparsable, matching
-/// `ta_actions::ActionPolicies::load`'s safe-default behavior.
+/// Access via [`ConnectorRegistry::load`]. A missing file is an empty
+/// registry. A file that exists but cannot be read or parsed is also empty,
+/// but is flagged `unreadable`: [`ConnectorRegistry::is_broker_mediated_credential`]
+/// then answers `true` for every credential, so a typo in the file withholds
+/// raw secrets from the agent's environment instead of releasing them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnectorRegistry {
     #[serde(default)]
     pub connectors: HashMap<String, ConnectorEntry>,
+    /// Set when `connectors.toml` exists but could not be read or parsed.
+    #[serde(skip)]
+    pub unreadable: bool,
 }
 
 impl ConnectorRegistry {
     /// Load the registry from `<ta_dir>/connectors.toml`.
     ///
-    /// A missing file or a parse failure both fall back to an empty
-    /// registry (logged at `warn` for the parse-failure case) rather than
-    /// erroring — the safe default when a connector isn't declared is "not
-    /// broker-mediated, no known credential", which every lookup call site
-    /// already handles explicitly.
+    /// A missing file is an empty registry. A file that cannot be read or
+    /// parsed is logged at `warn` and yields an empty registry flagged
+    /// `unreadable`, which fails closed for credential withholding (see
+    /// [`ConnectorRegistry::is_broker_mediated_credential`]). Fix the file
+    /// (the warning names the parse error) to restore normal behaviour.
     pub fn load(ta_dir: &Path) -> Self {
         let path = ta_dir.join("connectors.toml");
         if !path.exists() {
@@ -93,10 +98,18 @@ impl ConnectorRegistry {
                 tracing::warn!(
                     path = %path.display(),
                     error = %e,
-                    "failed to read connectors.toml; using empty connector registry"
+                    "failed to read connectors.toml; treating every credential as \
+                     broker-mediated until it is fixed"
                 );
-                Self::default()
+                Self::unreadable()
             }
+        }
+    }
+
+    fn unreadable() -> Self {
+        Self {
+            unreadable: true,
+            ..Self::default()
         }
     }
 
@@ -106,9 +119,10 @@ impl ConnectorRegistry {
             Err(e) => {
                 tracing::warn!(
                     error = %e,
-                    "failed to parse connectors.toml; using empty connector registry"
+                    "failed to parse connectors.toml; treating every credential as \
+                     broker-mediated until it is fixed"
                 );
-                Self::default()
+                Self::unreadable()
             }
         }
     }
@@ -121,11 +135,14 @@ impl ConnectorRegistry {
     /// Whether `credential_name` is declared as `broker_mediated = true` by
     /// any connector entry. Used by `bare_process.rs`'s env-injection path
     /// to decide whether a credential must be withheld from the agent's
-    /// direct environment (v0.17.6.3 item 5).
+    /// direct environment (v0.17.6.3 item 5). When the registry file could
+    /// not be read or parsed, every credential counts as mediated (withheld).
     pub fn is_broker_mediated_credential(&self, credential_name: &str) -> bool {
-        self.connectors
-            .values()
-            .any(|c| c.credential_name == credential_name && c.broker_mediated)
+        self.unreadable
+            || self
+                .connectors
+                .values()
+                .any(|c| c.credential_name == credential_name && c.broker_mediated)
     }
 
     /// Find the broker-mediated connector entry declaring `host` (v0.17.6.7)
@@ -300,5 +317,20 @@ hosts = ["github.com"]
 "#,
         );
         assert!(qualifies.has_shell_shim_connector());
+    }
+
+    #[test]
+    fn unreadable_registry_withholds_every_credential_from_the_agent_env() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("connectors.toml"),
+            b"[connectors.github]\ncredential_name = \"GITHUB_TOKEN\"\nbroker_mediated = tru e\n",
+        )
+        .unwrap();
+        let registry = ConnectorRegistry::load(dir.path());
+        assert!(registry.is_broker_mediated_credential("GITHUB_TOKEN"));
+        assert!(registry.is_broker_mediated_credential("ANYTHING_ELSE"));
+        // A well-formed file keeps the exact-match behaviour.
+        assert!(!ConnectorRegistry::default().is_broker_mediated_credential("GITHUB_TOKEN"));
     }
 }
