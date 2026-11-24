@@ -39,6 +39,14 @@ pub enum AuditError {
         source: std::io::Error,
     },
 
+    /// An agent id cannot be used as a single file name.
+    #[error(
+        "agent id {agent_id:?} cannot be used as a baseline file name: it must be a single \
+         file name with no path separators or drive prefix. Use a plain identifier such as \
+         'claude-code'"
+    )]
+    InvalidAgentId { agent_id: String },
+
     /// Attestation signing or verification failed.
     #[error("attestation failed: {0}")]
     AttestationFailed(String),

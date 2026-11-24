@@ -126,9 +126,27 @@ impl BaselineStore {
         Self { dir }
     }
 
+    /// The file for `agent_id`, which must be a single file name so it cannot
+    /// point outside the baselines directory.
+    fn path_for(&self, agent_id: &str) -> Result<PathBuf, crate::AuditError> {
+        use std::path::{Component, Path};
+        let file = format!("{agent_id}.json");
+        let mut components = Path::new(&file).components();
+        let single_name = matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        );
+        if agent_id.is_empty() || !single_name {
+            return Err(crate::AuditError::InvalidAgentId {
+                agent_id: agent_id.to_string(),
+            });
+        }
+        Ok(self.dir.join(file))
+    }
+
     /// Load a baseline for the given agent. Returns None if not found.
     pub fn load(&self, agent_id: &str) -> Result<Option<BehavioralBaseline>, crate::AuditError> {
-        let path = self.dir.join(format!("{}.json", agent_id));
+        let path = self.path_for(agent_id)?;
         if !path.exists() {
             return Ok(None);
         }
@@ -142,11 +160,11 @@ impl BaselineStore {
 
     /// Save a baseline for the given agent.
     pub fn save(&self, baseline: &BehavioralBaseline) -> Result<(), crate::AuditError> {
+        let path = self.path_for(&baseline.agent_id)?;
         fs::create_dir_all(&self.dir).map_err(|source| crate::AuditError::OpenFailed {
             path: self.dir.clone(),
             source,
         })?;
-        let path = self.dir.join(format!("{}.json", baseline.agent_id));
         let json = serde_json::to_string_pretty(baseline)?;
         fs::write(&path, json).map_err(|source| crate::AuditError::OpenFailed { path, source })?;
         Ok(())
@@ -1103,5 +1121,36 @@ mod tests {
         assert_eq!(json, "\"constitution_violation\"");
         let restored: DriftSignal = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, DriftSignal::ConstitutionViolation);
+    }
+
+    #[test]
+    fn baseline_store_rejects_agent_ids_that_are_not_a_single_file_name() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("baselines");
+        let store = BaselineStore::new(dir.clone());
+        let mut baseline = BehavioralBaseline {
+            agent_id: "../escaped".to_string(),
+            computed_at: Utc::now(),
+            goal_count: 1,
+            resource_patterns: vec![],
+            avg_artifact_count: 0.0,
+            avg_risk_score: 0.0,
+            escalation_rate: 0.0,
+            rejection_rate: 0.0,
+        };
+        assert!(store.save(&baseline).is_err());
+        assert!(!root.path().join("escaped.json").exists());
+        assert!(store.load("../escaped").is_err());
+        for bad in ["", "a/b", "/abs", "x/../y"] {
+            baseline.agent_id = bad.to_string();
+            assert!(store.save(&baseline).is_err(), "{bad:?} must be rejected");
+            assert!(store.load(bad).is_err(), "{bad:?} must be rejected");
+        }
+        // Ordinary identifiers, including ':' and '.', still work.
+        for ok in ["claude-code", "human:abc", "agent.v2"] {
+            baseline.agent_id = ok.to_string();
+            store.save(&baseline).unwrap();
+            assert!(store.load(ok).unwrap().is_some());
+        }
     }
 }
