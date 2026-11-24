@@ -144,25 +144,43 @@ impl ChangeStore for JsonFileStore {
             return Ok(false); // Not found
         }
 
-        // Rewrite the file without the removed changeset.
+        // Rewrite the file without the removed changeset: write a sibling temp
+        // file and rename it over the original, so an interrupted or failed
+        // rewrite never leaves a truncated store.
         let path = self.goal_file(goal_id);
-        let file = File::create(&path).map_err(|source| WorkspaceError::IoError {
-            path: path.clone(),
-            source,
-        })?;
-        let mut writer = BufWriter::new(file);
-
-        for cs in remaining {
-            let json = serde_json::to_string(cs)?;
-            writeln!(writer, "{}", json).map_err(|source| WorkspaceError::IoError {
-                path: path.clone(),
+        let tmp_path = self
+            .store_dir
+            .join(format!(".{}.jsonl.tmp-{}", goal_id, Uuid::new_v4()));
+        let write_result = (|| -> Result<(), WorkspaceError> {
+            let file = File::create(&tmp_path).map_err(|source| WorkspaceError::IoError {
+                path: tmp_path.clone(),
                 source,
             })?;
+            let mut writer = BufWriter::new(file);
+            for cs in remaining {
+                let json = serde_json::to_string(cs)?;
+                writeln!(writer, "{}", json).map_err(|source| WorkspaceError::IoError {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+            }
+            let file = writer.into_inner().map_err(|e| WorkspaceError::IoError {
+                path: tmp_path.clone(),
+                source: e.into_error(),
+            })?;
+            file.sync_all().map_err(|source| WorkspaceError::IoError {
+                path: tmp_path.clone(),
+                source,
+            })?;
+            fs::rename(&tmp_path, &path).map_err(|source| WorkspaceError::IoError {
+                path: path.clone(),
+                source,
+            })
+        })();
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
         }
-
-        writer
-            .flush()
-            .map_err(|source| WorkspaceError::IoError { path, source })?;
 
         Ok(true)
     }
@@ -299,5 +317,39 @@ mod tests {
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].changeset_id, id);
         }
+    }
+
+    /// A reader that opened the file before a removal must keep seeing a
+    /// complete file: the rewrite replaces it instead of truncating in place.
+    #[test]
+    fn remove_replaces_the_file_instead_of_truncating_it() {
+        use std::io::Read;
+
+        let dir = tempdir().unwrap();
+        let mut store = JsonFileStore::new(dir.path().join("store")).unwrap();
+        let cs1 = test_changeset("file1.txt");
+        let cs2 = test_changeset("file2.txt");
+        store.save("goal-1", &cs1).unwrap();
+        store.save("goal-1", &cs2).unwrap();
+
+        let mut reader = File::open(store.goal_file("goal-1")).unwrap();
+        assert!(store.remove("goal-1", cs1.changeset_id).unwrap());
+
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(
+            seen.lines().count(),
+            2,
+            "reader saw a partial file: {seen:?}"
+        );
+
+        let listed = store.list("goal-1").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].changeset_id, cs2.changeset_id);
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join("store"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "temp file left behind: {leftovers:?}");
     }
 }
