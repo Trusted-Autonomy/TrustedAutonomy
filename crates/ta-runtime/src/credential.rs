@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// A scoped, short-lived credential to be injected into an agent runtime.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ScopedCredential {
     /// Human-readable name (e.g., "ANTHROPIC_API_KEY", "GITHUB_TOKEN").
     pub name: String,
@@ -110,6 +110,21 @@ impl ScopedCredential {
     }
 }
 
+/// `Debug` never prints `value`, so a credential that ends up in a log line or
+/// a panic message does not leak the secret.
+impl std::fmt::Debug for ScopedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopedCredential")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("scopes", &self.scopes)
+            .field("broker_mediated", &self.broker_mediated)
+            .field("session_token_id", &self.session_token_id)
+            .field("session_token_expires_at", &self.session_token_expires_at)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +164,19 @@ mod tests {
         // `value` themselves before handing it to `apply_credentials_to_env`,
         // which is what actually enforces the withholding.
         assert_eq!(cred.value, "ghp_real_secret");
+    }
+
+    #[test]
+    fn debug_output_redacts_secret_value() {
+        let cred =
+            ScopedCredential::with_scopes("GITHUB_TOKEN", "ghp_real_secret", vec!["a".into()])
+                .with_broker_mediation("11111111-1111-1111-1111-111111111111");
+        let shown = format!("{cred:?}");
+        let pretty = format!("{cred:#?}");
+        assert!(!shown.contains("ghp_real_secret"), "{shown}");
+        assert!(!pretty.contains("ghp_real_secret"), "{pretty}");
+        // Everything else stays visible for diagnostics.
+        assert!(shown.contains("GITHUB_TOKEN"));
+        assert!(shown.contains("11111111-1111-1111-1111-111111111111"));
     }
 }
