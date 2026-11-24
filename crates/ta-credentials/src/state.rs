@@ -243,6 +243,9 @@ impl ProjectState {
     ) -> Result<Option<Self>, StateError> {
         let canonical = canonical_text(project_root);
         let id_file = project_root.join(".ta").join(PROJECT_ID_FILENAME);
+        // Whether an id file was there when this call started: only then may a
+        // newly minted id replace it (otherwise another process's id wins).
+        let had_id_file = id_file.exists();
         let recorded = std::fs::read_to_string(&id_file)
             .ok()
             .map(|s| s.trim().to_string())
@@ -312,10 +315,15 @@ impl ProjectState {
                 path: id_dir.clone(),
                 source,
             })?;
-            std::fs::write(&id_file, format!("{id}\n")).map_err(|source| StateError::Io {
-                path: id_file.clone(),
-                source,
-            })?;
+            if !publish_project_id(&id_dir, &id_file, &id, had_id_file).map_err(|source| {
+                StateError::Io {
+                    path: id_file.clone(),
+                    source,
+                }
+            })? {
+                // Another process recorded an id first: adopt it.
+                return Self::resolve(project_root, locator, create);
+            }
             tracing::info!(
                 project_id = %id,
                 state_dir = %dir.display(),
@@ -386,6 +394,33 @@ impl ProjectState {
     }
 }
 
+/// Record a freshly minted project id. A missing id file is created
+/// atomically with its content (a temp file hard-linked into place), so two
+/// processes starting together agree on one id: the loser gets `Ok(false)` and
+/// must re-read the winner's. An existing file (an unusable id, or the id of a
+/// copied tree) is replaced.
+fn publish_project_id(
+    id_dir: &Path,
+    id_file: &Path,
+    id: &str,
+    replace: bool,
+) -> std::io::Result<bool> {
+    let tmp = id_dir.join(format!(".project-id.{id}.tmp"));
+    std::fs::write(&tmp, format!("{id}\n"))?;
+    let outcome = if replace {
+        std::fs::rename(&tmp, id_file).map(|()| true)
+    } else {
+        match std::fs::hard_link(&tmp, id_file) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            // A file system without hard links: plain write.
+            Err(_) => std::fs::write(id_file, format!("{id}\n")).map(|()| true),
+        }
+    };
+    let _ = std::fs::remove_file(&tmp);
+    outcome
+}
+
 fn human_write(path: &Path, contents: &str) -> Result<(), StateError> {
     human::write_private(path, contents).map_err(StateError::from)
 }
@@ -403,16 +438,30 @@ pub enum Posture {
 }
 
 impl Posture {
+    /// `strict` selects the strict posture; an empty value or `default`
+    /// selects the default one. Anything else (a typo such as `strikt`) is
+    /// treated as `strict` with a warning: a setting meant to tighten custody
+    /// must never silently loosen it.
     pub fn parse(text: &str) -> Posture {
-        if text.trim().eq_ignore_ascii_case("strict") {
+        let t = text.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("default") {
+            Posture::Default
+        } else if t.eq_ignore_ascii_case("strict") {
             Posture::Strict
         } else {
-            Posture::Default
+            tracing::warn!(
+                value = t,
+                "unrecognised secret-custody posture; using `strict`. Set {POSTURE_ENV} or the \
+                 `{POSTURE_FILENAME}` file in the state directory to `strict` or `default`."
+            );
+            Posture::Strict
         }
     }
 
     /// `TA_POSTURE`, then the `posture` file in the state root (which lives
     /// outside every project, so an agent cannot loosen it from staging).
+    /// A missing file means the default posture; a file that exists but cannot
+    /// be read means `strict`, since the owner's setting is unknown.
     /// The owner rules file (a later phase) supersedes this interim switch.
     pub fn resolve(locator: &StateLocator) -> Posture {
         if let Ok(v) = std::env::var(POSTURE_ENV) {
@@ -420,9 +469,20 @@ impl Posture {
                 return Posture::parse(&v);
             }
         }
-        std::fs::read_to_string(locator.root().join(POSTURE_FILENAME))
-            .map(|s| Posture::parse(&s))
-            .unwrap_or_default()
+        let path = locator.root().join(POSTURE_FILENAME);
+        match std::fs::read_to_string(&path) {
+            Ok(s) => Posture::parse(&s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Posture::Default,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "could not read the secret-custody posture file; using `strict`. Fix its \
+                     permissions or remove it to use the default posture."
+                );
+                Posture::Strict
+            }
+        }
     }
 }
 
@@ -1674,10 +1734,57 @@ mod tests {
     #[test]
     fn posture_parses_and_resolves_from_the_state_root_file() {
         assert_eq!(Posture::parse(" Strict\n"), Posture::Strict);
-        assert_eq!(Posture::parse("balanced"), Posture::Default);
+        assert_eq!(Posture::parse("default"), Posture::Default);
         let (_p, s, loc) = fixture();
         assert_eq!(Posture::resolve(&loc), Posture::Default);
         std::fs::write(s.path().join(POSTURE_FILENAME), "strict").unwrap();
         assert_eq!(Posture::resolve(&loc), Posture::Strict);
+    }
+
+    #[test]
+    fn unrecognised_posture_values_fail_closed() {
+        assert_eq!(Posture::parse("strikt"), Posture::Strict);
+        assert_eq!(Posture::parse("default"), Posture::Default);
+        assert_eq!(Posture::parse(""), Posture::Default);
+        assert_eq!(Posture::parse("  \n"), Posture::Default);
+    }
+
+    #[test]
+    fn unreadable_posture_file_resolves_to_strict() {
+        let (_p, s, loc) = fixture();
+        // A directory where the file should be: present but unreadable as text.
+        std::fs::create_dir(s.path().join(POSTURE_FILENAME)).unwrap();
+        assert_eq!(Posture::resolve(&loc), Posture::Strict);
+    }
+
+    #[test]
+    fn concurrent_first_use_settles_on_one_project_id() {
+        for _ in 0..20 {
+            let project = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let loc = StateLocator::at(state.path());
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let ids: Vec<String> = std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..8)
+                    .map(|_| {
+                        let b = barrier.clone();
+                        let (root, loc) = (project.path(), &loc);
+                        sc.spawn(move || {
+                            b.wait();
+                            ProjectState::open(root, loc).unwrap().project_id
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let on_disk = std::fs::read_to_string(project.path().join(".ta").join("project-id"))
+                .unwrap()
+                .trim()
+                .to_string();
+            assert!(
+                ids.iter().all(|i| *i == on_disk),
+                "ids {ids:?} vs recorded {on_disk}"
+            );
+        }
     }
 }
