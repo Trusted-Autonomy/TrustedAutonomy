@@ -197,10 +197,7 @@ fn call_hub(
 /// The project root for tools that read configuration. The gateway-wide lock
 /// is released before the caller spawns the hub binary, so a slow hub cannot
 /// stall every other tool call.
-fn read_root(
-    state: &Arc<Mutex<GatewayState>>,
-    tool: &str,
-) -> Result<std::path::PathBuf, McpError> {
+fn read_root(state: &Arc<Mutex<GatewayState>>, tool: &str) -> Result<std::path::PathBuf, McpError> {
     let state = state
         .lock()
         .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
