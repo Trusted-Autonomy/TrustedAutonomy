@@ -179,9 +179,11 @@ impl AuditHmacKey {
 
     fn write_key(path: &Path, key: &[u8]) -> Result<(), AuditError> {
         let hex = hex_encode(key);
-        fs::write(path, &hex).map_err(|source| AuditError::OpenFailed {
-            path: path.to_path_buf(),
-            source,
+        crate::fsutil::write_new_private(path, hex.as_bytes()).map_err(|source| {
+            AuditError::OpenFailed {
+                path: path.to_path_buf(),
+                source,
+            }
         })
     }
 
@@ -429,5 +431,16 @@ mod tests {
         let hex = hex_encode(&bytes);
         assert_eq!(hex, "deadbeef");
         assert_eq!(hex_decode(&hex).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_key_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("audit.key");
+        AuditHmacKey::load_or_generate(&key_path).unwrap();
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "key mode is {:o}", mode & 0o777);
     }
 }

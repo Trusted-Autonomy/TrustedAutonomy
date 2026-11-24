@@ -142,12 +142,12 @@ impl SoftwareAttestationBackend {
                 .map_err(|e| AttestationError::KeyGen(e.to_string()))?;
 
             // Write private key.
-            std::fs::write(&pkcs8_path, pkcs8_doc.as_ref()).map_err(|source| {
-                AttestationError::KeyWrite {
+            crate::fsutil::write_new_private(&pkcs8_path, pkcs8_doc.as_ref()).map_err(
+                |source| AttestationError::KeyWrite {
                     path: pkcs8_path.clone(),
                     source,
-                }
-            })?;
+                },
+            )?;
 
             let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8_doc.as_ref())
                 .map_err(|e| AttestationError::InvalidKey(e.to_string()))?;
@@ -318,5 +318,18 @@ mod tests {
             fp.chars().all(|c| c.is_ascii_hexdigit()),
             "fingerprint should be hex"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let _ = make_backend(&dir);
+        let mode = std::fs::metadata(dir.path().join("attestation.pkcs8"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "private key mode is {:o}", mode & 0o777);
     }
 }
