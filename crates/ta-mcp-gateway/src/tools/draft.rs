@@ -343,6 +343,39 @@ fn handle_draft_build(
         })?]))
 }
 
+/// Lines added plus removed across the draft's file artifacts, measured by
+/// comparing each file in the goal's staging copy with the source project.
+/// Auto-approval size limits (`max_lines_changed`) are checked against this.
+/// A path that cannot be a plain relative path is not read.
+fn measure_lines_changed(
+    pkg: &ta_changeset::DraftPackage,
+    goal: &ta_goal::GoalRun,
+    project_root: &std::path::Path,
+) -> usize {
+    let source = goal.source_dir.as_deref().unwrap_or(project_root);
+    let read = |base: &std::path::Path, rel: &std::path::Path| -> String {
+        std::fs::read(base.join(rel))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    pkg.changes
+        .artifacts
+        .iter()
+        .filter_map(|a| a.resource_uri.strip_prefix("fs://workspace/"))
+        .map(std::path::Path::new)
+        .filter(|rel| {
+            rel.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        })
+        .map(|rel| {
+            ta_policy::constitution_v2::changed_lines(
+                &read(source, rel),
+                &read(&goal.workspace_path, rel),
+            )
+        })
+        .sum()
+}
+
 /// Evaluate a submitted draft against the layered constitution (v2) through the
 /// constitution entry point. `None` means the constitution has no v2 rule and the
 /// caller applies the legacy policy decision. A constitution that fails to load or
@@ -367,6 +400,7 @@ fn constitution_gate_for_submit(
         goal_origin: goal.origin.clone(),
         agent_id: goal.agent_id.clone(),
         plan_phase: goal.plan_phase.clone(),
+        lines_changed: measure_lines_changed(pkg, goal, root),
         policy,
     };
     let mut outcome = gate::run_gate(&params, pkg, &funnel, None, &stored);
@@ -502,9 +536,14 @@ fn handle_draft_submit(
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let lines_changed = state
+                        .pr_packages
+                        .get(&pkg_id)
+                        .map(|p| measure_lines_changed(p, &goal, &state.config.workspace_root))
+                        .unwrap_or(0);
                     let draft_info = DraftInfo {
                         changed_paths,
-                        lines_changed: 0, // approximate — not available from artifacts
+                        lines_changed,
                         plan_phase: goal.plan_phase.clone(),
                         agent_id: goal.agent_id.clone(),
                         origin: goal.origin.clone(),
@@ -1143,5 +1182,78 @@ mod tests {
             !events_log_contains_pr_ready(dir.path()),
             "ta_draft submit must not dispatch a PrReady event for a shadow goal"
         );
+    }
+
+    /// Submit a draft whose only change is `content` at `a.txt`, under a policy
+    /// that auto-approves drafts changing at most `max_lines` lines. Returns the
+    /// submit response JSON.
+    fn submit_with_line_limit(content: &str, max_lines: usize) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let state_arc = make_state(dir.path());
+        let mut doc = ta_policy::PolicyDocument::default();
+        doc.defaults.auto_approve.drafts.enabled = true;
+        doc.defaults
+            .auto_approve
+            .drafts
+            .conditions
+            .max_lines_changed = Some(max_lines);
+        std::fs::create_dir_all(dir.path().join(".ta")).unwrap();
+        std::fs::write(
+            dir.path().join(".ta/policy.yaml"),
+            serde_yaml::to_string(&doc).unwrap(),
+        )
+        .unwrap();
+        let goal_run_id = {
+            let mut state = state_arc.lock().unwrap();
+            state.set_review_channel(Box::new(ta_changeset::AutoApproveChannel::new()));
+            let goal = state.start_goal("t", "o", "test-agent").unwrap();
+            state
+                .connectors
+                .get_mut(&goal.goal_run_id)
+                .unwrap()
+                .write_patch("a.txt", content.as_bytes())
+                .unwrap();
+            goal.goal_run_id
+        };
+        for action in ["build", "submit"] {
+            let result = handle_draft(
+                &state_arc,
+                DraftToolParams {
+                    action: action.to_string(),
+                    goal_run_id: Some(goal_run_id.to_string()),
+                    summary: Some("line limit".to_string()),
+                    draft_id: None,
+                    require_review: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("ta_draft {action} failed: {}", e.message));
+            if action == "submit" {
+                let text = match &result.content[0].raw {
+                    rmcp::model::RawContent::Text(t) => t.text.clone(),
+                    other => panic!("unexpected content: {other:?}"),
+                };
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn draft_over_max_lines_changed_is_not_auto_approved() {
+        let big: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        let response = submit_with_line_limit(&big, 5);
+        assert_ne!(response["status"], "auto_approved", "{response}");
+        assert!(
+            response["auto_approve_blockers"]
+                .to_string()
+                .contains("max_lines_changed"),
+            "the refusal must name the limit: {response}"
+        );
+    }
+
+    #[test]
+    fn draft_within_max_lines_changed_is_still_auto_approved() {
+        let response = submit_with_line_limit("one\ntwo\n", 5);
+        assert_eq!(response["status"], "auto_approved", "{response}");
     }
 }

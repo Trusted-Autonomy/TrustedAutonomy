@@ -364,6 +364,8 @@ pub struct GateParams<'a> {
     pub goal_origin: Option<String>,
     pub agent_id: String,
     pub plan_phase: Option<String>,
+    /// Lines added plus removed by the draft, for size limits in the policy.
+    pub lines_changed: usize,
     pub policy: &'a PolicyDocument,
 }
 
@@ -464,7 +466,7 @@ pub fn run_gate(
             .iter()
             .map(|a| a.resource_uri.clone())
             .collect(),
-        lines_changed: 0,
+        lines_changed: params.lines_changed,
         plan_phase: params.plan_phase.clone(),
         agent_id: params.agent_id.clone(),
         origin: origin.clone(),
@@ -641,6 +643,7 @@ pub fn record_built_draft(
         goal_origin: goal_origin.map(str::to_string),
         agent_id: pkg.agent_identity.agent_id.clone(),
         plan_phase: pkg.plan_phase.clone(),
+        lines_changed: 0,
         policy: &policy,
     };
     let outcome = run_gate(&params, pkg, &funnel, None, &stored);
@@ -1068,6 +1071,7 @@ min_confidence = 0.8
             goal_origin: origin.map(str::to_string),
             agent_id: "claude-code".into(),
             plan_phase: None,
+            lines_changed: 0,
             policy: &policy,
         };
         run_gate(&params, pkg, funnel, conv, &no_page)
