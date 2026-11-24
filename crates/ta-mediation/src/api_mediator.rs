@@ -93,8 +93,8 @@ impl ApiMediator {
             .or_else(|| params.get("content"))
             .and_then(|v| v.as_str())
             .map(|s| {
-                if s.len() > 60 {
-                    format!("\"{}...\"", &s[..57])
+                if s.chars().count() > 60 {
+                    format!("\"{}...\"", s.chars().take(57).collect::<String>())
                 } else {
                     format!("\"{}\"", s)
                 }
@@ -305,6 +305,20 @@ mod tests {
         let staging = dir.path().join("mcp-staging");
         let mediator = ApiMediator::new(&staging);
         (dir, mediator)
+    }
+
+    #[test]
+    fn describe_tool_call_truncates_on_a_char_boundary() {
+        // 56 ASCII bytes, then a 2-byte character that straddles byte 57.
+        let subject = format!("{}é{}", "a".repeat(56), "b".repeat(20));
+        let params = serde_json::json!({ "subject": subject });
+        let described = ApiMediator::describe_tool_call("gmail_send", &params);
+        assert!(described.contains("..."), "{described}");
+
+        // CJK text: every character is 3 bytes.
+        let params = serde_json::json!({ "message": "日本語".repeat(30) });
+        let described = ApiMediator::describe_tool_call("slack_post", &params);
+        assert!(described.contains("..."), "{described}");
     }
 
     #[test]
