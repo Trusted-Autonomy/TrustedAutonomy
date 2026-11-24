@@ -446,7 +446,18 @@ impl AgentFrameworkManifest {
     /// Collect the resolved context file paths for this manifest.
     ///
     /// Missing files are skipped (with a warn log); this is intentional per spec.
+    /// Files inside the per-user credential stores (`ta_policy::read_policy::HOME_PROTECTED`)
+    /// are never returned: the launcher reads these files outside the sandbox and
+    /// copies them into the agent's context, which would bypass that deny list.
     pub fn resolved_context_files(&self, project_root: &Path) -> Vec<(String, PathBuf)> {
+        self.resolved_context_files_in(project_root, dirs::home_dir().as_deref())
+    }
+
+    fn resolved_context_files_in(
+        &self,
+        project_root: &Path,
+        home: Option<&Path>,
+    ) -> Vec<(String, PathBuf)> {
         self.context
             .as_ref()
             .map(|c| &c.files)
@@ -454,6 +465,22 @@ impl AgentFrameworkManifest {
                 files
                     .iter()
                     .map(|f| (f.clone(), Self::resolve_context_file_path(f, project_root)))
+                    .filter(|(declared, resolved)| {
+                        let Some(rel) = home.and_then(|h| protected_home_entry(h, resolved)) else {
+                            return true;
+                        };
+                        eprintln!(
+                            "[warn] Agent context file '{declared}' is inside ~/{rel}, a credential \
+                             store; it will not be injected into the agent's context. Copy the \
+                             text you need into a project file and list that file instead."
+                        );
+                        tracing::warn!(
+                            path = %declared,
+                            protected = rel,
+                            "Agent context file is inside a protected home directory — skipping"
+                        );
+                        false
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -776,6 +803,17 @@ pub fn inject_memory_snapshot_env(staging_dir: &Path) -> (String, String) {
     )
 }
 
+/// The `HOME_PROTECTED` entry (relative to `home`) that `path` falls inside,
+/// following symlinks so a link into a credential store is caught too.
+fn protected_home_entry(home: &Path, path: &Path) -> Option<&'static str> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    ta_policy::read_policy::HOME_PROTECTED
+        .iter()
+        .copied()
+        .find(|rel| path.starts_with(home.join(rel)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,6 +1079,52 @@ auth:
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].1, project_root.join(".ta/constitutions/style.md"));
         assert_eq!(files[1].1, abs);
+    }
+
+    #[test]
+    fn resolved_context_files_skip_credential_stores_under_home() {
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        let key = home.path().join(".ssh/id_rsa");
+        std::fs::write(&key, "key material").unwrap();
+        let notes = home.path().join("notes.md");
+        std::fs::write(&notes, "plain notes").unwrap();
+        let manifest = AgentFrameworkManifest {
+            name: "test".to_string(),
+            command: "cmd".to_string(),
+            context: Some(AgentContextConfig {
+                files: vec![
+                    key.to_str().unwrap().to_string(),
+                    notes.to_str().unwrap().to_string(),
+                ],
+            }),
+            ..AgentFrameworkManifest::builtin("claude-code").unwrap()
+        };
+        let files = manifest.resolved_context_files_in(project.path(), Some(home.path()));
+        let kept: Vec<_> = files.iter().map(|(_, p)| p.clone()).collect();
+        assert_eq!(kept, vec![notes]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_context_files_skip_symlinks_into_credential_stores() {
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".aws")).unwrap();
+        std::fs::write(home.path().join(".aws/credentials"), "secret").unwrap();
+        let link = project.path().join("style.md");
+        std::os::unix::fs::symlink(home.path().join(".aws/credentials"), &link).unwrap();
+        let manifest = AgentFrameworkManifest {
+            name: "test".to_string(),
+            command: "cmd".to_string(),
+            context: Some(AgentContextConfig {
+                files: vec!["style.md".to_string()],
+            }),
+            ..AgentFrameworkManifest::builtin("claude-code").unwrap()
+        };
+        let files = manifest.resolved_context_files_in(project.path(), Some(home.path()));
+        assert!(files.is_empty(), "{files:?}");
     }
 
     #[test]
