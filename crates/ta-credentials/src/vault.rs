@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::error::VaultError;
 
 /// A stored credential (includes the secret — only returned by `get`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Credential {
     pub id: Uuid,
     pub name: String,
@@ -19,6 +19,21 @@ pub struct Credential {
     pub scopes: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+// Hand-written so a `{:?}` of a credential never prints its secret.
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("service", &self.service)
+            .field("secret", &"<redacted>")
+            .field("scopes", &self.scopes)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Summary of a credential (no secret — used by `list`).

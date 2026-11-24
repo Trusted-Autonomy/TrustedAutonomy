@@ -9,6 +9,7 @@
 // JSON) are transparently migrated to encrypted-at-rest on first open.
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use chrono::{Duration, Utc};
@@ -119,17 +120,35 @@ impl FileVault {
         }
         let plaintext = serde_json::to_vec(&self.data)?;
         let ciphertext = encryption::encrypt(&self.identity, &plaintext)?;
-        fs::write(&self.vault_path, &ciphertext)?;
 
-        // Set restrictive permissions (Unix only) — defense in depth on top
-        // of the encryption itself.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&self.vault_path, perms)?;
+        // Write a sibling temp file (owner-only from creation), flush it to
+        // disk, then rename over the live vault: a crash or a full disk
+        // leaves the previous vault intact instead of a truncated one.
+        let mut tmp_name = self.vault_path.as_os_str().to_owned();
+        tmp_name.push(format!(".{}.tmp", Uuid::new_v4().simple()));
+        let tmp = PathBuf::from(tmp_name);
+        let written = (|| -> std::io::Result<()> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&ciphertext)?;
+            f.sync_all()?;
+            fs::rename(&tmp, &self.vault_path)
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(VaultError::Other(format!(
+                "could not write the credential vault at {}: {e}. The previous vault file \
+                 was left unchanged. Check free disk space and that the directory is \
+                 writable by this user.",
+                self.vault_path.display()
+            )));
         }
-
         Ok(())
     }
 
@@ -723,5 +742,52 @@ mod tests {
 
         let result = vault.validate_token(token.token_id);
         assert!(matches!(result, Err(VaultError::TokenNotFound(_))));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_replaces_the_vault_file_instead_of_rewriting_it_in_place() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let mut vault = FileVault::open(&config).unwrap();
+        vault.add("first", "svc", "s1", vec![]).unwrap();
+        let before = fs::read(&config.vault_path).unwrap();
+
+        // A reader holding the old file must keep seeing the complete old
+        // contents while a save is in flight (or interrupted).
+        let mut old_handle = fs::File::open(&config.vault_path).unwrap();
+        vault.add("second", "svc", "s2", vec![]).unwrap();
+        let mut seen = Vec::new();
+        old_handle.read_to_end(&mut seen).unwrap();
+        assert_eq!(
+            seen, before,
+            "the previous vault file was modified in place"
+        );
+
+        let mode = fs::metadata(&config.vault_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "stray temp files: {leftovers:?}");
+        let reopened = FileVault::open(&config).unwrap();
+        assert_eq!(reopened.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn credential_debug_output_does_not_contain_the_secret() {
+        let dir = TempDir::new().unwrap();
+        let mut vault = FileVault::open(&test_config(&dir)).unwrap();
+        let cred = vault.add("n", "svc", "hunter2-secret", vec![]).unwrap();
+        assert!(!format!("{cred:?}").contains("hunter2-secret"));
     }
 }
