@@ -362,16 +362,18 @@ fn file_load_or_create(
             searched: searched_description(keychain_searched, key_path),
         })
     } else {
-        if let Some(parent) = key_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let identity = Identity::generate();
-        fs::write(key_path, identity.to_string().expose_secret())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))?;
-        }
+        // Created owner-only (0600, new parents 0700) from the first byte,
+        // never written with the umask's mode and tightened afterwards.
+        crate::human::write_private(key_path, identity.to_string().expose_secret()).map_err(
+            |e| {
+                VaultError::Other(format!(
+                    "could not store the vault key at {}: {e}. Check that the directory is \
+                     writable by this user.",
+                    key_path.display()
+                ))
+            },
+        )?;
         Ok(identity)
     }
 }
@@ -747,5 +749,23 @@ mod tests {
             custody,
             KeyCustody::FallbackFile(dir.path().join(FALLBACK_KEY_FILENAME))
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn fallback_key_parent_dirs_created_with_it_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let key_dir = dir.path().join("fresh").join("keys");
+        let key_path = key_dir.join(FALLBACK_KEY_FILENAME);
+        file_load_or_create(&key_path, &KeyCreation::Allowed, false).unwrap();
+
+        for d in [&key_dir, key_dir.parent().unwrap()] {
+            let mode = fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} should be owner-only", d.display());
+        }
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
