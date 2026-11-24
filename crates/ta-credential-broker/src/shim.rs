@@ -26,11 +26,22 @@ use crate::broker::CredentialBroker;
 /// A resolved secret, ready to hand to the calling tool (git, `gh`) for
 /// exactly one operation. Never logged, never written to disk by the shim
 /// itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShimResolution {
     pub secret: String,
     pub credential_name: String,
     pub connector_id: String,
+}
+
+// Hand-written so a `{:?}` of a resolution never prints the secret.
+impl std::fmt::Debug for ShimResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShimResolution")
+            .field("secret", &"<redacted>")
+            .field("credential_name", &self.credential_name)
+            .field("connector_id", &self.connector_id)
+            .finish()
+    }
 }
 
 /// Why a shim could not resolve a secret for `host`.
@@ -448,5 +459,15 @@ mod tests {
         std::env::remove_var("TA_SESSION_TOKEN_GITHUB_TOKEN");
 
         assert!(matches!(result, Err(ShimError::VerifyFailed { .. })));
+    }
+
+    #[test]
+    fn resolution_debug_output_does_not_contain_the_secret() {
+        let r = ShimResolution {
+            secret: "super-secret-value".into(),
+            credential_name: "GITHUB_TOKEN".into(),
+            connector_id: "github".into(),
+        };
+        assert!(!format!("{r:?}").contains("super-secret-value"));
     }
 }

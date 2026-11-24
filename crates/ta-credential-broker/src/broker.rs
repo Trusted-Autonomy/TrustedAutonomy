@@ -33,7 +33,7 @@ const ROOT_KEY_FILENAME: &str = "broker_root.key";
 const DENYLIST_FILENAME: &str = "broker_revocations.json";
 
 /// A freshly-minted grant.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GrantedToken {
     /// The base64-encoded biscuit — the opaque bearer value handed to the
     /// agent (e.g. as `TA_SESSION_TOKEN_<credential>`) and presented back to
@@ -48,6 +48,21 @@ pub struct GrantedToken {
     pub allowed_scopes: Vec<String>,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+}
+
+// Hand-written so a `{:?}` of a grant never prints the bearer token.
+impl std::fmt::Debug for GrantedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrantedToken")
+            .field("token", &"<redacted>")
+            .field("token_id", &self.token_id)
+            .field("credential_id", &self.credential_id)
+            .field("agent_id", &self.agent_id)
+            .field("allowed_scopes", &self.allowed_scopes)
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Claims recovered from a successfully verified grant.
@@ -135,6 +150,14 @@ impl CredentialBroker {
     ) -> Result<GrantedToken, BrokerError> {
         let issued_at = Utc::now();
         let expires_at = issued_at + Duration::seconds(ttl_secs as i64);
+        // Scopes are stored comma-joined in one fact, so a comma inside a
+        // scope would read back as several scopes.
+        if let Some(bad) = scopes.iter().find(|s| s.contains(',')) {
+            return Err(BrokerError::MintFailed(format!(
+                "scope {bad:?} contains a comma, which is the separator used inside a grant. \
+                 Rename the scope (for example replace the comma) and mint the grant again."
+            )));
+        }
         let scopes_csv = scopes.join(",");
 
         let fact = format!(
@@ -399,6 +422,14 @@ impl CredentialBroker {
     /// denylist, persisting immediately. Revoking an id the broker never
     /// issued is a no-op, not an error — the end state is identical.
     pub fn revoke(&mut self, token_id: &str) -> Result<(), BrokerError> {
+        // Re-read the list another process may have extended since this broker
+        // was opened, so the write below adds to it instead of replacing it.
+        let on_disk = load_denylist(&self.denylist_path)?;
+        for id in on_disk.revoked_token_ids {
+            if !self.denylist.revoked_token_ids.contains(&id) {
+                self.denylist.revoked_token_ids.push(id);
+            }
+        }
         if !self
             .denylist
             .revoked_token_ids
@@ -497,12 +528,7 @@ fn load_or_create_root_keypair(key_path: &Path) -> Result<KeyPair, BrokerError> 
         Ok(KeyPair::from(&private))
     } else {
         let keypair = KeyPair::new();
-        fs::write(key_path, keypair.private().to_bytes_hex())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))?;
-        }
+        write_owner_only(key_path, keypair.private().to_bytes_hex().as_bytes())?;
         Ok(keypair)
     }
 }
@@ -516,7 +542,27 @@ fn load_denylist(path: &Path) -> Result<Denylist, BrokerError> {
 }
 
 fn save_denylist(path: &Path, denylist: &Denylist) -> Result<(), BrokerError> {
-    fs::write(path, serde_json::to_vec(denylist)?)?;
+    // Temp file + rename: a reader (or a crash) never sees a half-written list.
+    let tmp = path.with_extension("json.tmp");
+    write_owner_only(&tmp, &serde_json::to_vec(denylist)?)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Write `bytes` to `path`, created owner-only (0600 on Unix) from the first
+/// byte and truncated if it already exists.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), BrokerError> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
     Ok(())
 }
 
@@ -923,5 +969,62 @@ mod tests {
             broker.effective_scopes(&t.token).unwrap(),
             vec!["whiteboard:team_session:s1".to_string()]
         );
+    }
+
+    #[test]
+    fn revocations_from_two_open_brokers_are_both_kept() {
+        let dir = TempDir::new().unwrap();
+        let first = CredentialBroker::open(dir.path()).unwrap();
+        let t1 = first
+            .grant(Uuid::new_v4(), "a", vec!["s".into()], 60)
+            .unwrap();
+        let t2 = first
+            .grant(Uuid::new_v4(), "a", vec!["s".into()], 60)
+            .unwrap();
+
+        // Two processes, each opened before the other revoked.
+        let mut a = CredentialBroker::open(dir.path()).unwrap();
+        let mut b = CredentialBroker::open(dir.path()).unwrap();
+        a.revoke(&t1.token_id).unwrap();
+        b.revoke(&t2.token_id).unwrap();
+
+        let fresh = CredentialBroker::open(dir.path()).unwrap();
+        assert!(matches!(fresh.verify(&t1.token), Err(BrokerError::Revoked)));
+        assert!(matches!(fresh.verify(&t2.token), Err(BrokerError::Revoked)));
+        // A revoke that happened elsewhere is also honoured by a broker that
+        // was opened earlier.
+        assert!(matches!(b.verify(&t1.token), Err(BrokerError::Revoked)));
+    }
+
+    #[test]
+    fn a_scope_containing_a_comma_is_refused_at_mint() {
+        let dir = TempDir::new().unwrap();
+        let broker = CredentialBroker::open(dir.path()).unwrap();
+        let err = broker
+            .grant(Uuid::new_v4(), "a", vec!["read,write".into()], 60)
+            .unwrap_err();
+        assert!(err.to_string().contains("read,write"), "{err}");
+    }
+
+    #[test]
+    fn granted_token_debug_output_does_not_contain_the_bearer_token() {
+        let dir = TempDir::new().unwrap();
+        let broker = CredentialBroker::open(dir.path()).unwrap();
+        let g = broker.grant(Uuid::new_v4(), "a", vec![], 60).unwrap();
+        assert!(!format!("{g:?}").contains(&g.token));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn legacy_root_key_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        CredentialBroker::open(dir.path()).unwrap();
+        let mode = fs::metadata(dir.path().join(ROOT_KEY_FILENAME))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
