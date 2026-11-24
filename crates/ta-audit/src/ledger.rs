@@ -542,17 +542,25 @@ pub fn migrate_from_history(
             continue;
         }
 
-        let state = obj
-            .get("state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("applied");
-
-        let disposition = match state {
-            "applied" | "completed" | "merged" => AuditDisposition::Applied,
-            "denied" => AuditDisposition::Denied,
-            "cancelled" => AuditDisposition::Cancelled,
-            "failed" => AuditDisposition::Crashed,
-            _ => AuditDisposition::Applied,
+        // Only a state that records a real outcome becomes that outcome. A goal
+        // that was still in flight when it was archived, or whose state is
+        // missing or not recognised, was never recorded as applied: it is
+        // filed as garbage-collected rather than claimed as applied.
+        let disposition = match obj.get("state").and_then(|v| v.as_str()) {
+            Some("applied" | "completed" | "merged") => AuditDisposition::Applied,
+            Some("denied") => AuditDisposition::Denied,
+            Some("cancelled") => AuditDisposition::Cancelled,
+            Some("failed") => AuditDisposition::Crashed,
+            Some("closed") => AuditDisposition::Closed,
+            other => {
+                tracing::warn!(
+                    goal_id = %goal_id,
+                    state = other.unwrap_or("(missing)"),
+                    "goal history entry has no terminal state; recording it as garbage-collected \
+                     rather than applied"
+                );
+                AuditDisposition::Gc
+            }
         };
 
         let title = obj
@@ -859,6 +867,57 @@ mod tests {
 
         let count = migrate_from_history(&history_path, &mut ledger, &existing).unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn migrate_does_not_record_unfinished_or_unknown_states_as_applied() {
+        let dir = tempdir().unwrap();
+        let history_path = dir.path().join("goal-history.jsonl");
+        let ledger_path = dir.path().join("goal-audit.jsonl");
+
+        let states = [
+            ("running", AuditDisposition::Gc),
+            ("pr_ready", AuditDisposition::Gc),
+            ("closed", AuditDisposition::Closed),
+            ("failed", AuditDisposition::Crashed),
+            ("some_future_state", AuditDisposition::Gc),
+            ("merged", AuditDisposition::Applied),
+        ];
+        let mut lines = String::new();
+        for (i, (state, _)) in states.iter().enumerate() {
+            let h = serde_json::json!({
+                "id": Uuid::new_v4().to_string(),
+                "title": format!("goal {i}"),
+                "state": state,
+                "agent": "claude-code",
+                "created": Utc::now().to_rfc3339(),
+            });
+            lines.push_str(&format!("{h}\n"));
+        }
+        // A record with no state at all.
+        let h = serde_json::json!({
+            "id": Uuid::new_v4().to_string(),
+            "title": "no state",
+            "agent": "claude-code",
+            "created": Utc::now().to_rfc3339(),
+        });
+        lines.push_str(&format!("{h}\n"));
+        std::fs::write(&history_path, lines).unwrap();
+
+        let mut ledger = GoalAuditLedger::open(&ledger_path).unwrap();
+        let existing = std::collections::HashSet::new();
+        migrate_from_history(&history_path, &mut ledger, &existing).unwrap();
+
+        let entries = GoalAuditLedger::read_all(&ledger_path).unwrap();
+        assert_eq!(entries.len(), states.len() + 1);
+        for (entry, (state, want)) in entries.iter().zip(states.iter()) {
+            assert_eq!(&entry.disposition, want, "state {state:?}");
+        }
+        assert_ne!(
+            entries.last().unwrap().disposition,
+            AuditDisposition::Applied,
+            "a record with no state must not be claimed as applied"
+        );
     }
 
     #[test]
