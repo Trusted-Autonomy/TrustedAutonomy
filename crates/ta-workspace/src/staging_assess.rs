@@ -337,15 +337,33 @@ fn differs_from_source(
 /// missing, path absent at that commit). `None` makes the caller count the file
 /// as changed, which keeps the staging directory.
 fn git_blob_at(source_root: &Path, commit: &str, rel: &Path) -> Option<Vec<u8>> {
+    // `commit` comes from the stored goal record. Only accept something that
+    // can be a revision name: git would read a leading `-` as an option.
+    if commit.is_empty()
+        || commit.starts_with('-')
+        || commit.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let out = git_show_command(source_root, commit, rel).output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+fn git_show_command(source_root: &Path, commit: &str, rel: &Path) -> std::process::Command {
     let rel = rel.to_string_lossy().replace('\\', "/");
-    let out = std::process::Command::new("git")
-        .arg("-C")
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
         .arg(source_root)
         .arg("show")
         .arg(format!("{}:{}", commit, rel))
-        .output()
-        .ok()?;
-    out.status.success().then_some(out.stdout)
+        // Look at the project's own repository, not one an enclosing agent
+        // session pointed git at (matches `vcs_detect::real_git_dir`).
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_CEILING_DIRECTORIES");
+    cmd
 }
 
 #[cfg(test)]
@@ -494,5 +512,90 @@ mod tests {
         let gone = root.path().join("gone");
         let goal = failed_goal(root.path(), &gone, root.path(), "watchdog");
         assert!(assess(root.path(), &goal).is_reclaimable());
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn git_blob_at_reads_the_blob_at_a_commit() {
+        let root = tempdir().unwrap();
+        write(&root.path().join("f"), "v1");
+        if !(git(root.path(), &["init", "-q"])
+            && git(root.path(), &["add", "f"])
+            && git(
+                root.path(),
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "c",
+                ],
+            ))
+        {
+            return; // git unavailable in this environment
+        }
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(
+            git_blob_at(root.path(), &head, Path::new("f")),
+            Some(b"v1".to_vec())
+        );
+    }
+
+    #[test]
+    fn git_blob_at_ignores_a_commit_that_looks_like_an_option() {
+        let root = tempdir().unwrap();
+        let out_dir = tempdir().unwrap();
+        write(&root.path().join("f"), "v1");
+        if !git(root.path(), &["init", "-q"]) {
+            return; // git unavailable in this environment
+        }
+        let sink = out_dir.path().join("sink");
+        let commit = format!("--output={}", sink.display());
+        assert_eq!(git_blob_at(root.path(), &commit, Path::new("f")), None);
+        assert_eq!(git_blob_at(root.path(), "", Path::new("f")), None);
+        assert_eq!(git_blob_at(root.path(), "HEAD\nx", Path::new("f")), None);
+        assert!(
+            std::fs::read_dir(out_dir.path()).unwrap().next().is_none(),
+            "git must not be asked to write to a path taken from the commit field"
+        );
+        assert!(!sink.exists());
+        assert!(!out_dir.path().join("sink:f").exists());
+    }
+
+    #[test]
+    fn git_blob_at_ignores_inherited_git_location_variables() {
+        let cmd = git_show_command(Path::new("/p"), "abc123", Path::new("f"));
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().to_string())
+            .collect();
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CEILING_DIRECTORIES",
+        ] {
+            assert!(removed.iter().any(|k| k == var), "{var} must be cleared");
+        }
     }
 }
