@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -201,8 +201,8 @@ pub struct ExternalRuntimeAdapter {
     plugin_path: PathBuf,
     plugin_version: String,
     capabilities: Vec<String>,
-    /// Long-lived plugin process, protected by a mutex for thread-safety.
-    process: Mutex<PluginProcess>,
+    /// Long-lived plugin process, shared with the handles of the agents it started.
+    process: Arc<Mutex<PluginProcess>>,
 }
 
 impl ExternalRuntimeAdapter {
@@ -262,7 +262,7 @@ impl ExternalRuntimeAdapter {
             plugin_path: plugin_path.to_path_buf(),
             plugin_version: handshake.plugin_version,
             capabilities: handshake.capabilities,
-            process: Mutex::new(proc),
+            process: Arc::new(Mutex::new(proc)),
         })
     }
 
@@ -342,7 +342,7 @@ impl RuntimeAdapter for ExternalRuntimeAdapter {
             agent_id,
             pid: spawn_result.pid,
             transport,
-            adapter_process: &self.process as *const _,
+            adapter_process: Arc::clone(&self.process),
         }))
     }
 
@@ -374,20 +374,14 @@ struct ExternalAgentHandle {
     agent_id: String,
     pid: Option<u32>,
     transport: TransportInfo,
-    /// Raw pointer back to the plugin's process mutex.
-    /// The plugin outlives all its handles (dropped only when the adapter drops).
-    adapter_process: *const Mutex<PluginProcess>,
+    /// Shared plugin session. The handle keeps it alive, so it stays valid
+    /// however the adapter that spawned this agent is moved or dropped.
+    adapter_process: Arc<Mutex<PluginProcess>>,
 }
-
-// SAFETY: The pointer points to data owned by ExternalRuntimeAdapter, which
-// keeps the mutex alive as long as any handle is alive (handles hold a ref
-// to the parent adapter through the caller's Arc<dyn RuntimeAdapter>).
-unsafe impl Send for ExternalAgentHandle {}
 
 impl ExternalAgentHandle {
     fn call_plugin(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        let proc = unsafe { &*self.adapter_process };
-        proc.lock().unwrap().call(method, params)
+        self.adapter_process.lock().unwrap().call(method, params)
     }
 }
 
@@ -471,5 +465,49 @@ mod tests {
         // spawn, since "definitely-not-a-real-binary" doesn't exist on PATH).
         let result = ExternalRuntimeAdapter::discover("definitely-not-a-real-binary", dir.path());
         assert!(result.is_err());
+    }
+
+    /// Writes an executable stand-in plugin that answers every request line.
+    #[cfg(unix)]
+    fn fake_plugin(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("ta-runtime-fake");
+        let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"handshake"'*) echo '{"ok":true,"result":{"protocol_version":1,"plugin_version":"t","capabilities":[]}}' ;;
+    *'"spawn"'*) echo '{"ok":true,"result":{"agent_id":"a","pid":null,"transport":{"type":"stdio"}}}' ;;
+    *'"status"'*) echo '{"ok":true,"result":{"state":"exited","exit_code":0}}' ;;
+    *) echo '{"ok":true,"result":{}}' ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_handle_keeps_plugin_session_after_adapter_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_plugin(dir.path());
+        let adapter = ExternalRuntimeAdapter::new(&script, "fake").unwrap();
+        let mut handle = adapter
+            .spawn(SpawnRequest {
+                command: "agent".into(),
+                args: vec![],
+                env: HashMap::new(),
+                working_dir: dir.path().to_path_buf(),
+                stdin_mode: crate::adapter::StdinMode::Null,
+                stdout_mode: crate::adapter::StdoutMode::Piped,
+                clear_env: false,
+            })
+            .unwrap();
+        drop(adapter);
+        assert_eq!(
+            handle.status().unwrap(),
+            RuntimeStatus::Exited { exit_code: Some(0) }
+        );
     }
 }
