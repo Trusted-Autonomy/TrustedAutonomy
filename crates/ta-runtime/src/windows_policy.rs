@@ -427,7 +427,10 @@ impl GrantLedger {
                 )
             })?;
         let line = serde_json::to_string(rec).map_err(|e| e.to_string())?;
-        writeln!(f, "{line}").map_err(|e| {
+        // One write, led by a newline: a torn final line from an earlier crash
+        // ends here instead of fusing with this record. Blank lines are ignored
+        // by the readers.
+        f.write_all(format!("\n{line}\n").as_bytes()).map_err(|e| {
             format!(
                 "cannot write the ACL grant ledger {}: {e}",
                 self.file.display()
@@ -456,10 +459,32 @@ impl GrantLedger {
         (ok, bad)
     }
 
-    /// Rewrite the ledger without the records `keep` rejects.
+    /// Rewrite the ledger without the records `keep` rejects. Lines that do
+    /// not parse are carried over untouched: they may describe ACEs that are
+    /// still granted, so a rewrite must not be what discards them.
     fn retain(&self, keep: impl Fn(&GrantRecord) -> bool) -> Result<(), String> {
-        let kept: Vec<GrantRecord> = self.list().into_iter().filter(|r| keep(r)).collect();
-        if kept.is_empty() {
+        let text = match std::fs::read_to_string(&self.file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read the ACL grant ledger {}: {e}",
+                    self.file.display()
+                ))
+            }
+        };
+        let mut body = String::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let drop_line = matches!(
+                &serde_json::from_str::<GrantRecord>(line),
+                Ok(r) if !keep(r)
+            );
+            if !drop_line {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        if body.is_empty() {
             return match std::fs::remove_file(&self.file) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -470,11 +495,6 @@ impl GrantLedger {
             };
         }
         let tmp = self.file.with_extension("jsonl.tmp");
-        let mut body = String::new();
-        for r in &kept {
-            body.push_str(&serde_json::to_string(r).map_err(|e| e.to_string())?);
-            body.push('\n');
-        }
         std::fs::write(&tmp, body)
             .and_then(|_| std::fs::rename(&tmp, &self.file))
             .map_err(|e| {
@@ -1000,6 +1020,47 @@ mod tests {
             .unwrap();
         let (ok, bad) = l.list_with_errors();
         assert_eq!((ok.len(), bad), (1, 1));
+    }
+
+    #[test]
+    fn rewriting_the_ledger_keeps_unreadable_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = GrantLedger::in_dir(dir.path());
+        l.record(&rec("a", r"C:\x", 1)).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(l.path())
+            .unwrap()
+            .write_all(b"{not json\n")
+            .unwrap();
+        l.record(&rec("b", r"C:\y", 2)).unwrap();
+        l.forget_goal("a").unwrap();
+        let text = std::fs::read_to_string(l.path()).unwrap();
+        assert!(text.contains("{not json"), "unreadable line was dropped");
+        let (ok, bad) = l.list_with_errors();
+        assert_eq!((ok, bad), (vec![rec("b", r"C:\y", 2)], 1));
+        // Forgetting the last readable record must not delete the file either.
+        l.forget_goal("b").unwrap();
+        assert!(l.path().exists());
+        assert_eq!(l.list_with_errors(), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn record_after_a_torn_line_stays_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = GrantLedger::in_dir(dir.path());
+        l.record(&rec("a", r"C:\x", 1)).unwrap();
+        // A crash mid-write leaves a partial line with no trailing newline.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(l.path())
+            .unwrap()
+            .write_all(br#"{"goal_id":"torn","container"#)
+            .unwrap();
+        l.record(&rec("b", r"C:\y", 2)).unwrap();
+        let (ok, bad) = l.list_with_errors();
+        assert_eq!(ok, vec![rec("a", r"C:\x", 1), rec("b", r"C:\y", 2)]);
+        assert_eq!(bad, 1);
     }
 
     #[test]
