@@ -103,7 +103,17 @@ pub fn queue_or_write(
     description: &str,
     is_goal_active: impl FnOnce() -> bool,
 ) -> std::io::Result<()> {
-    let target_path = project_root.join(rel_path);
+    let target_path =
+        crate::path_safety::resolve_for_write(project_root, rel_path).map_err(|issue| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write advisor patch to '{rel_path}': {}. Use a project-relative \
+                 path outside .git/ and .ta/",
+                    issue.describe()
+                ),
+            )
+        })?;
 
     if !is_goal_active() {
         if let Some(parent) = target_path.parent() {
@@ -254,6 +264,42 @@ mod tests {
         assert_eq!(patch.path, "memory/notes.md");
         assert!(patch.old_content().is_empty());
         assert_eq!(patch.new_content(), b"first note");
+    }
+
+    #[test]
+    fn paths_outside_the_project_or_in_infrastructure_dirs_are_rejected() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let outside = dir.path().join("escaped.txt");
+
+        for rel in [
+            "../escaped.txt",
+            "a/../../escaped.txt",
+            outside.to_str().unwrap(),
+            ".git/hooks/pre-commit",
+            ".ta/advisor-patches/x.patch",
+        ] {
+            for active in [false, true] {
+                let err = queue_or_write(&project, rel, b"x", "d", || active).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{rel}");
+            }
+        }
+        assert!(!outside.exists());
+        assert!(!project.join(".git").exists());
+        assert!(!project.join(".ta").exists());
+    }
+
+    #[test]
+    fn project_relative_paths_still_write() {
+        let dir = TempDir::new().unwrap();
+        queue_or_write(dir.path(), "PLAN.md", b"plan", "d", || false).unwrap();
+        queue_or_write(dir.path(), "memory/notes.md", b"note", "d", || false).unwrap();
+        assert_eq!(fs::read(dir.path().join("PLAN.md")).unwrap(), b"plan");
+        assert_eq!(
+            fs::read(dir.path().join("memory/notes.md")).unwrap(),
+            b"note"
+        );
     }
 
     #[test]
