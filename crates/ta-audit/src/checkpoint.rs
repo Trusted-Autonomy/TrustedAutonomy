@@ -241,32 +241,142 @@ pub struct CheckpointSink {
     path: PathBuf,
 }
 
+/// What a verifier can do with a project's signed checkpoints.
+pub enum CheckpointAccess {
+    /// The project has no audit key and no checkpoint file: nothing was ever
+    /// signed, so there is nothing to verify (a fresh or unsigned project).
+    NotConfigured,
+    /// The key loaded; checkpoints can be verified.
+    Ready(CheckpointSink),
+    /// Checkpoints exist or are expected but the audit key cannot be used, so
+    /// they cannot be verified. A verifier must fail closed on this.
+    KeyUnavailable(KeyUnavailable),
+}
+
+/// Why a project's checkpoints cannot be verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyUnavailable {
+    /// The checkpoint file, when the state directory could be resolved.
+    pub checkpoints_path: Option<PathBuf>,
+    /// Where the audit key was looked for (file path or keychain item).
+    pub key_location: String,
+    /// What went wrong, in words.
+    pub reason: String,
+}
+
+impl KeyUnavailable {
+    /// Full operator-facing explanation: what failed, what was tried, how to fix.
+    pub fn explain(&self) -> String {
+        let checkpoints = match &self.checkpoints_path {
+            Some(p) => format!("the signed checkpoints in {}", p.display()),
+            None => "the signed checkpoints".to_string(),
+        };
+        format!(
+            "cannot verify {checkpoints}: the audit signing key could not be used ({reason}). \
+             Key looked for: {location}. Fix it by restoring the key from a backup to that \
+             location, or, if the key is lost for good, remove any corrupt key file and create a \
+             new one with `ta audit ledger checkpoint --create-key` (older checkpoints will no \
+             longer verify; review the ledger, then record a fresh `ta audit ledger checkpoint \
+             --epoch`). To verify only the hash chain and knowingly leave the checkpoints \
+             unchecked, re-run with `--skip-checkpoints`.",
+            reason = self.reason,
+            location = self.key_location,
+        )
+    }
+}
+
+fn has_checkpoints(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
 impl CheckpointSink {
     /// Resolve the sink for a project, or `None` when the project has no
-    /// audit key (the unsigned default) or its state directory cannot be
-    /// used. Never creates a key or a state directory.
+    /// audit key (the unsigned default) or its audit key or state directory
+    /// cannot be used (logged). Never creates a key or a state directory.
+    /// The ledger append path uses this and keeps working without a sink;
+    /// verifiers use [`CheckpointSink::access_for_project`] instead.
     pub fn for_project(project_root: &Path) -> Option<Self> {
-        let locator = StateLocator::from_env().ok()?;
-        let ps = ProjectState::locate(project_root, &locator)
-            .ok()
-            .flatten()?;
-        let opts = CustodyOpts::from_env(&locator);
-        let key = match AuditHmacKey::load_from_state(&ps, opts) {
-            Ok(Some(k)) => k,
-            Ok(None) => return None,
-            Err(e) => {
+        match Self::access_for_project(project_root) {
+            CheckpointAccess::Ready(sink) => Some(sink),
+            CheckpointAccess::NotConfigured => None,
+            CheckpointAccess::KeyUnavailable(u) => {
                 tracing::warn!(
                     project = %project_root.display(),
-                    error = %e,
+                    key = %u.key_location,
+                    error = %u.reason,
                     "audit checkpoints disabled: the audit key could not be loaded"
                 );
-                return None;
+                None
+            }
+        }
+    }
+
+    /// Like [`for_project`](Self::for_project) but distinguishes "nothing to
+    /// verify" from "checkpoints exist (or an audit key is configured) and
+    /// cannot be verified". Never creates a key or a state directory.
+    pub fn access_for_project(project_root: &Path) -> CheckpointAccess {
+        let locator = match StateLocator::from_env() {
+            Ok(l) => l,
+            Err(e) => {
+                return CheckpointAccess::KeyUnavailable(KeyUnavailable {
+                    checkpoints_path: None,
+                    key_location: "the project's state directory (it could not be resolved)"
+                        .to_string(),
+                    reason: e.to_string(),
+                })
             }
         };
-        Some(Self {
-            key,
-            path: ps.checkpoints_path(),
-        })
+        let ps = match ProjectState::locate(project_root, &locator) {
+            Ok(Some(ps)) => ps,
+            // No state directory: no checkpoint file can exist.
+            Ok(None) => return CheckpointAccess::NotConfigured,
+            Err(e) => {
+                return CheckpointAccess::KeyUnavailable(KeyUnavailable {
+                    checkpoints_path: None,
+                    key_location: format!(
+                        "the project's state directory under {}",
+                        locator.root().display()
+                    ),
+                    reason: e.to_string(),
+                })
+            }
+        };
+        Self::access_in(&ps, CustodyOpts::from_env(&locator))
+    }
+
+    /// [`access_for_project`](Self::access_for_project) for an already
+    /// located project state and explicit custody.
+    pub fn access_in(ps: &ProjectState, opts: CustodyOpts) -> CheckpointAccess {
+        let path = ps.checkpoints_path();
+        let key_location = if opts.use_keychain {
+            format!(
+                "the OS keychain item {}/{} (or the file {})",
+                ps.project_id,
+                CHECKPOINT_KEY.name(),
+                ps.secrets_dir().join(CHECKPOINT_KEY.name()).display()
+            )
+        } else {
+            ps.secrets_dir()
+                .join(CHECKPOINT_KEY.name())
+                .display()
+                .to_string()
+        };
+        match AuditHmacKey::load_from_state(ps, opts) {
+            Ok(Some(key)) => CheckpointAccess::Ready(Self { key, path }),
+            Ok(None) if has_checkpoints(&path) => {
+                CheckpointAccess::KeyUnavailable(KeyUnavailable {
+                    checkpoints_path: Some(path),
+                    key_location,
+                    reason: "no audit key was found".to_string(),
+                })
+            }
+            Ok(None) => CheckpointAccess::NotConfigured,
+            Err(e) => CheckpointAccess::KeyUnavailable(KeyUnavailable {
+                checkpoints_path: Some(path),
+                key_location,
+                reason: e.to_string(),
+            }),
+        }
     }
 
     pub fn with_key(key: AuditHmacKey, path: PathBuf) -> Self {
@@ -424,6 +534,64 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         assert!(CheckpointSink::for_project(project.path()).is_none());
         assert!(!project.path().join(".ta").exists());
+    }
+
+    fn state_fixture() -> (tempfile::TempDir, ProjectState) {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let locator = StateLocator::at(root.path().join("state"));
+        let ps = ProjectState::open(&project, &locator).unwrap();
+        (root, ps)
+    }
+
+    #[test]
+    fn access_is_not_configured_without_a_key_or_checkpoint_file() {
+        let (_root, ps) = state_fixture();
+        assert!(matches!(
+            CheckpointSink::access_in(&ps, CustodyOpts::file_only()),
+            CheckpointAccess::NotConfigured
+        ));
+    }
+
+    #[test]
+    fn access_is_ready_when_the_key_loads() {
+        let (_root, ps) = state_fixture();
+        AuditHmacKey::load_or_generate_in_state(&ps, CustodyOpts::file_only()).unwrap();
+        assert!(matches!(
+            CheckpointSink::access_in(&ps, CustodyOpts::file_only()),
+            CheckpointAccess::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn access_reports_the_key_unavailable_when_checkpoints_exist_without_it() {
+        let (_root, ps) = state_fixture();
+        fs::write(ps.checkpoints_path(), "{}\n").unwrap();
+        let CheckpointAccess::KeyUnavailable(u) =
+            CheckpointSink::access_in(&ps, CustodyOpts::file_only())
+        else {
+            panic!("expected KeyUnavailable");
+        };
+        assert_eq!(u.checkpoints_path.as_deref(), Some(&*ps.checkpoints_path()));
+        assert!(u.key_location.ends_with("audit-key"), "{}", u.key_location);
+        let text = u.explain();
+        assert!(text.contains("audit-checkpoints.jsonl"), "{text}");
+        assert!(text.contains("--create-key"), "{text}");
+        assert!(text.contains("--skip-checkpoints"), "{text}");
+    }
+
+    #[test]
+    fn access_reports_the_key_unavailable_when_the_key_is_corrupt() {
+        let (_root, ps) = state_fixture();
+        fs::create_dir_all(ps.secrets_dir()).unwrap();
+        fs::write(ps.secrets_dir().join("audit-key"), "short").unwrap();
+        let CheckpointAccess::KeyUnavailable(u) =
+            CheckpointSink::access_in(&ps, CustodyOpts::file_only())
+        else {
+            panic!("expected KeyUnavailable");
+        };
+        assert!(u.reason.contains("wrong length"), "{}", u.reason);
     }
 
     #[cfg(unix)]

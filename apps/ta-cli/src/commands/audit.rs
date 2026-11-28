@@ -234,11 +234,22 @@ pub enum LedgerCommands {
         #[arg(long)]
         ledger: Option<String>,
     },
-    /// Verify the goal audit ledger hash chain integrity.
+    /// Verify the goal audit ledger hash chain and its signed checkpoints.
+    ///
+    /// Fails when signed checkpoints exist (or the project has an audit key)
+    /// but the audit key cannot be loaded, because the checkpoints then
+    /// cannot be checked. Pass `--skip-checkpoints` to verify the hash chain
+    /// only and knowingly leave the checkpoints (and any HMAC signatures
+    /// that need the key) unverified.
     Verify {
         /// Path to ledger (defaults to .ta/goal-audit.jsonl).
         #[arg(long)]
         ledger: Option<String>,
+        /// Do not verify signed checkpoints or key-dependent HMAC signatures;
+        /// prints NOT VERIFIED. Use only when the audit key is unavailable and
+        /// you accept that truncation or rewrite of the ledger goes undetected.
+        #[arg(long)]
+        skip_checkpoints: bool,
     },
     /// Sign the ledger's current head into the state directory (tamper evidence).
     ///
@@ -699,8 +710,16 @@ fn execute_ledger(cmd: &LedgerCommands, config: &GatewayConfig) -> anyhow::Resul
             )?;
         }
 
-        LedgerCommands::Verify { ledger } => {
-            ledger_verify(config, ledger.as_deref())?;
+        LedgerCommands::Verify {
+            ledger,
+            skip_checkpoints,
+        } => {
+            ledger_verify(
+                config,
+                ledger.as_deref(),
+                *skip_checkpoints,
+                &mut std::io::stdout(),
+            )?;
         }
 
         LedgerCommands::Checkpoint {
@@ -843,35 +862,70 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-fn ledger_verify(config: &GatewayConfig, override_path: Option<&str>) -> anyhow::Result<()> {
-    use ta_audit::{verify_hmac_chain, AuditHmacKey};
+/// What `ledger verify` does about signed checkpoints.
+enum CheckpointPlan {
+    /// The user passed `--skip-checkpoints`.
+    Skipped,
+    /// A custom `--ledger` path: the project's checkpoints do not describe it.
+    NotApplicable,
+    /// Verify against the project's checkpoints.
+    Check(ta_audit::checkpoint::CheckpointAccess),
+}
 
+fn ledger_verify(
+    config: &GatewayConfig,
+    override_path: Option<&str>,
+    skip_checkpoints: bool,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
     let path = ledger_path(config, override_path);
 
     if !path.exists() {
-        println!("No goal audit ledger found at {}", path.display());
+        writeln!(out, "No goal audit ledger found at {}", path.display())?;
         return Ok(());
     }
 
     // Load the HMAC key if the project has one (high-security projects). It
     // lives in the state directory; an old in-project copy is read with a warning.
-    let hmac_key = match AuditHmacKey::load_for_project(&config.workspace_root) {
+    let hmac_key = ta_audit::AuditHmacKey::load_for_project(&config.workspace_root);
+
+    let plan = if skip_checkpoints {
+        CheckpointPlan::Skipped
+    } else if override_path.is_some() {
+        CheckpointPlan::NotApplicable
+    } else {
+        CheckpointPlan::Check(ta_audit::checkpoint::CheckpointSink::access_for_project(
+            &config.workspace_root,
+        ))
+    };
+
+    ledger_verify_with(&path, hmac_key, plan, out)
+}
+
+fn ledger_verify_with(
+    path: &std::path::Path,
+    hmac_key: Result<Option<ta_audit::AuditHmacKey>, ta_audit::AuditError>,
+    plan: CheckpointPlan,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    use ta_audit::checkpoint::CheckpointAccess;
+    use ta_audit::verify_hmac_chain;
+
+    let (hmac_key, hmac_key_error) = match hmac_key {
         Ok(Some(k)) => {
-            println!(
+            writeln!(
+                out,
                 "HMAC key found ({}) - verifying signed hash chain.",
                 k.path().display()
-            );
-            Some(k)
+            )?;
+            (Some(k), None)
         }
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("[warn] Failed to load the audit key: {e} Skipping HMAC verification.");
-            None
-        }
+        Ok(None) => (None, None),
+        Err(e) => (None, Some(e.to_string())),
     };
 
     // Use the extended chain verifier which also checks HMAC sigs.
-    let results = verify_hmac_chain(&path, hmac_key.as_ref())?;
+    let results = verify_hmac_chain(path, hmac_key.as_ref())?;
 
     let mut hmac_failures = 0usize;
     let mut hash_failures = 0usize;
@@ -879,44 +933,79 @@ fn ledger_verify(config: &GatewayConfig, override_path: Option<&str>) -> anyhow:
     for r in &results {
         if !r.hash_ok {
             hash_failures += 1;
-            println!(
+            writeln!(
+                out,
                 "  HASH CHAIN BROKEN at line {} (goal {}): previous_hash mismatch",
                 r.line, r.goal_id
-            );
+            )?;
         }
         if let Some(false) = r.hmac_ok {
             hmac_failures += 1;
-            println!(
+            writeln!(
+                out,
                 "  HMAC INVALID at line {} (goal {}): signature verification failed",
                 r.line, r.goal_id
-            );
+            )?;
         }
-        if let Some(ref err) = r.error {
-            println!("  PARSE ERROR at line {}: {}", r.line, err);
+        if let Some(err) = &r.error {
+            writeln!(out, "  PARSE ERROR at line {}: {}", r.line, err)?;
         }
     }
 
     if hash_failures > 0 || hmac_failures > 0 {
-        println!();
-        println!(
+        writeln!(out)?;
+        writeln!(
+            out,
             "INTEGRITY VIOLATION: {} hash failure(s), {} HMAC failure(s).",
             hash_failures, hmac_failures
-        );
-        println!("The goal audit ledger may have been tampered with.");
+        )?;
+        writeln!(out, "The goal audit ledger may have been tampered with.")?;
         anyhow::bail!("Goal audit ledger integrity check failed");
+    }
+
+    let mut not_verified = false;
+
+    // The audit key exists in some form but could not be loaded, so HMAC
+    // signatures cannot be checked. Fail closed unless the user opted out.
+    if let Some(reason) = &hmac_key_error {
+        if !matches!(plan, CheckpointPlan::Skipped) {
+            anyhow::bail!(
+                "cannot verify the ledger's HMAC signatures: the audit signing key could not \
+                 be loaded ({reason}). Restore the key from a backup, or, if it is lost for \
+                 good, remove any corrupt key file and create a new one with \
+                 `ta audit ledger checkpoint --create-key`. To verify only the hash chain and \
+                 knowingly leave signatures unchecked, re-run with `--skip-checkpoints`."
+            );
+        }
+        writeln!(
+            out,
+            "NOT VERIFIED: HMAC signatures were not checked because the audit key could not be \
+             loaded ({reason})."
+        )?;
+        not_verified = true;
     }
 
     // Signed checkpoints (CR-42): detect truncation and rewrites even when an
     // attacker recomputed the whole unsigned chain.
-    if override_path.is_none() {
-        if let Some(sink) =
-            ta_audit::checkpoint::CheckpointSink::for_project(&config.workspace_root)
-        {
-            let report = sink.verify(&path)?;
+    match plan {
+        CheckpointPlan::Skipped => {
+            writeln!(
+                out,
+                "NOT VERIFIED: signed checkpoints were skipped (--skip-checkpoints). Truncation \
+                 or rewriting of the ledger would not be detected by this run."
+            )?;
+            not_verified = true;
+        }
+        CheckpointPlan::NotApplicable | CheckpointPlan::Check(CheckpointAccess::NotConfigured) => {}
+        CheckpointPlan::Check(CheckpointAccess::KeyUnavailable(u)) => {
+            anyhow::bail!("{}", u.explain());
+        }
+        CheckpointPlan::Check(CheckpointAccess::Ready(sink)) => {
+            let report = sink.verify(path)?;
             if !report.ok() {
-                println!();
+                writeln!(out)?;
                 for p in &report.problems {
-                    println!("  CHECKPOINT VIOLATION: {p}");
+                    writeln!(out, "  CHECKPOINT VIOLATION: {p}")?;
                 }
                 anyhow::bail!(
                     "Goal audit ledger failed signed-checkpoint verification ({} problem(s)); \
@@ -925,10 +1014,11 @@ fn ledger_verify(config: &GatewayConfig, override_path: Option<&str>) -> anyhow:
                     sink.checkpoints_path().display()
                 );
             }
-            println!(
+            writeln!(
+                out,
                 "{} signed checkpoint(s) verified against the ledger.",
                 report.verified
-            );
+            )?;
         }
     }
 
@@ -941,11 +1031,17 @@ fn ledger_verify(config: &GatewayConfig, override_path: Option<&str>) -> anyhow:
         String::new()
     };
 
-    println!(
-        "Goal audit ledger verified: {} entries, hash chain intact{}.",
+    writeln!(
+        out,
+        "Goal audit ledger verified: {} entries, hash chain intact{}.{}",
         results.len(),
         hmac_str,
-    );
+        if not_verified {
+            " Signed checks above are NOT VERIFIED."
+        } else {
+            ""
+        },
+    )?;
 
     Ok(())
 }
@@ -1787,6 +1883,115 @@ mod tests {
             &config,
         )
         .unwrap();
+    }
+
+    // ── ledger verify with signed checkpoints ──
+
+    /// A project with a keyed ledger long enough to have a signed checkpoint.
+    /// Returns the project, its config, and the audit key's file path.
+    fn project_with_checkpoint() -> (tempfile::TempDir, GatewayConfig, std::path::PathBuf) {
+        use ta_audit::{AuditEntry, AuditHmacKey, GoalAuditLedger};
+        let project = tempfile::tempdir().unwrap();
+        AuditHmacKey::load_or_generate_for_project(project.path()).unwrap();
+        let path = GoalAuditLedger::path_for(project.path());
+        let mut ledger = GoalAuditLedger::open(&path).unwrap();
+        for i in 0..(ta_audit::checkpoint::CHECKPOINT_EVERY + 2) {
+            let mut e = AuditEntry::abandoned(Uuid::new_v4(), &format!("g{i}"), "a", None);
+            ledger.append(&mut e).unwrap();
+        }
+        let key = AuditHmacKey::load_for_project(project.path())
+            .unwrap()
+            .unwrap()
+            .path()
+            .to_path_buf();
+        let config = GatewayConfig::for_project(project.path());
+        (project, config, key)
+    }
+
+    fn verify_output(
+        config: &GatewayConfig,
+        skip_checkpoints: bool,
+    ) -> (anyhow::Result<()>, String) {
+        let mut out = Vec::new();
+        let result = ledger_verify(config, None, skip_checkpoints, &mut out);
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn ledger_verify_checks_signed_checkpoints_when_the_key_loads() {
+        let (_project, config, _key) = project_with_checkpoint();
+        let (result, out) = verify_output(&config, false);
+        result.unwrap();
+        assert!(out.contains("1 signed checkpoint(s) verified"), "{out}");
+        assert!(!out.contains("NOT VERIFIED"), "{out}");
+    }
+
+    #[test]
+    fn ledger_verify_fails_when_checkpoints_exist_but_the_key_is_missing() {
+        let (_project, config, key) = project_with_checkpoint();
+        std::fs::remove_file(&key).unwrap();
+        let (result, _out) = verify_output(&config, false);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("audit-key"), "names the key: {err}");
+        assert!(
+            err.contains("audit-checkpoints.jsonl"),
+            "names the checkpoints: {err}"
+        );
+        assert!(err.contains("--create-key"), "says how to fix: {err}");
+        assert!(
+            err.contains("--skip-checkpoints"),
+            "names the opt-out: {err}"
+        );
+    }
+
+    #[test]
+    fn ledger_verify_fails_when_checkpoints_exist_but_the_key_is_unreadable() {
+        let (_project, config, key) = project_with_checkpoint();
+        std::fs::write(&key, "not-a-key").unwrap();
+        let (result, _out) = verify_output(&config, false);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("wrong length"), "says what failed: {err}");
+        assert!(
+            err.contains("--skip-checkpoints"),
+            "names the opt-out: {err}"
+        );
+    }
+
+    #[test]
+    fn ledger_verify_skip_checkpoints_succeeds_and_says_not_verified() {
+        let (_project, config, key) = project_with_checkpoint();
+        std::fs::remove_file(&key).unwrap();
+        let (result, out) = verify_output(&config, true);
+        result.unwrap();
+        assert!(out.contains("NOT VERIFIED: signed checkpoints"), "{out}");
+        assert!(out.contains("hash chain intact"), "{out}");
+    }
+
+    #[test]
+    fn ledger_verify_skip_checkpoints_with_an_unreadable_key_reports_both_gaps() {
+        let (_project, config, key) = project_with_checkpoint();
+        std::fs::write(&key, "not-a-key").unwrap();
+        let (result, out) = verify_output(&config, true);
+        result.unwrap();
+        assert!(out.contains("NOT VERIFIED: HMAC signatures"), "{out}");
+        assert!(out.contains("NOT VERIFIED: signed checkpoints"), "{out}");
+    }
+
+    #[test]
+    fn ledger_verify_succeeds_for_a_project_that_never_had_a_key_or_checkpoints() {
+        use ta_audit::{AuditEntry, GoalAuditLedger};
+        let project = tempfile::tempdir().unwrap();
+        let path = GoalAuditLedger::path_for(project.path());
+        let mut ledger = GoalAuditLedger::open(&path).unwrap();
+        for i in 0..(ta_audit::checkpoint::CHECKPOINT_EVERY + 2) {
+            let mut e = AuditEntry::abandoned(Uuid::new_v4(), &format!("g{i}"), "a", None);
+            ledger.append(&mut e).unwrap();
+        }
+        let config = GatewayConfig::for_project(project.path());
+        let (result, out) = verify_output(&config, false);
+        result.unwrap();
+        assert!(out.contains("hash chain intact"), "{out}");
+        assert!(!out.contains("NOT VERIFIED"), "{out}");
     }
 
     #[test]

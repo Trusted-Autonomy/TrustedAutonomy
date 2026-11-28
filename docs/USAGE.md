@@ -7099,6 +7099,14 @@ ta audit ledger verify                    # checks the chain, the HMACs and the 
 ta audit ledger gc --older-than 1y        # records a signed "new epoch" so the shorter ledger is accepted
 ```
 
+`ta audit ledger verify` fails (non-zero exit) when signed checkpoints exist, or the project has an audit key, but the key cannot be loaded (missing, unreadable, or its state directory unusable), because the checkpoints then cannot be checked. The message names the key location it tried and how to fix it: restore the key from a backup, or, if it is lost for good, remove any corrupt key file and run `ta audit ledger checkpoint --create-key` (older checkpoints will no longer verify). A project that never had a key or checkpoints still verifies on the hash chain alone. Ledger appends are never blocked by an unavailable key; only verification fails closed.
+
+To verify the hash chain only and knowingly leave the checkpoints unchecked, for example in a script that runs while the key is unavailable:
+
+```bash
+ta audit ledger verify --skip-checkpoints   # succeeds, but prints "NOT VERIFIED" for what it skipped
+```
+
 Persona and agent-config hashes are pinned in `config-hashes.json` in the same directory, outside anything a project file can edit.
 
 **Honest limit.** These locations stop an agent from reaching the secrets through the project tree and keep them out of backups of it. A process running as your own OS user, without the OS sandbox, can still read your state directory or ask the keychain. The sandbox phases make that a wall.
