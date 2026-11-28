@@ -7461,6 +7461,12 @@ fn launch_agent_via_runtime(
         }
     }
 
+    // The goal's own id, for the `ta serve` MCP gateway the agent spawns (it
+    // forwards `${TA_GOAL_ID:-}` from mcp-agent.json): the gateway resolves
+    // this goal's routing decision by id. Set for every launch, sandboxed or
+    // not; the shared MCP config stays identical across goals.
+    env.insert("TA_GOAL_ID".to_string(), goal_id.to_string());
+
     // Stage 7 shell/CLI credential shims (v0.17.6.7): TA_PROJECT_ROOT lets
     // `ta credential-helper` / the `gh` wrapper find `.ta/` regardless of the
     // agent's own working directory (which is `staging_path`, not
@@ -8986,7 +8992,8 @@ pub(crate) fn inject_mcp_server_config(staging_path: &Path) -> anyhow::Result<()
         "args": ["serve"],
         "env": {
             "TA_PROJECT_ROOT": staging_path.display().to_string(),
-            "TA_IS_STAGING": "1"
+            "TA_IS_STAGING": "1",
+            "TA_GOAL_ID": "${TA_GOAL_ID:-}"
         }
     });
 
@@ -9043,6 +9050,7 @@ pub(crate) fn write_stable_agent_mcp_config(
         // `:-` defaults keep the config valid for goals with no session.
         "env": {
             "TA_IS_STAGING": "1",
+            "TA_GOAL_ID": "${TA_GOAL_ID:-}",
             "TA_WHITEBOARD_TOKEN": "${TA_WHITEBOARD_TOKEN:-}",
             "TA_WHITEBOARD_TEAM_SESSION": "${TA_WHITEBOARD_TEAM_SESSION:-}",
             "TA_WHITEBOARD_SOURCE_DIR": "${TA_WHITEBOARD_SOURCE_DIR:-}",
@@ -11687,6 +11695,27 @@ mod tests {
         ] {
             assert!(env[k].as_str().unwrap().starts_with("${"), "{k}");
         }
+    }
+
+    #[test]
+    fn agent_mcp_config_forwards_the_goal_id_from_the_agent_environment() {
+        let project = tempfile::tempdir().unwrap();
+        write_stable_agent_mcp_config(project.path(), None).unwrap();
+        let text = std::fs::read_to_string(project.path().join(".ta/mcp-agent.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["mcpServers"]["ta"]["env"]["TA_GOAL_ID"],
+            "${TA_GOAL_ID:-}"
+        );
+
+        let staging = tempfile::tempdir().unwrap();
+        inject_mcp_server_config(staging.path()).unwrap();
+        let text = std::fs::read_to_string(staging.path().join(".mcp.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["mcpServers"]["ta"]["env"]["TA_GOAL_ID"],
+            "${TA_GOAL_ID:-}"
+        );
     }
 
     // ── framework_to_launch_config / build_goal_context_text tests ─────────

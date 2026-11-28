@@ -2095,6 +2095,36 @@ mod tests {
         assert_eq!(security_tier, AdvisorSecurity::Suggest);
     }
 
+    /// A gateway with no registered agent sessions identifies its goal from
+    /// the `TA_GOAL_ID` it was launched with (forwarded by the agent's MCP
+    /// config), and only that goal's decision applies.
+    #[test]
+    fn resolve_caller_workload_context_uses_the_launch_goal_id_env() {
+        static ENV_GUARD: Mutex<()> = Mutex::new(());
+        let _g = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let mine = Uuid::new_v4();
+        append_routing_line(dir.path(), &routing_line(Some(mine), "docs", "auto"));
+        append_routing_line(
+            dir.path(),
+            &routing_line(Some(Uuid::new_v4()), "security", "suggest"),
+        );
+        let state = Arc::new(Mutex::new(
+            GatewayState::new(GatewayConfig::for_project(dir.path())).unwrap(),
+        ));
+
+        std::env::set_var("TA_GOAL_ID", mine.to_string());
+        let resolved = resolve_caller_workload_context(&state, dir.path());
+        std::env::remove_var("TA_GOAL_ID");
+        assert_eq!(resolved, ("docs".to_string(), AdvisorSecurity::Auto));
+
+        let unresolved = resolve_caller_workload_context(&state, dir.path());
+        assert_eq!(
+            unresolved,
+            ("general".to_string(), AdvisorSecurity::Suggest)
+        );
+    }
+
     #[test]
     fn load_thresholds_falls_back_to_default_when_unconfigured() {
         let dir = tempdir().unwrap();
