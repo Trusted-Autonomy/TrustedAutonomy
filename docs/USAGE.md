@@ -19297,10 +19297,36 @@ The session's rendered context (`context-<stage>.md`) already includes the
 guardrails and the exact `ledger_path` to use, so a role doesn't need to look them up
 separately.
 
-**The ledger** — every auto-approved budgeted action is appended to
+**The ledger** — budgeted actions are recorded in
 `.ta/team-sessions/<name>/budget-ledger.jsonl`, an append-only JSONL log (amount,
 running total, timestamp) in the same format as `.ta/human-verify-audit.jsonl`.
-Rejected (hard-limit) and escalated (soft-limit) actions are never recorded as spend.
+`ta_external_action` accepts the same `budget` parameter for `auto`-policy actions.
+
+A budgeted action reserves its amount before it runs. TA locks the ledger, re-reads it,
+checks the hard and soft limits against what it just read and appends a `reserve` line,
+all in one step, so two actions arriving at the same time (even from different
+processes) cannot both spend the same remaining budget. When the action has run, a
+`commit` line replaces the reserved amount with the amount actually spent. An action
+that is rejected, escalated to a human, or fails gets its amount back with a `release`
+line (for an escalation, once the human has answered), so it never counts as spend. If
+the ledger cannot be created, locked or read, the action does not run and the error
+names the ledger file. Lines written before reservations existed (no `kind` field) are
+read as plain spends and keep counting.
+
+If the process stops between the reserve and the commit/release, the `reserve` line
+stays without a matching `commit` or `release` line and keeps counting against the
+budget, because the action may have run: the budget errs towards refusing spend. TA
+logs a warning on later reservations while such a line is over an hour old. Once you
+have checked that the action did not run, hand its amount back by appending one line,
+where `running_total` is the last line's `running_total` minus the reserved amount:
+
+```json
+{"action":"buy 10 AAPL @ 180","amount":80.0,"running_total":570.0,"timestamp":"2026-07-10T12:00:00Z","kind":"release","reservation_id":"<id of the reserve line>"}
+```
+
+If the action did run, append a `"kind":"commit"` line instead, with the amount that
+was actually spent as `amount` and `running_total` set to the last `running_total`
+minus the reserved amount plus the actual amount.
 
 **Checking both budgets side by side**:
 
