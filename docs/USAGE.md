@@ -19846,6 +19846,8 @@ ta run "Fix the login bug" --team implementer --security suggest --priority high
 ta intake routing --limit 10
 ```
 
+Once the goal exists, `ta run` records its goal id on that log entry. Gateway tools that gate on the security tier (`ta_human_verify`, `ta_external_action`) look up the decision for the calling goal's own id, so concurrent goals never share a tier. A goal with no matching entry (including entries written before the id was recorded) is treated as `general` / `suggest`, never `auto`.
+
 ### Team coordinator
 
 The "team coordinator" — something that watches pending/queued work and recommends who should handle it next — is a **capability of the existing Advisor**, not a new persistent role (see `PLAN.md`'s v0.17.0.12.20 entry for the full rationale: it reuses the Advisor's existing `AdvisorSecurity` trust tri-state rather than inventing a second one).

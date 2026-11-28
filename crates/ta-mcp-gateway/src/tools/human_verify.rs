@@ -3,10 +3,11 @@
 // Two-stage confidence-gated verification, replacing `ta_ask_human`'s
 // always-blocking behavior:
 //
-//   1. Resolve the calling goal's workload_type/security_tier from the most
-//      recently logged `ta-brain::RoutingDecision`
-//      (`.ta/routing-decisions.jsonl`) — the same "most recent entry"
-//      heuristic `ta_ask_human` already uses to resolve goal_id.
+//   1. Resolve the calling goal's workload_type/security_tier from the
+//      `ta-brain::RoutingDecision` logged for that goal's own id
+//      (`.ta/routing-decisions.jsonl`). No entry for the goal (or no
+//      resolvable calling goal) means the restrictive default, never
+//      another goal's decision.
 //   2. `security_tier != "auto"` skips the synthetic stage entirely and
 //      escalates straight to a real blocking human question (an inferred or
 //      non-autonomous workload isn't trustworthy enough to auto-confirm).
@@ -62,7 +63,7 @@ fn default_budget_action_label() -> String {
 }
 
 /// Workload type used to gate a credential-scope-elevation escalation
-/// (v0.17.6.6 item 4), forced regardless of the calling goal's most recent
+/// (v0.17.6.6 item 4), forced regardless of the calling goal's own
 /// `ta-brain::RoutingDecision` — see `handle_credential_scope_elevation`.
 pub(crate) const CREDENTIAL_SCOPE_ELEVATION_WORKLOAD_TYPE: &str = "credential_scope_elevation";
 
@@ -620,14 +621,18 @@ pub(crate) fn load_thresholds(workspace_root: &Path, workload_type: &str) -> Dec
 
 // ── Workload/security-tier resolution ─────────────────────────────────────
 
-/// Resolve the current goal's `workload_type`/`security_tier` from the most
-/// recently logged `ta-brain::RoutingDecision`
-/// (`.ta/routing-decisions.jsonl`) — the same "most recent entry" heuristic
-/// `ta_ask_human` already uses to resolve `goal_id`. Falls back to
-/// `("general", Suggest)` when no routing decision has ever been logged —
-/// deliberately *not* `Auto`, so an unclassified workload never silently
+/// Resolve a goal's `workload_type`/`security_tier` from the
+/// `ta-brain::RoutingDecision` logged for exactly that goal
+/// (`.ta/routing-decisions.jsonl`, entries carry `goal_run_id`); the last
+/// matching entry wins. Several goals can run at once, so the log's last line
+/// is never used. Falls back to `("general", Suggest)` when `goal_id` is
+/// `None`, no entry carries that id, or the entry is a legacy line without an
+/// id -- deliberately *not* `Auto`, so an unattributed workload never silently
 /// gets the auto-confirm fast path.
-pub(crate) fn resolve_workload_context(workspace_root: &Path) -> (String, AdvisorSecurity) {
+pub(crate) fn resolve_workload_context(
+    workspace_root: &Path,
+    goal_id: Option<Uuid>,
+) -> (String, AdvisorSecurity) {
     #[derive(Deserialize)]
     struct LoggedDecision {
         workload_type: String,
@@ -635,22 +640,57 @@ pub(crate) fn resolve_workload_context(workspace_root: &Path) -> (String, Adviso
     }
     #[derive(Deserialize)]
     struct RoutingLogEntry {
+        #[serde(default)]
+        goal_run_id: Option<Uuid>,
         decision: LoggedDecision,
     }
 
+    let restrictive = || ("general".to_string(), AdvisorSecurity::Suggest);
+    let Some(goal_id) = goal_id else {
+        return restrictive();
+    };
+
     let log_path = workspace_root.join(".ta").join("routing-decisions.jsonl");
-    let last = std::fs::read_to_string(&log_path).ok().and_then(|content| {
+    let matched = std::fs::read_to_string(&log_path).ok().and_then(|content| {
         content
             .lines()
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str::<RoutingLogEntry>(l).ok())
-            .next_back()
+            .rfind(|e| e.goal_run_id == Some(goal_id))
     });
 
-    match last {
+    match matched {
         Some(entry) => (entry.decision.workload_type, entry.decision.security_tier),
-        None => ("general".to_string(), AdvisorSecurity::Suggest),
+        None => {
+            tracing::info!(
+                goal_run_id = %goal_id,
+                path = %log_path.display(),
+                "no routing decision logged for this goal id; using the restrictive default (general/suggest)"
+            );
+            restrictive()
+        }
     }
+}
+
+/// [`resolve_workload_context`] for the goal making the current tool call:
+/// the calling agent's own goal (or the only active goal) from gateway
+/// state, else the goal id this process was launched for (`TA_GOAL_ID`).
+/// With several active goals and no way to tell which is calling, the goal is
+/// unknown and the restrictive default applies.
+pub(crate) fn resolve_caller_workload_context(
+    state: &Arc<Mutex<GatewayState>>,
+    workspace_root: &Path,
+) -> (String, AdvisorSecurity) {
+    let goal_id = state
+        .lock()
+        .ok()
+        .and_then(|s| s.resolve_goal_for_question())
+        .or_else(|| {
+            std::env::var("TA_GOAL_ID")
+                .ok()
+                .and_then(|v| Uuid::parse_str(v.trim()).ok())
+        });
+    resolve_workload_context(workspace_root, goal_id)
 }
 
 // ── Audit trail (.ta/human-verify-audit.jsonl) ────────────────────────────
@@ -727,7 +767,7 @@ pub fn handle_human_verify(
     // Resolved again inside handle_human_verify_with_pipeline for gating --
     // cheap (a small JSONL tail read) and keeps that function's signature
     // and existing tests (which call it directly) unchanged.
-    let (workload_type, _security_tier) = resolve_workload_context(&workspace_root);
+    let (workload_type, _security_tier) = resolve_caller_workload_context(state, &workspace_root);
     let recent_misses = crate::verify_audit::load_recent_misses(&workspace_root, &workload_type, 5);
     let pipeline = HeadlessSyntheticPipeline::new(workspace_root, ta_bin, recent_misses);
     handle_human_verify_with_pipeline(state, params, &pipeline)
@@ -799,7 +839,7 @@ fn handle_human_verify_with_pipeline(
         }
     }
 
-    let (workload_type, security_tier) = resolve_workload_context(&workspace_root);
+    let (workload_type, security_tier) = resolve_caller_workload_context(state, &workspace_root);
 
     if security_tier != AdvisorSecurity::Auto {
         tracing::info!(
@@ -1114,7 +1154,7 @@ impl SyntheticPipeline for ScopeContainmentPipeline<'_> {
 /// Handle a credential-scope-elevation escalation (v0.17.6.6): wraps
 /// `pipeline` with the non-bypassable parent-containment pre-check (item 3),
 /// forces `workload_type = "credential_scope_elevation"` (item 4) regardless
-/// of the goal's most recent routing decision, and on `Decision::Commit`
+/// of the goal's own routing decision, and on `Decision::Commit`
 /// mints a fresh, narrowly attenuated session token via the vault broker
 /// rather than just returning the answer as freeform text (item 5). Any
 /// other decision falls through to the existing blocking `ta_ask_human` UI,
@@ -1149,7 +1189,7 @@ pub(crate) fn handle_credential_scope_elevation(
         budget: None,
     };
 
-    let (_, security_tier) = resolve_workload_context(&workspace_root);
+    let (_, security_tier) = resolve_caller_workload_context(state, &workspace_root);
     if security_tier != AdvisorSecurity::Auto {
         tracing::info!(
             connector = %request.connector_id,
@@ -1315,16 +1355,33 @@ mod tests {
     use crate::config::GatewayConfig;
     use crate::server::GatewayState;
 
+    /// Goal id every fixture routing decision is attributed to; `make_state`
+    /// registers it as the one active goal so it is the calling goal.
+    fn test_goal_id() -> Uuid {
+        Uuid::from_u128(0xA11CE)
+    }
+
     fn make_state(dir: &std::path::Path) -> Arc<Mutex<GatewayState>> {
         let config = GatewayConfig::for_project(dir);
-        let state = GatewayState::new(config).expect("state init failed");
+        let mut state = GatewayState::new(config).expect("state init failed");
+        state.touch_agent_session("test-agent", "claude-code", Some(test_goal_id()));
         Arc::new(Mutex::new(state))
     }
 
+    /// Replaces the log with one decision attributed to `test_goal_id()`.
     fn write_routing_decision(workspace_root: &Path, workload_type: &str, security_tier: &str) {
         let log_path = workspace_root.join(".ta").join("routing-decisions.jsonl");
         std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
-        let line = serde_json::json!({
+        let line = routing_line(Some(test_goal_id()), workload_type, security_tier);
+        std::fs::write(&log_path, format!("{}\n", line)).unwrap();
+    }
+
+    fn routing_line(
+        goal_id: Option<Uuid>,
+        workload_type: &str,
+        security_tier: &str,
+    ) -> serde_json::Value {
+        let mut line = serde_json::json!({
             "timestamp": "2026-07-10T00:00:00Z",
             "goal_title": "test goal",
             "decision": {
@@ -1337,7 +1394,22 @@ mod tests {
                 "rationale": ["test"],
             }
         });
-        std::fs::write(&log_path, format!("{}\n", line)).unwrap();
+        if let Some(id) = goal_id {
+            line["goal_run_id"] = serde_json::json!(id.to_string());
+        }
+        line
+    }
+
+    fn append_routing_line(workspace_root: &Path, line: &serde_json::Value) {
+        use std::io::Write as _;
+        let log_path = workspace_root.join(".ta").join("routing-decisions.jsonl");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        writeln!(f, "{}", line).unwrap();
     }
 
     /// A fake pipeline with fixed opinion/validator outputs, used to test
@@ -1758,19 +1830,75 @@ mod tests {
     #[test]
     fn resolve_workload_context_defaults_when_no_log_present() {
         let dir = tempdir().unwrap();
-        let (workload_type, security_tier) = resolve_workload_context(dir.path());
+        let (workload_type, security_tier) =
+            resolve_workload_context(dir.path(), Some(test_goal_id()));
         assert_eq!(workload_type, "general");
         assert_eq!(security_tier, AdvisorSecurity::Suggest);
     }
 
     #[test]
-    fn resolve_workload_context_reads_most_recent_entry() {
+    fn resolve_workload_context_uses_the_calling_goals_own_decision() {
         let dir = tempdir().unwrap();
-        write_routing_decision(dir.path(), "bugfix", "suggest");
-        write_routing_decision(dir.path(), "security", "auto");
-        let (workload_type, security_tier) = resolve_workload_context(dir.path());
+        let goal_a = Uuid::new_v4();
+        let goal_b = Uuid::new_v4();
+        append_routing_line(
+            dir.path(),
+            &routing_line(Some(goal_a), "security", "suggest"),
+        );
+        append_routing_line(dir.path(), &routing_line(Some(goal_b), "docs", "auto"));
+
+        let (workload_type, security_tier) = resolve_workload_context(dir.path(), Some(goal_a));
         assert_eq!(workload_type, "security");
+        assert_eq!(security_tier, AdvisorSecurity::Suggest);
+
+        let (workload_type, security_tier) = resolve_workload_context(dir.path(), Some(goal_b));
+        assert_eq!(workload_type, "docs");
         assert_eq!(security_tier, AdvisorSecurity::Auto);
+    }
+
+    #[test]
+    fn resolve_workload_context_last_entry_for_the_same_goal_wins() {
+        let dir = tempdir().unwrap();
+        let goal = Uuid::new_v4();
+        append_routing_line(dir.path(), &routing_line(Some(goal), "bugfix", "auto"));
+        append_routing_line(dir.path(), &routing_line(Some(goal), "security", "suggest"));
+        let (workload_type, security_tier) = resolve_workload_context(dir.path(), Some(goal));
+        assert_eq!(workload_type, "security");
+        assert_eq!(security_tier, AdvisorSecurity::Suggest);
+    }
+
+    #[test]
+    fn resolve_workload_context_unknown_goal_gets_restrictive_default() {
+        let dir = tempdir().unwrap();
+        append_routing_line(
+            dir.path(),
+            &routing_line(Some(Uuid::new_v4()), "docs", "auto"),
+        );
+        let (workload_type, security_tier) =
+            resolve_workload_context(dir.path(), Some(Uuid::new_v4()));
+        assert_eq!(workload_type, "general");
+        assert_eq!(security_tier, AdvisorSecurity::Suggest);
+    }
+
+    #[test]
+    fn resolve_workload_context_legacy_line_without_goal_id_is_not_matched() {
+        let dir = tempdir().unwrap();
+        append_routing_line(dir.path(), &routing_line(None, "docs", "auto"));
+        let (workload_type, security_tier) =
+            resolve_workload_context(dir.path(), Some(Uuid::new_v4()));
+        assert_eq!(workload_type, "general");
+        assert_eq!(security_tier, AdvisorSecurity::Suggest);
+    }
+
+    #[test]
+    fn resolve_workload_context_unknown_calling_goal_gets_restrictive_default() {
+        let dir = tempdir().unwrap();
+        append_routing_line(
+            dir.path(),
+            &routing_line(Some(Uuid::new_v4()), "docs", "auto"),
+        );
+        let (_, security_tier) = resolve_workload_context(dir.path(), None);
+        assert_eq!(security_tier, AdvisorSecurity::Suggest);
     }
 
     #[test]

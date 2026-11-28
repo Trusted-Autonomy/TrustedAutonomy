@@ -39,7 +39,7 @@ use ta_session::workflow_session::AdvisorSecurity;
 
 use crate::server::GatewayState;
 use crate::tools::human_verify::{
-    handle_credential_scope_elevation, load_thresholds, resolve_workload_context,
+    handle_credential_scope_elevation, load_thresholds, resolve_caller_workload_context,
     validate_ledger_path, HeadlessSyntheticPipeline, ScopeElevationRequest, SyntheticPipeline,
     CREDENTIAL_SCOPE_ELEVATION_WORKLOAD_TYPE,
 };
@@ -625,7 +625,7 @@ fn dispatch_auto_action_with_pipeline(
     // rule `ta-brain::route()`'s confidence-downgrade uses. An
     // inferred/non-autonomous workload never gets to auto-commit an
     // external side effect, no matter how low-risk the gate scored it.
-    let (_, security_tier) = resolve_workload_context(workspace_root);
+    let (_, security_tier) = resolve_caller_workload_context(state, workspace_root);
     if security_tier != AdvisorSecurity::Auto && decision == Decision::Commit {
         tracing::info!(
             action_type = %params.action_type,
@@ -1174,8 +1174,15 @@ mod tests {
         // comment) that must not leak between tests or interfere with the
         // developer's real keychain.
         config.credential_vault_use_keychain = false;
-        let state = GatewayState::new(config).expect("state init failed");
+        let mut state = GatewayState::new(config).expect("state init failed");
+        // The one active goal, so it is the calling goal; `write_routing_decision`
+        // attributes its fixture entry to the same id.
+        state.touch_agent_session("test-agent", "claude-code", Some(test_goal_id()));
         Arc::new(Mutex::new(state))
+    }
+
+    fn test_goal_id() -> Uuid {
+        Uuid::from_u128(0xA11CE)
     }
 
     /// Logs a `RoutingDecision` with the given `security_tier`, the same
@@ -1186,6 +1193,7 @@ mod tests {
         std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
         let line = serde_json::json!({
             "timestamp": "2026-07-10T00:00:00Z",
+            "goal_run_id": test_goal_id().to_string(),
             "goal_title": "test goal",
             "decision": {
                 "team": "implementer",

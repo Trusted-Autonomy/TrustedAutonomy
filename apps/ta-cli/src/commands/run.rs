@@ -1350,15 +1350,21 @@ fn log_routing_decision(
         decision.workload_confidence * 100.0
     );
 
+    // `goal_run_id` is unknown here: `ta run` routes before the goal record
+    // exists. `stamp_routing_decision_goal_id` adds it once the goal is
+    // created, so the gateway can attribute this decision to its own goal.
     #[derive(serde::Serialize)]
     struct RoutingLogEntry<'a> {
         timestamp: String,
         goal_title: &'a str,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_run_id: Option<uuid::Uuid>,
         decision: &'a ta_brain::RoutingDecision,
     }
     let entry = RoutingLogEntry {
         timestamp: chrono::Utc::now().to_rfc3339(),
         goal_title,
+        goal_run_id: None,
         decision,
     };
 
@@ -1382,6 +1388,64 @@ fn log_routing_decision(
         Err(e) => {
             tracing::warn!(path = %log_path.display(), error = %e, "Failed to write routing decision log");
         }
+    }
+}
+
+/// Attribute the routing decision logged for `goal_title` to `goal_run_id`.
+///
+/// `route_and_log` runs before the goal record exists, so its entry has no
+/// goal id. Once the goal is created this stamps the most recent entry with
+/// the same title that is still unattributed. Entries without an id are never
+/// matched to a goal by the gateway, so a goal whose entry cannot be stamped
+/// (no entry, unreadable log, write failure) is judged with the restrictive
+/// default tier rather than another goal's decision.
+pub fn stamp_routing_decision_goal_id(
+    workspace_root: &Path,
+    goal_title: &str,
+    goal_run_id: uuid::Uuid,
+) {
+    let log_path = workspace_root.join(".ta").join("routing-decisions.jsonl");
+    let Ok(content) = std::fs::read_to_string(&log_path) else {
+        return;
+    };
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let target = lines.iter().rposition(|l| {
+        serde_json::from_str::<serde_json::Value>(l)
+            .ok()
+            .is_some_and(|v| {
+                v.get("goal_title").and_then(|t| t.as_str()) == Some(goal_title)
+                    && v.get("goal_run_id").is_none_or(|id| id.is_null())
+                    && v.get("decision").is_some()
+            })
+    });
+    let Some(idx) = target else {
+        tracing::warn!(
+            goal_run_id = %goal_run_id,
+            goal_title = %goal_title,
+            path = %log_path.display(),
+            "no unattributed routing decision found for this goal; it will use the restrictive default security tier"
+        );
+        return;
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&lines[idx]) else {
+        return;
+    };
+    value["goal_run_id"] = serde_json::Value::String(goal_run_id.to_string());
+    let Ok(stamped) = serde_json::to_string(&value) else {
+        return;
+    };
+    lines[idx] = stamped;
+    let tmp_path = log_path.with_extension("jsonl.tmp");
+    let mut out = lines.join("\n");
+    out.push('\n');
+    if let Err(e) =
+        std::fs::write(&tmp_path, out).and_then(|_| std::fs::rename(&tmp_path, &log_path))
+    {
+        tracing::warn!(
+            path = %log_path.display(),
+            error = %e,
+            "failed to record goal id on routing decision; this goal will use the restrictive default security tier. Check permissions on .ta/ and re-run."
+        );
     }
 }
 
@@ -3557,6 +3621,12 @@ pub fn execute(
             .ok_or_else(|| anyhow::anyhow!("Failed to find created goal"))?
             .clone()
     };
+
+    // Attribute the routing decision logged for this run (before the goal
+    // existed) to this goal, so the gateway resolves security_tier by goal id.
+    // A title derived from --objective-file was routed under an empty title.
+    let routed_title = if derived_title.is_some() { "" } else { title };
+    stamp_routing_decision_goal_id(&config.workspace_root, routed_title, goal.goal_run_id);
 
     // The goal record exists and owns the phase claim from here on.
     if let Some(claim) = pre_staging_claim.as_mut() {
@@ -11414,6 +11484,79 @@ fn inject_compression_url(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn sample_decision(security: &str) -> ta_brain::RoutingDecision {
+        serde_json::from_value(serde_json::json!({
+            "team": "implementer",
+            "agent": "claude-code",
+            "security_tier": security,
+            "priority": "normal",
+            "workload_type": "general",
+            "workload_confidence": 0.9,
+            "rationale": ["test"],
+        }))
+        .unwrap()
+    }
+
+    fn log_lines(root: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(root.join(".ta").join("routing-decisions.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn routing_log_entry_gets_goal_id_and_still_reads_back() {
+        let tmp = TempDir::new().unwrap();
+        log_routing_decision(tmp.path(), "goal one", &sample_decision("suggest"));
+        log_routing_decision(tmp.path(), "goal two", &sample_decision("auto"));
+        assert!(log_lines(tmp.path())
+            .iter()
+            .all(|l| l.get("goal_run_id").is_none()));
+
+        let id_one = uuid::Uuid::new_v4();
+        stamp_routing_decision_goal_id(tmp.path(), "goal one", id_one);
+
+        let lines = log_lines(tmp.path());
+        assert_eq!(lines[0]["goal_run_id"], id_one.to_string());
+        assert!(lines[1].get("goal_run_id").is_none());
+        let decisions = read_routing_decisions(tmp.path());
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].security_tier.to_string(), "suggest");
+    }
+
+    #[test]
+    fn stamping_attributes_only_the_latest_unattributed_entry_for_the_title() {
+        let tmp = TempDir::new().unwrap();
+        log_routing_decision(tmp.path(), "same", &sample_decision("suggest"));
+        let first = uuid::Uuid::new_v4();
+        stamp_routing_decision_goal_id(tmp.path(), "same", first);
+        log_routing_decision(tmp.path(), "same", &sample_decision("auto"));
+        let second = uuid::Uuid::new_v4();
+        stamp_routing_decision_goal_id(tmp.path(), "same", second);
+
+        let lines = log_lines(tmp.path());
+        assert_eq!(lines[0]["goal_run_id"], first.to_string());
+        assert_eq!(lines[1]["goal_run_id"], second.to_string());
+    }
+
+    #[test]
+    fn legacy_routing_log_lines_without_goal_id_still_deserialize() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".ta")).unwrap();
+        let legacy = serde_json::json!({
+            "timestamp": "2026-07-10T00:00:00Z",
+            "goal_title": "old",
+            "decision": serde_json::to_value(sample_decision("suggest")).unwrap(),
+        });
+        std::fs::write(
+            tmp.path().join(".ta").join("routing-decisions.jsonl"),
+            format!("{legacy}\n"),
+        )
+        .unwrap();
+        assert_eq!(read_routing_decisions(tmp.path()).len(), 1);
+    }
 
     #[test]
     fn transcript_is_kept_for_chat_mode_or_on_request_only() {
