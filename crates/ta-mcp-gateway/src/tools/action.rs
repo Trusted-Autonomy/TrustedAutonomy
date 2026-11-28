@@ -34,7 +34,7 @@ use ta_actions::{
 };
 use ta_changeset::draft_package::{ActionKind, ArtifactDisposition, PendingAction};
 use ta_decision::{decide, Decision, DecisionInput, Verdict};
-use ta_policy::business_budget::{self, BudgetCheckResult};
+use ta_policy::business_budget::{self, BudgetReservation, ReserveOutcome};
 use ta_session::workflow_session::AdvisorSecurity;
 
 use crate::server::GatewayState;
@@ -481,18 +481,24 @@ fn dispatch_auto_action_with_pipeline(
     // Business-metric budget hard-limit pre-gate — deterministic, runs
     // before any risk scoring (mirrors `ta_human_verify`'s ordering: a
     // hard limit is a workflow-declared rule with no confidence override).
+    //
+    // The check and the reservation are one atomic step under the ledger's
+    // file lock, so two concurrent calls cannot both pass against the same
+    // remaining budget. The reserved amount counts against the budget from
+    // here until the reservation is settled below.
     let mut budget_soft_limit_reason: Option<String> = None;
+    let mut reservation: Option<BudgetReservation> = None;
     if let Some(budget_params) = &params.budget {
         validate_ledger_path(&budget_params.ledger_path)?;
         let guardrails = budget_params.guardrails.clone().into();
         let ledger_path = workspace_root.join(&budget_params.ledger_path);
-        let ledger_total_before = business_budget::ledger_running_total(&ledger_path);
-        match business_budget::check_budget(
+        match business_budget::reserve(
+            &ledger_path,
             &guardrails,
-            ledger_total_before,
+            &budget_params.action_label,
             budget_params.action_amount,
         ) {
-            BudgetCheckResult::HardLimitExceeded(reason) => {
+            Ok(ReserveOutcome::HardLimitExceeded(reason)) => {
                 tracing::warn!(
                     action_type = %params.action_type,
                     amount = budget_params.action_amount,
@@ -502,13 +508,85 @@ fn dispatch_auto_action_with_pipeline(
                 );
                 return Ok((ActionOutcome::Blocked { reason }, None));
             }
-            BudgetCheckResult::SoftLimitCrossed(reason) => {
-                budget_soft_limit_reason = Some(reason);
+            Ok(ReserveOutcome::Reserved {
+                reservation: held,
+                soft_limit,
+            }) => {
+                budget_soft_limit_reason = soft_limit;
+                reservation = Some(held);
             }
-            BudgetCheckResult::Ok => {}
+            // The budget cannot be enforced without its ledger, so the action
+            // does not run (fail closed).
+            Err(e) => {
+                tracing::error!(
+                    action_type = %params.action_type,
+                    path = %ledger_path.display(),
+                    error = %e,
+                    "ta_external_action: could not reserve business-metric budget, \
+                     refusing to execute"
+                );
+                return Err(McpError::internal_error(
+                    format!(
+                        "could not reserve {} {} of the business-metric budget for action \
+                         '{}', so it was not executed: {e}. Fix the ledger problem (or the \
+                         `ledger_path` in the action's budget) and call the action again",
+                        budget_params.action_amount,
+                        budget_params.guardrails.metric,
+                        params.action_type,
+                    ),
+                    None,
+                ));
+            }
         }
     }
 
+    let result = gate_and_execute_auto_action(
+        state,
+        workspace_root,
+        params,
+        action_impl,
+        requesting_agent_id,
+        credential_vault_use_keychain,
+        pipeline,
+        budget_soft_limit_reason,
+        &mut reservation,
+    );
+
+    // A reservation still held here belongs to an action that did not execute
+    // (captured for review, blocked, or failed): hand its amount back. A panic
+    // skips this, which leaves the reservation counting against the budget.
+    if let Some(unexecuted) = reservation.take() {
+        let reservation_id = unexecuted.id().to_string();
+        if let Err(e) = unexecuted.release() {
+            tracing::warn!(
+                action_type = %params.action_type,
+                reservation_id = %reservation_id,
+                error = %e,
+                "ta_external_action: the action did not execute but its budget reservation \
+                 could not be released; it keeps counting against the budget until it is \
+                 released (see ta_policy::business_budget::outstanding_reservations)"
+            );
+        }
+    }
+    result
+}
+
+/// Everything `dispatch_auto_action_with_pipeline` does after the budget
+/// reservation: connector authorization, risk gate, security tier and
+/// execution. `reservation` is taken (and committed) only when the action
+/// executed; whatever is left in it is released by the caller.
+#[allow(clippy::too_many_arguments)]
+fn gate_and_execute_auto_action(
+    state: &Arc<Mutex<GatewayState>>,
+    workspace_root: &Path,
+    params: &ExternalActionParams,
+    action_impl: &dyn ta_actions::ExternalAction,
+    requesting_agent_id: Option<&str>,
+    credential_vault_use_keychain: bool,
+    pipeline: &dyn SyntheticPipeline,
+    budget_soft_limit_reason: Option<String>,
+    reservation: &mut Option<BudgetReservation>,
+) -> Result<(ActionOutcome, Option<PendingAction>), McpError> {
     // Gateway live interception / secret-substitution broker (v0.17.6.3):
     // deterministic pre-gate, same "runs before any risk scoring" ordering
     // as the budget hard limit above — a connector authorization decision
@@ -665,18 +743,17 @@ fn dispatch_auto_action_with_pipeline(
 
     match action_impl.execute_with_secret(&params.payload, secret_for_execute.as_deref()) {
         Ok(result) => {
-            if let Some(budget_params) = &params.budget {
-                let ledger_path = workspace_root.join(&budget_params.ledger_path);
-                if let Err(e) = business_budget::record_ledger_spend(
-                    &ledger_path,
-                    &budget_params.action_label,
-                    budget_params.action_amount,
-                ) {
+            if let Some(held) = reservation.take() {
+                let reservation_id = held.id().to_string();
+                let amount = held.amount();
+                if let Err(e) = held.commit(amount) {
                     tracing::warn!(
-                        path = %ledger_path.display(),
+                        action_type = %params.action_type,
+                        reservation_id = %reservation_id,
                         error = %e,
-                        "ta_external_action: failed to record business-metric budget \
-                         ledger entry"
+                        "ta_external_action: the action executed but its budget reservation \
+                         could not be settled; the reserved amount keeps counting against \
+                         the budget"
                     );
                 }
             }
@@ -2438,5 +2515,213 @@ else:
             .as_str()
             .unwrap()
             .contains("will appear under"));
+    }
+
+    // ── Business-metric budget: reserve before execute, settle after ──────────
+
+    const BUDGET_LEDGER: &str = ".ta/budget-ledger.jsonl";
+
+    /// A workspace whose `trade.execute` is a paper-trading plugin under the
+    /// `auto` policy, as `adapter_plugin_low_risk_trade_auto_executes` sets up.
+    fn budget_workspace() -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".ta")).unwrap();
+        std::fs::write(
+            dir.path().join(".ta").join("workflow.toml"),
+            b"[actions.\"trade.execute\"]\npolicy = \"auto\"\n",
+        )
+        .unwrap();
+        write_paper_trading_plugin(dir.path());
+        write_routing_decision(dir.path(), "auto");
+        dir
+    }
+
+    /// A trade whose risk score passes the gate (`payload_amount` 100 scores 10;
+    /// 1000 scores 100 and is escalated) and that spends `budget_amount` of a
+    /// 100 budget.
+    fn budgeted_trade(
+        payload_amount: u32,
+        budget_amount: f64,
+        ledger: &str,
+    ) -> ExternalActionParams {
+        use crate::tools::human_verify::{BudgetActionParams, BudgetGuardrailParams};
+        ExternalActionParams {
+            action_type: "trade.execute".into(),
+            payload: json!({"symbol": "ACME", "amount": payload_amount}),
+            goal_run_id: None,
+            target_uri: None,
+            dry_run: false,
+            budget: Some(BudgetActionParams {
+                guardrails: BudgetGuardrailParams {
+                    metric: "usd".into(),
+                    total: 100.0,
+                    per_action_max_pct: None,
+                    soft_threshold_pct: None,
+                    objective: None,
+                },
+                action_amount: budget_amount,
+                ledger_path: ledger.into(),
+                action_label: "trade ACME".into(),
+            }),
+            connector: None,
+            session_token: None,
+        }
+    }
+
+    fn outcome_of(result: &CallToolResult) -> String {
+        let text = match &result.content[0].raw {
+            RawContent::Text(t) => t.text.clone(),
+            other => panic!("unexpected content: {other:?}"),
+        };
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["outcome"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn ledger_kinds(root: &std::path::Path) -> Vec<business_budget::LedgerEntryKind> {
+        business_budget::read_ledger_entries(&root.join(BUDGET_LEDGER))
+            .iter()
+            .map(|e| e.kind)
+            .collect()
+    }
+
+    fn ledger_total(root: &std::path::Path) -> f64 {
+        business_budget::ledger_running_total(&root.join(BUDGET_LEDGER))
+    }
+
+    #[test]
+    fn executed_budgeted_action_commits_its_reservation() {
+        use business_budget::LedgerEntryKind::{Commit, Reserve};
+        let dir = budget_workspace();
+        let state = make_state(dir.path());
+
+        let result =
+            handle_external_action(&state, budgeted_trade(100, 60.0, BUDGET_LEDGER)).unwrap();
+        assert_eq!(outcome_of(&result), "executed");
+
+        assert_eq!(ledger_kinds(dir.path()), [Reserve, Commit]);
+        assert_eq!(ledger_total(dir.path()), 60.0);
+        assert!(
+            business_budget::outstanding_reservations(&dir.path().join(BUDGET_LEDGER)).is_empty()
+        );
+    }
+
+    #[test]
+    fn budgeted_action_captured_for_review_gives_its_budget_back() {
+        use business_budget::LedgerEntryKind::{Release, Reserve};
+        let dir = budget_workspace();
+        let state = make_state(dir.path());
+
+        // Risk score 100 is escalated, so the trade never executes.
+        let result =
+            handle_external_action(&state, budgeted_trade(1000, 60.0, BUDGET_LEDGER)).unwrap();
+        assert_eq!(outcome_of(&result), "captured_for_review");
+
+        assert_eq!(ledger_kinds(dir.path()), [Reserve, Release]);
+        assert_eq!(ledger_total(dir.path()), 0.0);
+    }
+
+    #[test]
+    fn budgeted_action_whose_execution_fails_gives_its_budget_back() {
+        use business_budget::LedgerEntryKind::{Release, Reserve};
+        let dir = budget_workspace();
+        // Same plugin, but its `execute` call reports an error.
+        std::fs::write(
+            dir.path()
+                .join(".ta/plugins/adapter/paper-trading/mock_plugin.py"),
+            r#"
+import json
+import sys
+
+req = json.loads(sys.stdin.readline())
+if req["method"] == "risk_score":
+    print(json.dumps({"ok": True, "result": {"risk_score": 10, "confidence": 0.95}}))
+else:
+    print(json.dumps({"ok": False, "error": "venue unavailable"}))
+"#,
+        )
+        .unwrap();
+        let state = make_state(dir.path());
+
+        let err = handle_external_action(&state, budgeted_trade(100, 60.0, BUDGET_LEDGER))
+            .expect_err("execution failure is an error");
+        assert!(err.message.contains("action execution failed"), "{err:?}");
+
+        assert_eq!(ledger_kinds(dir.path()), [Reserve, Release]);
+        assert_eq!(ledger_total(dir.path()), 0.0);
+    }
+
+    #[test]
+    fn budgeted_action_over_the_remaining_budget_is_blocked_without_reserving() {
+        let dir = budget_workspace();
+        let state = make_state(dir.path());
+        business_budget::record_ledger_spend(&dir.path().join(BUDGET_LEDGER), "earlier", 70.0)
+            .unwrap();
+
+        let result =
+            handle_external_action(&state, budgeted_trade(100, 60.0, BUDGET_LEDGER)).unwrap();
+        assert_eq!(outcome_of(&result), "blocked");
+
+        assert_eq!(
+            ledger_kinds(dir.path()),
+            [business_budget::LedgerEntryKind::Spend]
+        );
+        assert_eq!(ledger_total(dir.path()), 70.0);
+    }
+
+    #[test]
+    fn concurrent_budgeted_actions_that_fit_the_budget_once_execute_exactly_one() {
+        use business_budget::LedgerEntryKind::{Commit, Reserve};
+        let dir = budget_workspace();
+        let state = make_state(dir.path());
+        let threads = 6;
+        let barrier = std::sync::Barrier::new(threads);
+        // The rules fixture is per thread; give the workers the same one.
+        let rules_dir = TEST_RULES_STATE.with(|d| d.borrow().clone());
+
+        let outcomes: Vec<String> = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..threads)
+                .map(|_| {
+                    let (state, barrier, rules_dir) = (&state, &barrier, &rules_dir);
+                    s.spawn(move || {
+                        TEST_RULES_STATE.with(|d| *d.borrow_mut() = rules_dir.clone());
+                        barrier.wait();
+                        let result =
+                            handle_external_action(state, budgeted_trade(100, 60.0, BUDGET_LEDGER))
+                                .unwrap();
+                        outcome_of(&result)
+                    })
+                })
+                .collect();
+            calls.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+
+        let executed = outcomes.iter().filter(|o| *o == "executed").count();
+        assert_eq!(executed, 1, "only one 60 fits a 100 budget: {outcomes:?}");
+        assert_eq!(
+            outcomes.iter().filter(|o| *o == "blocked").count(),
+            threads - 1
+        );
+        assert_eq!(ledger_kinds(dir.path()), [Reserve, Commit]);
+        assert_eq!(ledger_total(dir.path()), 60.0);
+    }
+
+    #[test]
+    fn budgeted_action_with_an_unusable_ledger_is_not_executed() {
+        let dir = budget_workspace();
+        let state = make_state(dir.path());
+        // A regular file where the ledger's directory should be.
+        std::fs::write(dir.path().join(".ta/blocker"), b"not a directory").unwrap();
+
+        let err = handle_external_action(
+            &state,
+            budgeted_trade(100, 60.0, ".ta/blocker/budget-ledger.jsonl"),
+        )
+        .expect_err("the budget cannot be enforced without its ledger");
+        assert!(
+            err.message.contains("was not executed") && err.message.contains("budget-ledger.jsonl"),
+            "{err:?}"
+        );
     }
 }

@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use ta_decision::{decide, Decision, DecisionInput, DecisionThresholds, Verdict};
-use ta_policy::business_budget::{self, BudgetCheckResult, BudgetGuardrails};
+use ta_policy::business_budget::{self, BudgetGuardrails, BudgetReservation, ReserveOutcome};
 use ta_session::workflow_session::AdvisorSecurity;
 
 use crate::server::GatewayState;
@@ -806,18 +806,24 @@ fn handle_human_verify_with_pipeline(
     // opinion/validator/decide pipeline. A violation is a deterministic
     // rejection: no confidence score ever overrides a hard limit, and it
     // never reaches the probabilistic pipeline (or a human) at all.
+    //
+    // The check and the reservation are one atomic step under the ledger's
+    // file lock, so concurrent calls cannot both pass against the same
+    // remaining budget. The reserved amount counts against the budget until
+    // it is committed (auto-confirmed) or released (anything else) below.
     let mut budget_soft_limit_reason: Option<String> = None;
+    let mut reservation: Option<BudgetReservation> = None;
     if let Some(budget_params) = params.budget.clone() {
         validate_ledger_path(&budget_params.ledger_path)?;
         let guardrails: BudgetGuardrails = budget_params.guardrails.clone().into();
         let ledger_path = workspace_root.join(&budget_params.ledger_path);
-        let ledger_total_before = business_budget::ledger_running_total(&ledger_path);
-        match business_budget::check_budget(
+        match business_budget::reserve(
+            &ledger_path,
             &guardrails,
-            ledger_total_before,
+            &budget_params.action_label,
             budget_params.action_amount,
         ) {
-            BudgetCheckResult::HardLimitExceeded(reason) => {
+            Ok(ReserveOutcome::HardLimitExceeded(reason)) => {
                 tracing::warn!(
                     metric = %guardrails.metric,
                     amount = budget_params.action_amount,
@@ -826,19 +832,85 @@ fn handle_human_verify_with_pipeline(
                 );
                 return reject_for_budget_hard_limit(&params, &reason);
             }
-            BudgetCheckResult::SoftLimitCrossed(reason) => {
-                tracing::info!(
-                    metric = %guardrails.metric,
-                    amount = budget_params.action_amount,
-                    reason = %reason,
-                    "ta_human_verify: business-metric budget soft threshold crossed"
-                );
-                budget_soft_limit_reason = Some(reason);
+            Ok(ReserveOutcome::Reserved {
+                reservation: held,
+                soft_limit,
+            }) => {
+                if let Some(reason) = &soft_limit {
+                    tracing::info!(
+                        metric = %guardrails.metric,
+                        amount = budget_params.action_amount,
+                        reason = %reason,
+                        "ta_human_verify: business-metric budget soft threshold crossed"
+                    );
+                }
+                budget_soft_limit_reason = soft_limit;
+                reservation = Some(held);
             }
-            BudgetCheckResult::Ok => {}
+            // The budget cannot be enforced without its ledger, so the question
+            // is not answered (fail closed).
+            Err(e) => {
+                tracing::error!(
+                    metric = %guardrails.metric,
+                    path = %ledger_path.display(),
+                    error = %e,
+                    "ta_human_verify: could not reserve business-metric budget, refusing to proceed"
+                );
+                return Err(McpError::internal_error(
+                    format!(
+                        "could not reserve {} {} of the business-metric budget, so \
+                         ta_human_verify did not run: {e}. Fix the ledger problem (or the \
+                         `ledger_path` in the budget) and call ta_human_verify again",
+                        budget_params.action_amount, guardrails.metric,
+                    ),
+                    None,
+                ));
+            }
         }
     }
 
+    let result = verify_after_budget_gate(
+        state,
+        workspace_root,
+        params,
+        pipeline,
+        budget_soft_limit_reason,
+        &mut reservation,
+    );
+
+    // A reservation still held here belongs to a question that was not
+    // auto-confirmed (escalated to a human, or failed): hand its amount back.
+    // A panic skips this, which leaves the reservation counting against the
+    // budget.
+    if let Some(unconfirmed) = reservation.take() {
+        let reservation_id = unconfirmed.id().to_string();
+        if let Err(e) = unconfirmed.release() {
+            tracing::warn!(
+                reservation_id = %reservation_id,
+                error = %e,
+                "ta_human_verify: the question was not auto-confirmed but its budget \
+                 reservation could not be released; it keeps counting against the budget \
+                 until it is released (see \
+                 ta_policy::business_budget::outstanding_reservations)"
+            );
+        }
+    }
+    result
+}
+
+/// Everything `handle_human_verify_with_pipeline` does after the budget
+/// reservation: workload/security resolution, the synthetic opinion and
+/// validator passes, the decision gate and the human escalation. `reservation`
+/// is taken (and committed) only when the question is auto-confirmed; whatever
+/// is left in it is released by the caller.
+fn verify_after_budget_gate(
+    state: &Arc<Mutex<GatewayState>>,
+    workspace_root: PathBuf,
+    params: HumanVerifyParams,
+    pipeline: &dyn SyntheticPipeline,
+    budget_soft_limit_reason: Option<String>,
+    reservation: &mut Option<BudgetReservation>,
+) -> Result<CallToolResult, McpError> {
     let (workload_type, security_tier) = resolve_caller_workload_context(state, &workspace_root);
 
     if security_tier != AdvisorSecurity::Auto {
@@ -919,17 +991,16 @@ fn handle_human_verify_with_pipeline(
     crate::verify_audit::record_invocation(&workspace_root, &workload_type, decision);
 
     if decision.is_auto_approvable() {
-        if let Some(budget_params) = &params.budget {
-            let ledger_path = workspace_root.join(&budget_params.ledger_path);
-            if let Err(e) = business_budget::record_ledger_spend(
-                &ledger_path,
-                &budget_params.action_label,
-                budget_params.action_amount,
-            ) {
+        if let Some(held) = reservation.take() {
+            let reservation_id = held.id().to_string();
+            let amount = held.amount();
+            if let Err(e) = held.commit(amount) {
                 tracing::warn!(
-                    path = %ledger_path.display(),
+                    reservation_id = %reservation_id,
                     error = %e,
-                    "ta_human_verify: failed to record business-metric budget ledger entry"
+                    "ta_human_verify: the question was auto-confirmed but its budget \
+                     reservation could not be settled; the reserved amount keeps counting \
+                     against the budget"
                 );
             }
         }
@@ -1685,12 +1756,15 @@ mod tests {
         let text = content_text(&result);
         assert!(text.contains("human confirmed"), "got: {}", text);
 
-        // Escalated, not auto-approved -> no ledger entry beyond the
-        // pre-seeded one.
+        // Escalated, not auto-approved -> the reserved amount was handed back,
+        // so only the pre-seeded 750 still counts.
+        use ta_policy::business_budget::LedgerEntryKind::{Release, Reserve, Spend};
         let entries = ta_policy::business_budget::read_ledger_entries(&ledger_path);
+        let kinds: Vec<_> = entries.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [Spend, Reserve, Release]);
         assert_eq!(
-            entries.len(),
-            1,
+            ta_policy::business_budget::ledger_running_total(&ledger_path),
+            750.0,
             "escalated action must not be recorded as spend"
         );
 
@@ -1741,10 +1815,130 @@ mod tests {
             .join("sess-1")
             .join("budget-ledger.jsonl");
         let entries = ta_policy::business_budget::read_ledger_entries(&ledger_path);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].amount, 50.0);
-        assert_eq!(entries[0].running_total, 50.0);
-        assert_eq!(entries[0].action, "buy AAPL");
+        use ta_policy::business_budget::LedgerEntryKind::{Commit, Reserve};
+        let kinds: Vec<_> = entries.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [Reserve, Commit]);
+        assert!(entries.iter().all(|e| e.amount == 50.0));
+        assert_eq!(entries[1].running_total, 50.0);
+        assert_eq!(entries[1].action, "buy AAPL");
+    }
+
+    #[test]
+    fn concurrent_budget_questions_that_fit_the_budget_once_confirm_exactly_one() {
+        let dir = tempdir().unwrap();
+        write_routing_decision(dir.path(), "trading", "auto");
+        let state = make_state(dir.path());
+        let ledger_path = dir
+            .path()
+            .join(".ta")
+            .join("team-sessions")
+            .join("sess-1")
+            .join("budget-ledger.jsonl");
+        // 900 of 1000 spent: one more 60 fits, two do not.
+        ta_policy::business_budget::record_ledger_spend(&ledger_path, "prior trades", 900.0)
+            .unwrap();
+        let pipeline = FakePipeline {
+            opinion: OpinionResult {
+                answer: "Yes.".to_string(),
+                reasoning: "Solid.".to_string(),
+                confidence: 0.95,
+            },
+            validator: ValidatorResult {
+                verdict: Verdict::Pass,
+                risk_score: 5,
+                confidence: 0.95,
+                reasoning: "Low risk.".to_string(),
+            },
+        };
+        let threads = 6;
+        let barrier = std::sync::Barrier::new(threads);
+
+        let texts: Vec<String> = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..threads)
+                .map(|_| {
+                    let (state, pipeline, barrier) = (&state, &pipeline, &barrier);
+                    s.spawn(move || {
+                        let mut params = base_params();
+                        params.budget = Some(BudgetActionParams {
+                            guardrails: budget_guardrails(Some(10.0), None),
+                            action_amount: 60.0,
+                            ledger_path: ".ta/team-sessions/sess-1/budget-ledger.jsonl".to_string(),
+                            action_label: "buy AAPL".to_string(),
+                        });
+                        barrier.wait();
+                        let result = handle_human_verify_with_pipeline(state, params, pipeline)
+                            .expect("each call gets an answer");
+                        content_text(&result)
+                    })
+                })
+                .collect();
+            calls.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+
+        let confirmed = texts
+            .iter()
+            .filter(|t| t.contains("\"auto_confirmed\":true"))
+            .count();
+        let rejected = texts
+            .iter()
+            .filter(|t| t.contains("\"budget_hard_limit_exceeded\":true"))
+            .count();
+        assert_eq!(
+            confirmed, 1,
+            "only one 60 fits the remaining 100: {texts:?}"
+        );
+        assert_eq!(rejected, threads - 1, "{texts:?}");
+        assert_eq!(
+            ta_policy::business_budget::ledger_running_total(&ledger_path),
+            960.0
+        );
+        assert!(
+            ta_policy::business_budget::outstanding_reservations(&ledger_path).is_empty(),
+            "the confirmed question's reservation is committed"
+        );
+    }
+
+    #[test]
+    fn budget_question_with_an_unusable_ledger_is_not_answered() {
+        let dir = tempdir().unwrap();
+        write_routing_decision(dir.path(), "trading", "auto");
+        let state = make_state(dir.path());
+        // A directory where the ledger file should be.
+        let ledger_dir = dir
+            .path()
+            .join(".ta")
+            .join("team-sessions")
+            .join("sess-1")
+            .join("budget-ledger.jsonl");
+        std::fs::create_dir_all(&ledger_dir).unwrap();
+
+        let mut params = base_params();
+        params.budget = Some(BudgetActionParams {
+            guardrails: budget_guardrails(Some(10.0), Some(80.0)),
+            action_amount: 50.0,
+            ledger_path: ".ta/team-sessions/sess-1/budget-ledger.jsonl".to_string(),
+            action_label: "buy AAPL".to_string(),
+        });
+        let pipeline = FakePipeline {
+            opinion: OpinionResult {
+                answer: "Yes.".to_string(),
+                reasoning: "Solid.".to_string(),
+                confidence: 0.95,
+            },
+            validator: ValidatorResult {
+                verdict: Verdict::Pass,
+                risk_score: 5,
+                confidence: 0.95,
+                reasoning: "Low risk.".to_string(),
+            },
+        };
+
+        let err = handle_human_verify_with_pipeline(&state, params, &pipeline)
+            .expect_err("the budget cannot be enforced without its ledger");
+        let message = err.message.to_string();
+        assert!(message.contains("could not reserve"), "got: {message}");
+        assert!(message.contains("budget-ledger.jsonl"), "got: {message}");
+        assert!(message.contains("ta_human_verify again"), "got: {message}");
     }
 
     #[test]
