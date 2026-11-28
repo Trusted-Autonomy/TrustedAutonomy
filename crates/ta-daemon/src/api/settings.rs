@@ -499,7 +499,7 @@ mod tests {
 
     fn make_state(project_root: std::path::PathBuf) -> Arc<AppState> {
         let config = DaemonConfig::default();
-        Arc::new(AppState::new(project_root, config))
+        Arc::new(AppState::new(project_root, config).unwrap())
     }
 
     #[test]

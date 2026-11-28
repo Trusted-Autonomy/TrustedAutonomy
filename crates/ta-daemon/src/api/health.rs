@@ -109,10 +109,13 @@ mod tests {
 
     fn test_state() -> Arc<AppState> {
         let dir = tempfile::tempdir().unwrap();
-        Arc::new(AppState::new(
-            PathBuf::from(dir.path()),
-            crate::config::DaemonConfig::default(),
-        ))
+        Arc::new(
+            AppState::new(
+                PathBuf::from(dir.path()),
+                crate::config::DaemonConfig::default(),
+            )
+            .unwrap(),
+        )
     }
 
     #[tokio::test]

@@ -1956,10 +1956,13 @@ Future work.
         )
         .unwrap();
 
-        let state = Arc::new(AppState::new(
-            std::path::PathBuf::from(dir.path()),
-            crate::config::DaemonConfig::default(),
-        ));
+        let state = Arc::new(
+            AppState::new(
+                std::path::PathBuf::from(dir.path()),
+                crate::config::DaemonConfig::default(),
+            )
+            .unwrap(),
+        );
 
         let first = call_get_plan_phases(&state).await;
         assert_eq!(first[0]["title"], "Original Title");
@@ -1999,10 +2002,13 @@ Future work.
         )
         .unwrap();
 
-        let state = Arc::new(AppState::new(
-            std::path::PathBuf::from(dir.path()),
-            crate::config::DaemonConfig::default(),
-        ));
+        let state = Arc::new(
+            AppState::new(
+                std::path::PathBuf::from(dir.path()),
+                crate::config::DaemonConfig::default(),
+            )
+            .unwrap(),
+        );
 
         let first = call_get_plan_phases(&state).await;
         assert_eq!(first[0]["title"], "Original Title");
@@ -2159,10 +2165,13 @@ Future work.
     fn state_with_plan(plan: &str) -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("PLAN.md"), plan).unwrap();
-        let state = Arc::new(AppState::new(
-            dir.path().to_path_buf(),
-            crate::config::DaemonConfig::default(),
-        ));
+        let state = Arc::new(
+            AppState::new(
+                dir.path().to_path_buf(),
+                crate::config::DaemonConfig::default(),
+            )
+            .unwrap(),
+        );
         (dir, state)
     }
 

@@ -281,7 +281,7 @@ mod tests {
     fn acl_state(root: &std::path::Path, acl: ChannelAccessControl) -> Arc<AppState> {
         let mut cfg = DaemonConfig::default();
         cfg.channels.access_control = acl;
-        Arc::new(AppState::new(root.to_path_buf(), cfg))
+        Arc::new(AppState::new(root.to_path_buf(), cfg).unwrap())
     }
 
     fn only(users: &[&str]) -> ChannelAccessControl {

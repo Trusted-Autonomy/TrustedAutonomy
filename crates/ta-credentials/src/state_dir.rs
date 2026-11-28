@@ -87,12 +87,11 @@ pub enum StateDirError {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// The per-user directory that holds the pointer file cannot be resolved.
     #[error(
-        "cannot store a state directory pointer: this process has no home directory and \
-         {USER_DIR_ENV} is not set, so there is no per-user directory to hold it. Set {USER_DIR_ENV} \
-         (or HOME) and re-run `ta state relocate`."
+        "cannot locate the state directory pointer file: {0} Then re-run `ta state relocate`."
     )]
-    NoUserDir,
+    UserDir(#[from] human::UserStateDirError),
     #[error(
         "refusing to touch the real per-user state directory from a test binary: set \
          {USER_DIR_ENV} to a temp directory first."
@@ -224,15 +223,25 @@ pub fn resolve() -> Result<ResolvedStateDir, StateDirError> {
     resolve_with(&process_env, &Host::current())
 }
 
-/// The per-user pointer file's path, when a per-user directory exists.
-pub fn pointer_file_with(env: &dyn Fn(&str) -> Option<String>, host: &Host) -> Option<PathBuf> {
+/// The per-user pointer file's path: `Ok(None)` when there is no per-user
+/// directory to hold one (no home and no override, or a test binary using the
+/// real per-user directory), an error when `TA_USER_STATE_DIR` or HOME is set
+/// but not an absolute path.
+pub fn pointer_file_with(
+    env: &dyn Fn(&str) -> Option<String>,
+    host: &Host,
+) -> Result<Option<PathBuf>, StateDirError> {
     // A test binary only honours the pointer when the test chose its own user
     // dir, so a developer's real `~/.config/ta/human/state-dir` can never
     // redirect a test into real state.
     if host.test_guard && env(USER_DIR_ENV).filter(|v| !v.is_empty()).is_none() {
-        return None;
+        return Ok(None);
     }
-    human::user_state_dir_with(env, host.home.as_deref()).map(|d| d.join(POINTER_FILENAME))
+    match human::user_state_dir_with(env, host.home.as_deref()) {
+        Ok(dir) => Ok(Some(dir.join(POINTER_FILENAME))),
+        Err(human::UserStateDirError::NoHome) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The single resolver (precedence in the module comment). Pure apart from
@@ -250,7 +259,7 @@ pub fn resolve_with(
             source: StateSource::Env,
         });
     }
-    if let Some(file) = pointer_file_with(env, host) {
+    if let Some(file) = pointer_file_with(env, host)? {
         if let Some(root) = read_pointer_file(&file)? {
             return Ok(ResolvedStateDir {
                 root,
@@ -357,9 +366,7 @@ pub fn write_pointer_with(
     if host.test_guard && env(USER_DIR_ENV).filter(|v| !v.is_empty()).is_none() {
         return Err(StateDirError::TestWithoutUserDir);
     }
-    let file = human::user_state_dir_with(env, host.home.as_deref())
-        .map(|d| d.join(POINTER_FILENAME))
-        .ok_or(StateDirError::NoUserDir)?;
+    let file = human::user_state_dir_with(env, host.home.as_deref())?.join(POINTER_FILENAME);
     write_atomic_private(&file, format!("{}\n", target.display()).as_bytes()).map_err(
         |source| StateDirError::PointerWrite {
             path: file.clone(),
@@ -1353,8 +1360,8 @@ pub fn relocate_with(
         source,
     })?;
     let pointer_file = human::user_state_dir_with(env, host.home.as_deref())
-        .map(|d| d.join(POINTER_FILENAME))
-        .ok_or(StateDirError::NoUserDir)?;
+        .map_err(StateDirError::from)?
+        .join(POINTER_FILENAME);
     if host.test_guard && env(USER_DIR_ENV).filter(|v| !v.is_empty()).is_none() {
         return Err(StateDirError::TestWithoutUserDir.into());
     }
@@ -1436,6 +1443,8 @@ pub struct Diagnosis {
     /// Set when `TA_STATE_DIR` and the pointer both name a directory and differ.
     pub diverged: bool,
     pub user_dir: Option<PathBuf>,
+    /// Why the per-user directory could not be resolved, when it could not.
+    pub user_dir_error: Option<String>,
     pub os_default: Option<PathBuf>,
     pub legacy: LegacyStatus,
     pub stale_temps: Vec<StaleTemp>,
@@ -1444,11 +1453,14 @@ pub struct Diagnosis {
 pub fn diagnose_with(env: &dyn Fn(&str) -> Option<String>, host: &Host) -> Diagnosis {
     let resolved = resolve_with(env, host);
     let env_value = env(STATE_ROOT_ENV).filter(|v| !v.is_empty());
-    let pointer_file = pointer_file_with(env, host);
+    let (pointer_file, pointer_lookup_error) = match pointer_file_with(env, host) {
+        Ok(f) => (f, None),
+        Err(e) => (None, Some(e.to_string())),
+    };
     let (pointer_value, pointer_error) = match pointer_file.as_deref().map(read_pointer_file) {
         Some(Ok(v)) => (v, None),
         Some(Err(e)) => (None, Some(e.to_string())),
-        None => (None, None),
+        None => (None, pointer_lookup_error),
     };
     let diverged = match (&env_value, &pointer_value) {
         (Some(e), Some(p)) => !same_path(Path::new(e), p),
@@ -1482,6 +1494,7 @@ pub fn diagnose_with(env: &dyn Fn(&str) -> Option<String>, host: &Host) -> Diagn
         .as_ref()
         .map(|r| stale_temp_dirs(&r.root))
         .unwrap_or_default();
+    let user_dir = human::user_state_dir_with(env, host.home.as_deref());
     Diagnosis {
         resolved: resolved.map_err(|e| e.to_string()),
         env_value,
@@ -1489,7 +1502,8 @@ pub fn diagnose_with(env: &dyn Fn(&str) -> Option<String>, host: &Host) -> Diagn
         pointer_value,
         pointer_error,
         diverged,
-        user_dir: human::user_state_dir_with(env, host.home.as_deref()),
+        user_dir: user_dir.as_ref().ok().cloned(),
+        user_dir_error: user_dir.err().map(|e| e.to_string()),
         os_default,
         legacy,
         stale_temps,
@@ -2418,5 +2432,37 @@ mod tests {
         assert_eq!(shell_quote(Path::new("/a'b")), r"'/a'\''b'");
         assert_eq!(human_size(0), "0 B");
         assert_eq!(human_size(1536), "1.5 KiB");
+    }
+
+    #[test]
+    fn relative_user_dir_override_is_an_error_not_a_pointer_lookup() {
+        let home = tempfile::tempdir().unwrap();
+        let h = host(Os::MacOs, Some(home.path()));
+        let env = env_of(&[("TA_USER_STATE_DIR", "relative/human".to_string())]);
+        let err = resolve_with(&env, &h).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StateDirError::UserDir(human::UserStateDirError::RelativeOverride { .. })
+            ),
+            "{err}"
+        );
+        let d = diagnose_with(&env, &h);
+        assert!(d.user_dir.is_none());
+        assert!(d.user_dir_error.is_some_and(|e| e.contains("absolute")));
+        let target = tempfile::tempdir().unwrap();
+        assert!(write_pointer_with(&env, &h, target.path()).is_err());
+    }
+
+    #[test]
+    fn no_home_and_no_override_means_no_pointer_file() {
+        let h = host(Os::MacOs, None);
+        assert_eq!(pointer_file_with(&env_of(&[]), &h).unwrap(), None);
+        let target = tempfile::tempdir().unwrap();
+        let err = write_pointer_with(&env_of(&[]), &h, target.path()).unwrap_err();
+        assert!(matches!(
+            err,
+            StateDirError::UserDir(human::UserStateDirError::NoHome)
+        ));
     }
 }

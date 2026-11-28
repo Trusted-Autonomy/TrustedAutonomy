@@ -2122,7 +2122,7 @@ mod tests {
         let signer = TestSigner::new(5);
         signer.register(state_dir.path(), KID);
         let install = ta_credentials::human::install_id(state_dir.path()).unwrap();
-        let mut state = AppState::new(project.path().to_path_buf(), config);
+        let mut state = AppState::new(project.path().to_path_buf(), config).unwrap();
         state.human_gate = HumanGate::new(state_dir.path().to_path_buf());
         let state = Arc::new(state);
         Rig {
@@ -2449,10 +2449,8 @@ mod tests {
     #[tokio::test]
     async fn in_process_registry_questions_appear_and_vanish_when_answered() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::new(
-            dir.path().to_path_buf(),
-            DaemonConfig::default(),
-        ));
+        let state =
+            Arc::new(AppState::new(dir.path().to_path_buf(), DaemonConfig::default()).unwrap());
         let id = Uuid::new_v4();
         let _rx = state
             .question_registry
@@ -2493,7 +2491,7 @@ mod tests {
         use tokio_stream::StreamExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let state = Arc::new(AppState::new(root.to_path_buf(), DaemonConfig::default()));
+        let state = Arc::new(AppState::new(root.to_path_buf(), DaemonConfig::default()).unwrap());
         let roots = project_roots(&state);
         // Baseline, then a new draft appears.
         state

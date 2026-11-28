@@ -9,21 +9,25 @@ use std::path::Path;
 
 use ta_credentials::human;
 
-/// Whether a usable credential exists (secret loads and verifies).
+/// Whether a usable credential exists under `state_dir` (secret loads and verifies).
 #[cfg_attr(test, allow(dead_code))]
-pub(crate) fn credential_present() -> bool {
-    human::credential_present(
-        &human::user_state_dir(),
-        ta_credentials::custody::use_keychain(),
-    )
+pub(crate) fn credential_present(state_dir: &Path) -> bool {
+    human::credential_present(state_dir, ta_credentials::custody::use_keychain())
 }
 
-/// Default headers carrying the credential (empty when not logged in).
+/// Default headers carrying the credential (empty when not logged in, or when
+/// the per-user state directory that would hold it cannot be resolved).
 fn credential_headers() -> reqwest::header::HeaderMap {
-    let mut headers = credential_headers_from(
-        &human::user_state_dir(),
-        ta_credentials::custody::use_keychain(),
-    );
+    let mut headers = match human::user_state_dir() {
+        Ok(dir) => credential_headers_from(&dir, ta_credentials::custody::use_keychain()),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "no human credential is sent: the per-user state directory could not be resolved"
+            );
+            reqwest::header::HeaderMap::new()
+        }
+    };
     add_actor_context(&mut headers, human::detect_agent_context().as_ref());
     headers
 }
@@ -144,13 +148,23 @@ pub(crate) fn require_human_for(action: &str) -> anyhow::Result<()> {
         require_human_with(action, ctx, || present, Path::new("<test>"), false)?
     };
     #[cfg(not(test))]
-    let delegation = require_human_with(
-        action,
-        human::detect_agent_context(),
-        credential_present,
-        &human::user_state_dir(),
-        true,
-    )?;
+    let delegation = {
+        let context = human::detect_agent_context();
+        match human::user_state_dir() {
+            Ok(dir) => {
+                require_human_with(action, context, || credential_present(&dir), &dir, true)?
+            }
+            // No per-user directory means no credential can exist: an agent
+            // context is refused, a person at a terminal needs none.
+            Err(e) => match context {
+                None => None,
+                Some(ctx) => anyhow::bail!(
+                    "{} (the per-user credential directory could not be resolved: {e})",
+                    human::refusal_message(action, &ctx)
+                ),
+            },
+        }
+    };
     LAST_DELEGATION.with(|d| *d.borrow_mut() = delegation);
     LAST_PROVEN.with(|p| *p.borrow_mut() = Some(action.to_string()));
     Ok(())

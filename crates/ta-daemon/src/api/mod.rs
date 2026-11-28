@@ -127,7 +127,14 @@ impl AppState {
         self
     }
 
-    pub fn new(project_root: PathBuf, daemon_config: DaemonConfig) -> Self {
+    /// Build the daemon state. Fails when the per-user state directory (where
+    /// the human credential and key registry live) cannot be resolved: the
+    /// daemon must not guess a directory to read human credentials from.
+    pub fn new(
+        project_root: PathBuf,
+        daemon_config: DaemonConfig,
+    ) -> Result<Self, ta_credentials::human::UserStateDirError> {
+        let human_state_dir = ta_credentials::human::user_state_dir()?;
         let ta_dir = project_root.join(".ta");
         let shell_config = ShellConfig::load(&project_root);
         let max_sessions = daemon_config.agent.max_sessions;
@@ -158,13 +165,13 @@ impl AppState {
             },
         ));
 
-        Self {
+        Ok(Self {
             pr_packages_dir: ta_dir.join("pr_packages"),
             memory_dir: ta_dir.join("memory"),
             events_dir: ta_dir.join("events"),
             goals_dir: ta_dir.join("goals"),
             token_store: TokenStore::new(&project_root),
-            human_gate: crate::human_gate::HumanGate::new(ta_credentials::human::user_state_dir()),
+            human_gate: crate::human_gate::HumanGate::new(human_state_dir),
             host_policy: crate::human_gate::HostPolicy::from_server(&daemon_config.server),
             attention: crate::attention::AttentionTracker::new(),
             act_lock: tokio::sync::Mutex::new(()),
@@ -187,7 +194,7 @@ impl AppState {
             whiteboard_transport,
             project_root,
             daemon_config,
-        }
+        })
     }
 
     /// Create with a multi-project registry from office config.
@@ -196,10 +203,10 @@ impl AppState {
         project_root: PathBuf,
         daemon_config: DaemonConfig,
         registry: ProjectRegistry,
-    ) -> Self {
-        let mut state = Self::new(project_root, daemon_config);
+    ) -> Result<Self, ta_credentials::human::UserStateDirError> {
+        let mut state = Self::new(project_root, daemon_config)?;
         state.project_registry = Arc::new(registry);
-        state
+        Ok(state)
     }
 
     /// Resolve a project root from an optional `?project=` query parameter.
@@ -656,7 +663,7 @@ mod tests {
     #[tokio::test]
     async fn app_state_whiteboard_transport_is_none_when_disabled() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf(), DaemonConfig::default());
+        let state = AppState::new(dir.path().to_path_buf(), DaemonConfig::default()).unwrap();
         assert!(state.whiteboard_transport.is_none());
     }
 
@@ -669,7 +676,7 @@ mod tests {
             "[whiteboard]\nenabled = true\ntransport = \"memory\"\n",
         )
         .unwrap();
-        let state = AppState::new(dir.path().to_path_buf(), DaemonConfig::default());
+        let state = AppState::new(dir.path().to_path_buf(), DaemonConfig::default()).unwrap();
         assert!(state.whiteboard_transport.is_some());
     }
 }

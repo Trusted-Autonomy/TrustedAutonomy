@@ -108,9 +108,11 @@ pub struct Resolution {
     pub warning: Option<String>,
 }
 
-/// Path of the per-user custody file.
-pub fn custody_file_path() -> PathBuf {
-    human::user_state_dir().join(CUSTODY_FILENAME)
+/// Path of the per-user custody file. Errors when the per-user state
+/// directory cannot be resolved (no `TA_USER_STATE_DIR` and no home directory,
+/// or a relative override) rather than looking in the current directory.
+pub fn custody_file_path() -> Result<PathBuf, human::UserStateDirError> {
+    Ok(human::user_state_dir()?.join(CUSTODY_FILENAME))
 }
 
 /// Read and classify a custody file.
@@ -142,6 +144,17 @@ pub fn read_custody_file(path: &Path) -> CustodyFileState {
 /// The pure core of the resolver: every input explicit, so the precedence
 /// table is testable without touching process-wide state.
 pub fn resolve_with(env_opt_out: bool, test_guard: bool, custody_file: &Path) -> Resolution {
+    resolve_with_location(env_opt_out, test_guard, Ok(custody_file))
+}
+
+/// [`resolve_with`] for a custody file whose location may be unknown. When
+/// the per-user state directory cannot be resolved there is no custody file to
+/// read, so the default (keychain) applies and the warning says why.
+pub fn resolve_with_location(
+    env_opt_out: bool,
+    test_guard: bool,
+    custody_file: Result<&Path, &human::UserStateDirError>,
+) -> Resolution {
     if env_opt_out {
         return Resolution {
             mode: CustodyMode::File,
@@ -156,6 +169,19 @@ pub fn resolve_with(env_opt_out: bool, test_guard: bool, custody_file: &Path) ->
             warning: None,
         };
     }
+    let custody_file = match custody_file {
+        Ok(path) => path,
+        Err(e) => {
+            return Resolution {
+                mode: CustodyMode::Keychain,
+                reason: CustodyReason::Default,
+                warning: Some(format!(
+                    "the per-user custody file could not be located, so it was not read: {e} \
+                     The default (keychain) applies."
+                )),
+            }
+        }
+    };
     match read_custody_file(custody_file) {
         CustodyFileState::Mode(mode) => Resolution {
             mode,
@@ -178,15 +204,19 @@ pub fn resolve_with(env_opt_out: bool, test_guard: bool, custody_file: &Path) ->
 /// The effective custody decision for the running process. Warns (once per
 /// process) when the custody file is present but unusable.
 pub fn resolve() -> Resolution {
-    let resolution = resolve_with(
+    let file = custody_file_path();
+    let resolution = resolve_with_location(
         std::env::var_os(crate::encryption::NO_KEYCHAIN_ENV).is_some(),
         crate::encryption::keychain_guard_active(),
-        &custody_file_path(),
+        file.as_deref(),
     );
     if let Some(warning) = &resolution.warning {
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::SeqCst) {
-            tracing::warn!(file = %custody_file_path().display(), "{warning}");
+            match &file {
+                Ok(path) => tracing::warn!(file = %path.display(), "{warning}"),
+                Err(_) => tracing::warn!("{warning}"),
+            }
         }
     }
     resolution
@@ -210,10 +240,12 @@ pub(crate) fn opted_out_of_keychain() -> bool {
     if crate::encryption::keychain_guard_active() {
         return false;
     }
-    matches!(
-        read_custody_file(&custody_file_path()),
-        CustodyFileState::Mode(CustodyMode::File)
-    )
+    custody_file_path().is_ok_and(|path| {
+        matches!(
+            read_custody_file(&path),
+            CustodyFileState::Mode(CustodyMode::File)
+        )
+    })
 }
 
 /// Write the custody file (directory 0700, file 0600).
@@ -903,5 +935,23 @@ mod tests {
             assert!(out.cleanup_commands.is_empty());
         }
         keychain::reset();
+    }
+
+    #[test]
+    fn unresolvable_custody_file_location_defaults_to_keychain_with_a_warning() {
+        let err = human::UserStateDirError::NoHome;
+        let r = resolve_with_location(false, false, Err(&err));
+        assert_eq!(r.mode, CustodyMode::Keychain);
+        assert_eq!(r.reason, CustodyReason::Default);
+        assert!(r.warning.is_some_and(|w| w.contains("TA_USER_STATE_DIR")));
+        // The explicit opt-outs still win.
+        assert_eq!(
+            resolve_with_location(true, false, Err(&err)).mode,
+            CustodyMode::File
+        );
+        assert_eq!(
+            resolve_with_location(false, true, Err(&err)).reason,
+            CustodyReason::TestGuard
+        );
     }
 }

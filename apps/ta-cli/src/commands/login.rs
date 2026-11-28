@@ -59,12 +59,17 @@ pub enum KeyCommands {
     },
 }
 
+/// The per-user state directory, or an error naming what needed it.
+fn state_dir_for(what: &str) -> anyhow::Result<std::path::PathBuf> {
+    human::user_state_dir().map_err(|e| anyhow::anyhow!("cannot {what}: {e}"))
+}
+
 pub fn execute(
     command: Option<&LoginCommands>,
     file: bool,
     project_root: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let state_dir = human::user_state_dir();
+    let state_dir = state_dir_for("run `ta login`")?;
     let use_keychain = ta_credentials::custody::use_keychain();
     match command {
         None => login(&state_dir, use_keychain && !file),
@@ -292,7 +297,10 @@ fn read_public_key_file(path: &std::path::Path) -> anyhow::Result<String> {
 
 /// `ta keys add | list | remove`
 pub fn keys(command: &KeyCommands) -> anyhow::Result<()> {
-    keys_in(&human::user_state_dir(), command)
+    keys_in(
+        &state_dir_for("manage assertion keys (`ta keys`)")?,
+        command,
+    )
 }
 
 pub(crate) fn keys_in(state_dir: &std::path::Path, command: &KeyCommands) -> anyhow::Result<()> {
@@ -362,7 +370,7 @@ pub(crate) fn keys_in(state_dir: &std::path::Path, command: &KeyCommands) -> any
 
 /// `ta show install`: the install id and registered key ids.
 pub fn show_install() -> anyhow::Result<()> {
-    show_install_in(&human::user_state_dir())
+    show_install_in(&state_dir_for("show the install id (`ta show install`)")?)
 }
 
 pub(crate) fn show_install_in(state_dir: &std::path::Path) -> anyhow::Result<()> {

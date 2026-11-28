@@ -476,7 +476,7 @@ mod tests {
     fn harness_with(config: DaemonConfig) -> Harness {
         let project = tempfile::tempdir().unwrap();
         let state_dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(project.path().to_path_buf(), config);
+        let mut state = AppState::new(project.path().to_path_buf(), config).unwrap();
         state.human_gate = HumanGate::new(state_dir.path().to_path_buf());
         let state = Arc::new(state);
         Harness {

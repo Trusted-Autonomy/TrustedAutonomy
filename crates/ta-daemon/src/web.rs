@@ -1241,8 +1241,9 @@ pub(crate) fn update_draft_status(
 // ── Router and server ───────────────────────────────────────────
 
 /// Build the legacy web review UI router (draft/memory routes only).
-/// Used by tests that don't need the full daemon API.
-pub fn build_router(pr_packages_dir: PathBuf) -> Router {
+/// Used by tests that don't need the full daemon API. `state_dir` is the
+/// per-user state directory holding the human credential.
+pub fn build_router(pr_packages_dir: PathBuf, state_dir: PathBuf) -> Router {
     // Derive memory_dir from pr_packages_dir: sibling directory under .ta/
     let memory_dir = pr_packages_dir
         .parent()
@@ -1253,7 +1254,7 @@ pub fn build_router(pr_packages_dir: PathBuf) -> Router {
         pr_packages_dir,
         memory_dir,
         apply_jobs: Arc::new(Mutex::new(HashMap::new())),
-        state_dir: ta_credentials::human::user_state_dir(),
+        state_dir,
         access: None,
     });
 
@@ -1332,9 +1333,9 @@ pub fn build_full_router(
     project_root: std::path::PathBuf,
     daemon_config: crate::config::DaemonConfig,
     health: Arc<crate::startup::DaemonHealth>,
-) -> (Router, Arc<crate::api::AppState>) {
+) -> Result<(Router, Arc<crate::api::AppState>), ta_credentials::human::UserStateDirError> {
     let app_state =
-        Arc::new(crate::api::AppState::new(project_root, daemon_config).with_health(health));
+        Arc::new(crate::api::AppState::new(project_root, daemon_config)?.with_health(health));
 
     // Web UI routes use their own state (legacy).
     let web_state = Arc::new(WebState {
@@ -1379,7 +1380,7 @@ pub fn build_full_router(
 
     // Merge: API routes take precedence, web routes fill in the rest.
     // Apply the single restrictive CORS layer at the top level.
-    (api_routes.merge(web_routes).layer(cors), app_state)
+    Ok((api_routes.merge(web_routes).layer(cors), app_state))
 }
 
 /// Lightweight state for `legacy_web_auth_middleware` — just enough to call
@@ -1434,14 +1435,16 @@ pub async fn serve_web_ui(
     project_root: PathBuf,
     auth: crate::config::AuthConfig,
 ) -> anyhow::Result<()> {
+    let human_state_dir = ta_credentials::human::user_state_dir()
+        .map_err(|e| anyhow::anyhow!("cannot start the web review UI on port {port}: {e}"))?;
     let auth_state = Arc::new(LegacyAuthState {
         token_store: crate::config::TokenStore::new(&project_root),
-        gate: crate::human_gate::HumanGate::new(ta_credentials::human::user_state_dir()),
+        gate: crate::human_gate::HumanGate::new(human_state_dir.clone()),
         hosts: crate::human_gate::HostPolicy::loopback_default(),
         auth,
     });
     let app = crate::api::identity::layer_for_root(
-        build_router(pr_packages_dir),
+        build_router(pr_packages_dir, human_state_dir),
         project_root.clone(),
         crate::api::identity::Exposure::Full,
     )
@@ -1569,7 +1572,8 @@ pub async fn serve_daemon_api(
         );
     }
 
-    let (app, app_state) = build_full_router(project_root, daemon_config, health.clone());
+    let (app, app_state) = build_full_router(project_root, daemon_config, health.clone())
+        .map_err(|e| anyhow::anyhow!("cannot start the daemon API server: {e}"))?;
     gate.install(app);
 
     // Startup recovery: resume state-poll tasks for any goals that were
@@ -1991,12 +1995,19 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
+    /// The legacy router with a human-credential directory beside the packages
+    /// directory, so no test reads the real per-user state.
+    fn build_test_router(packages_dir: PathBuf) -> Router {
+        let state_dir = packages_dir.with_file_name("human-state");
+        build_router(packages_dir, state_dir)
+    }
+
     fn test_router(dir: PathBuf) -> Router {
         // Pass a subdirectory as pr_packages_dir so memory_dir resolves
         // to a sibling within the same temp dir (avoiding cross-test pollution).
         let packages_dir = dir.join("packages");
         std::fs::create_dir_all(&packages_dir).unwrap();
-        build_router(packages_dir)
+        build_test_router(packages_dir)
     }
 
     #[tokio::test]
@@ -2093,7 +2104,7 @@ mod tests {
             hosts: crate::human_gate::HostPolicy::loopback_default(),
             auth,
         });
-        build_router(packages_dir).layer(middleware::from_fn_with_state(
+        build_test_router(packages_dir).layer(middleware::from_fn_with_state(
             auth_state,
             legacy_web_auth_middleware,
         ))
@@ -2373,7 +2384,7 @@ mod tests {
         let id = Uuid::new_v4();
         write_draft_json(&packages_dir, id, serde_json::json!({}));
 
-        let app = build_router(packages_dir);
+        let app = build_test_router(packages_dir);
         let resp = app
             .oneshot(
                 Request::post(format!("/api/drafts/{}/apply", id))
@@ -2415,7 +2426,7 @@ mod tests {
             }),
         );
 
-        let app = build_router(packages_dir);
+        let app = build_test_router(packages_dir);
         let resp = app
             .oneshot(
                 Request::post(format!("/api/drafts/{}/apply", id))
@@ -2674,7 +2685,7 @@ mod tests {
         std::fs::create_dir_all(&packages_dir).unwrap();
         let mut config = crate::config::DaemonConfig::default();
         config.auth.require_token = true;
-        let mut state = crate::api::AppState::new(project.clone(), config);
+        let mut state = crate::api::AppState::new(project.clone(), config).unwrap();
         state.human_gate = crate::human_gate::HumanGate::new(state_dir.clone());
         let app_state = Arc::new(state);
         let web_state = Arc::new(WebState {
@@ -2996,7 +3007,7 @@ mod tests {
     fn test_router_with_project_root(project_root: &std::path::Path) -> Router {
         let packages_dir = project_root.join(".ta").join("pr_packages");
         std::fs::create_dir_all(&packages_dir).unwrap();
-        build_router(packages_dir)
+        build_test_router(packages_dir)
     }
 
     fn image_artifact_draft_json(id: Uuid, uri: &str) -> serde_json::Value {
@@ -3187,7 +3198,7 @@ mod tests {
             }),
         );
 
-        let app = build_router(packages_dir);
+        let app = build_test_router(packages_dir);
         let resp = app
             .oneshot(
                 Request::get(format!("/api/drafts/{}", id))
@@ -3255,7 +3266,7 @@ mod tests {
             }),
         );
 
-        let app = build_router(packages_dir);
+        let app = build_test_router(packages_dir);
         let resp = app
             .oneshot(
                 Request::get(format!("/api/drafts/{}", followup_id))
@@ -3301,7 +3312,7 @@ mod tests {
             }),
         );
 
-        let app = build_router(packages_dir);
+        let app = build_test_router(packages_dir);
         let resp = app
             .oneshot(
                 Request::get(format!("/api/drafts/{}", id))
@@ -3334,7 +3345,7 @@ mod tests {
         let id = Uuid::new_v4();
         write_draft_json(&packages_dir, id, serde_json::json!({}));
 
-        let app = build_router(packages_dir.clone());
+        let app = build_test_router(packages_dir.clone());
         let deny_body = serde_json::json!({"reason": "not what I asked for"});
         let resp = app
             .oneshot(
@@ -3388,7 +3399,7 @@ mod tests {
             }),
         );
 
-        let app = build_router(packages_dir.clone());
+        let app = build_test_router(packages_dir.clone());
         let resp = app
             .oneshot(
                 Request::post(format!("/api/drafts/{}/approve", id))
@@ -3440,7 +3451,7 @@ mod tests {
             }),
         );
 
-        let app = build_router(packages_dir.clone());
+        let app = build_test_router(packages_dir.clone());
         let resp = app
             .oneshot(
                 Request::post(format!("/api/drafts/{}/approve", id))
@@ -3481,7 +3492,7 @@ mod tests {
             }),
         );
 
-        let app = build_router(packages_dir.clone());
+        let app = build_test_router(packages_dir.clone());
         let resp = app
             .oneshot(
                 Request::post(format!("/api/drafts/{}/deny", id))
@@ -3897,7 +3908,7 @@ mod tests {
         std::fs::create_dir_all(&packages_dir).unwrap();
         let mut config = crate::config::DaemonConfig::default();
         config.channels.access_control = acl;
-        let app_state = Arc::new(crate::api::AppState::new(project.clone(), config));
+        let app_state = Arc::new(crate::api::AppState::new(project.clone(), config).unwrap());
         let web_state = Arc::new(WebState {
             pr_packages_dir: packages_dir.clone(),
             memory_dir: project.join(".ta").join("memory"),

@@ -149,10 +149,13 @@ mod tests {
 
     fn test_state() -> (Arc<AppState>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::new(
-            std::path::PathBuf::from(dir.path()),
-            crate::config::DaemonConfig::default(),
-        ));
+        let state = Arc::new(
+            AppState::new(
+                std::path::PathBuf::from(dir.path()),
+                crate::config::DaemonConfig::default(),
+            )
+            .unwrap(),
+        );
         (state, dir)
     }
 

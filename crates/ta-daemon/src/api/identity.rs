@@ -339,6 +339,7 @@ mod route_table {
             config,
             crate::startup::DaemonHealth::ready(),
         )
+        .unwrap()
     }
 
     fn req(method: &str, uri: &str) -> Request {

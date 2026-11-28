@@ -746,7 +746,7 @@ mod tests {
     ) -> (Arc<AppState>, tokio::process::Child, std::path::PathBuf) {
         let mut cfg = DaemonConfig::default();
         cfg.channels.access_control = acl;
-        let state = Arc::new(AppState::new(dir.to_path_buf(), cfg));
+        let state = Arc::new(AppState::new(dir.to_path_buf(), cfg).unwrap());
         let out = dir.join("stdin-seen.txt");
         let mut child = tokio::process::Command::new("sh")
             .arg("-c")

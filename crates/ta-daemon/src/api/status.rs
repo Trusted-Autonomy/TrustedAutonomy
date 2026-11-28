@@ -474,7 +474,8 @@ mod tests {
         let mut state = crate::api::AppState::new(
             project.to_path_buf(),
             crate::config::DaemonConfig::default(),
-        );
+        )
+        .unwrap();
         state.human_gate = crate::human_gate::HumanGate::new(human_dir.to_path_buf());
         state
     }

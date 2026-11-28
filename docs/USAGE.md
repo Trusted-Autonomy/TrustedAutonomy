@@ -6635,6 +6635,8 @@ The credential is a random secret held outside every project tree:
 - in the OS keychain (an item bound to the signed `ta` binary) where one is available, otherwise
 - in a mode-0600 file in the per-user directory `~/.config/ta/human/credential` (set `TA_USER_STATE_DIR` to move it; on Windows the directory under your profile carries a user-only ACL).
 
+`TA_USER_STATE_DIR` must be an absolute path. If it is unset and the process has no home directory (no `HOME`/`USERPROFILE`), or if it is relative, TA stops with an error instead of using the current directory. Set `TA_USER_STATE_DIR` to an absolute directory you own, or set `HOME`. `ta state user-dir` prints the directory in effect.
+
 A digest of it is stored next to it so the daemon can verify requests without touching the keychain. Running `ta login` again replaces the credential and invalidates the old one.
 
 ```bash

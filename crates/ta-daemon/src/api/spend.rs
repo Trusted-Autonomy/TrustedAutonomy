@@ -181,10 +181,8 @@ mod tests {
 
     fn rig() -> Rig {
         let project = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::new(
-            project.path().to_path_buf(),
-            DaemonConfig::default(),
-        ));
+        let state =
+            Arc::new(AppState::new(project.path().to_path_buf(), DaemonConfig::default()).unwrap());
         Rig {
             app: build_api_router(state),
             project,

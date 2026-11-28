@@ -86,11 +86,7 @@ pub fn execute(cmd: &StateCommands) -> anyhow::Result<()> {
 }
 
 fn user_dir() -> anyhow::Result<()> {
-    let dir = ta_credentials::human::user_state_dir_with(
-        &|k| std::env::var(k).ok(),
-        dirs::home_dir().as_deref(),
-    )
-    .ok_or(state_dir::StateDirError::NoUserDir)?;
+    let dir = ta_credentials::human::user_state_dir()?;
     println!("{}", dir.display());
     Ok(())
 }
@@ -143,6 +139,7 @@ fn diagnosis_json(d: &Diagnosis) -> serde_json::Value {
         "pointer_error": d.pointer_error,
         "env_and_pointer_diverge": d.diverged,
         "user_dir": d.user_dir.as_ref().map(|p| p.display().to_string()),
+        "user_dir_error": d.user_dir_error,
         "os_default": d.os_default.as_ref().map(|p| p.display().to_string()),
         "legacy": legacy_state,
         "legacy_detail": legacy_detail,
@@ -214,8 +211,14 @@ fn render_show(d: &Diagnosis) -> String {
     if let Some(p) = &d.os_default {
         let _ = writeln!(out, "  OS default:      {}", p.display());
     }
-    if let Some(p) = &d.user_dir {
-        let _ = writeln!(out, "  Per-user dir:    {}", p.display());
+    match (&d.user_dir, &d.user_dir_error) {
+        (Some(p), _) => {
+            let _ = writeln!(out, "  Per-user dir:    {}", p.display());
+        }
+        (None, Some(e)) => {
+            let _ = writeln!(out, "  Per-user dir:    UNRESOLVED: {e}");
+        }
+        (None, None) => {}
     }
     match &d.legacy {
         LegacyStatus::NotApplicable | LegacyStatus::Absent => {}

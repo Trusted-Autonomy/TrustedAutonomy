@@ -1682,7 +1682,7 @@ mod tests {
         let mut cfg = DaemonConfig::default();
         cfg.commands.long_running = vec!["ta probe-cr09 *".to_string()];
         cfg.channels.access_control = acl;
-        Arc::new(AppState::new(project.to_path_buf(), cfg))
+        Arc::new(AppState::new(project.to_path_buf(), cfg).unwrap())
     }
 
     fn admin() -> CallerIdentity {
@@ -1830,7 +1830,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let state = Arc::new(AppState::new(dir.path().to_path_buf(), cfg));
+        let state = Arc::new(AppState::new(dir.path().to_path_buf(), cfg).unwrap());
         let (ok, _) = call(&state, channel_req(Some("222"), &[])).await;
         assert!(ok.is_success(), "got {ok}");
         let (no, _) = call(&state, channel_req(Some("111"), &[])).await;

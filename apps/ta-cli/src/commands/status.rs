@@ -80,13 +80,18 @@ pub fn execute(config: &GatewayConfig, deep: bool) -> anyhow::Result<()> {
     }
 
     // CR-03 item 6: say so when a coding assistant is approving on the credential.
-    if let Some(line) = super::login::delegation_line_for_project(
-        &config.workspace_root,
-        &ta_credentials::human::user_state_dir(),
-        ta_credentials::custody::use_keychain(),
-        chrono::Utc::now(),
-    ) {
-        println!("│  {}", line);
+    match ta_credentials::human::user_state_dir() {
+        Ok(state_dir) => {
+            if let Some(line) = super::login::delegation_line_for_project(
+                &config.workspace_root,
+                &state_dir,
+                ta_credentials::custody::use_keychain(),
+                chrono::Utc::now(),
+            ) {
+                println!("│  {}", line);
+            }
+        }
+        Err(e) => println!("│  Agent delegation: unknown ({e})"),
     }
 
     println!("│");

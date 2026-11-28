@@ -2196,10 +2196,13 @@ mod tests {
     #[test]
     fn start_returns_no_handles_when_whiteboard_disabled() {
         let tmp = tempfile::tempdir().unwrap();
-        let app_state = Arc::new(crate::api::AppState::new(
-            tmp.path().to_path_buf(),
-            crate::config::DaemonConfig::default(),
-        ));
+        let app_state = Arc::new(
+            crate::api::AppState::new(
+                tmp.path().to_path_buf(),
+                crate::config::DaemonConfig::default(),
+            )
+            .unwrap(),
+        );
         let shutdown = Arc::new(tokio::sync::Notify::new());
         let handles = start(&app_state, shutdown);
         assert!(handles.is_empty());

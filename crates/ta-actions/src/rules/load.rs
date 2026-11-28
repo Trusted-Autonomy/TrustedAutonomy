@@ -130,7 +130,9 @@ enum StateSel {
 pub struct RulesLoader {
     project_root: PathBuf,
     state: StateSel,
-    org_dir: Option<PathBuf>,
+    /// Where the org floor lives: `Ok(None)` when there is none, `Err` when the
+    /// location could not be worked out (reported as a rules problem).
+    org_dir: Result<Option<PathBuf>, String>,
 }
 
 /// Role names are file names. Refuse anything that could leave the directory.
@@ -142,11 +144,30 @@ pub fn valid_role(role: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-pub fn org_dir_default() -> PathBuf {
+/// The org floor directory: `$TA_ORG_DIR`, else `<per-user state dir>/org`.
+/// Errors when neither can be resolved, rather than looking in the current
+/// directory.
+pub fn org_dir_default() -> Result<PathBuf, ta_credentials::human::UserStateDirError> {
     if let Some(d) = std::env::var_os(ORG_DIR_ENV).filter(|v| !v.is_empty()) {
-        return PathBuf::from(d);
+        return Ok(PathBuf::from(d));
     }
-    ta_credentials::human::user_state_dir().join("org")
+    Ok(ta_credentials::human::user_state_dir()?.join("org"))
+}
+
+/// Turn the resolved org directory into the loader's floor location.
+fn org_floor_location(
+    resolved: Result<PathBuf, ta_credentials::human::UserStateDirError>,
+) -> Result<Option<PathBuf>, String> {
+    match resolved {
+        Ok(dir) => Ok(Some(dir)),
+        // No override and no home directory: there is nowhere an org floor
+        // could have been installed, so there is none.
+        Err(ta_credentials::human::UserStateDirError::NoHome) => Ok(None),
+        Err(e) => Err(format!(
+            "could not locate the organization floor directory: {e} (or set {ORG_DIR_ENV} to the \
+             floor's absolute directory)"
+        )),
+    }
 }
 
 impl RulesLoader {
@@ -155,7 +176,7 @@ impl RulesLoader {
         RulesLoader {
             project_root: project_root.into(),
             state: StateSel::Lazy,
-            org_dir: Some(org_dir_default()),
+            org_dir: org_floor_location(org_dir_default()),
         }
     }
 
@@ -168,7 +189,7 @@ impl RulesLoader {
         RulesLoader {
             project_root: project_root.into(),
             state: StateSel::Dir(rules_state_dir),
-            org_dir,
+            org_dir: Ok(org_dir),
         }
     }
 
@@ -385,7 +406,14 @@ impl RulesLoader {
     }
 
     fn load_floor(&self, problems: &mut Vec<String>) -> Option<RulesDoc> {
-        let dir = self.org_dir.as_ref()?;
+        let dir = match &self.org_dir {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return None,
+            Err(problem) => {
+                problems.push(problem.clone());
+                return None;
+            }
+        };
         let floor = dir.join("floor.toml");
         if !floor.exists() {
             return None;
@@ -984,5 +1012,29 @@ mod tests {
             "{:?}",
             l.warnings
         );
+    }
+
+    #[test]
+    fn org_floor_location_reports_an_unusable_override_and_tolerates_no_home() {
+        use ta_credentials::human::UserStateDirError as E;
+        assert_eq!(org_floor_location(Err(E::NoHome)), Ok(None));
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            org_floor_location(Ok(dir.path().to_path_buf())),
+            Ok(Some(dir.path().to_path_buf()))
+        );
+        let problem = org_floor_location(Err(E::RelativeOverride {
+            value: "org".into(),
+        }))
+        .unwrap_err();
+        assert!(problem.contains("absolute"), "{problem}");
+
+        // An unresolvable location fails closed instead of reading ./org.
+        let f = Fixture::new();
+        let mut loader = f.loader();
+        loader.org_dir = Err(problem);
+        let l = loader.load(None);
+        assert_eq!(l.status, Status::Invalid);
+        assert!(l.problems.iter().any(|p| p.contains("organization floor")));
     }
 }

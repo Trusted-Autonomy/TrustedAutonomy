@@ -59,6 +59,8 @@ pub enum AgentLoginError {
     },
     #[error("the {id} login is held in the OS keychain but it could not be read: {reason}")]
     Keychain { id: String, reason: String },
+    #[error("cannot locate the agent login store: {0}")]
+    StateDir(#[from] human::UserStateDirError),
 }
 
 // ── Catalog ────────────────────────────────────────────────────────────────
@@ -464,7 +466,10 @@ pub struct StoredAt {
 /// The per-user store of agent logins.
 #[derive(Debug, Clone)]
 pub struct LoginStore {
-    dir: PathBuf,
+    /// The per-user state directory, or why it could not be resolved. An
+    /// unresolved store reads as empty and refuses writes with that reason; it
+    /// never falls back to the current directory.
+    dir: Result<PathBuf, human::UserStateDirError>,
     use_keychain: bool,
 }
 
@@ -481,19 +486,26 @@ impl LoginStore {
     /// Explicit directory and custody (tests, embedding).
     pub fn with(dir: impl Into<PathBuf>, use_keychain: bool) -> Self {
         LoginStore {
-            dir: dir.into(),
+            dir: Ok(dir.into()),
             use_keychain,
         }
     }
 
-    fn root(&self) -> PathBuf {
-        self.dir.join(DIRNAME)
+    fn root(&self) -> Result<PathBuf, human::UserStateDirError> {
+        self.dir.clone().map(|d| d.join(DIRNAME))
     }
-    fn secret_path(&self, id: &str) -> PathBuf {
-        self.root().join(format!("{id}.secret"))
+    fn secret_path(&self, id: &str) -> Result<PathBuf, human::UserStateDirError> {
+        Ok(self.root()?.join(format!("{id}.secret")))
     }
-    fn record_path(&self, id: &str) -> PathBuf {
-        self.root().join(format!("{id}.json"))
+    fn record_path(&self, id: &str) -> Result<PathBuf, human::UserStateDirError> {
+        Ok(self.root()?.join(format!("{id}.json")))
+    }
+    /// The secret file's path for messages, or the reason there is none.
+    fn secret_location(&self, id: &str) -> String {
+        match self.secret_path(id) {
+            Ok(p) => p.display().to_string(),
+            Err(e) => format!("(no per-user state directory: {e})"),
+        }
     }
 
     /// Directory holding the logins (for messages).
@@ -502,13 +514,10 @@ impl LoginStore {
             format!(
                 "the OS keychain (service {AGENT_LOGIN_SERVICE}, item {}), falling back to {}",
                 fw.id,
-                self.secret_path(&fw.id).display()
+                self.secret_location(&fw.id)
             )
         } else {
-            format!(
-                "{} (owner-only permissions)",
-                self.secret_path(&fw.id).display()
-            )
+            format!("{} (owner-only permissions)", self.secret_location(&fw.id))
         }
     }
 
@@ -518,12 +527,12 @@ impl LoginStore {
 
     /// The non-secret record, `None` when absent or unreadable.
     pub fn record(&self, id: &str) -> Option<Record> {
-        let text = std::fs::read_to_string(self.record_path(id)).ok()?;
+        let text = std::fs::read_to_string(self.record_path(id).ok()?).ok()?;
         serde_json::from_str(&text).ok()
     }
 
     pub fn write_record(&self, id: &str, record: &Record) -> Result<(), AgentLoginError> {
-        let path = self.record_path(id);
+        let path = self.record_path(id)?;
         let err = |reason: String| AgentLoginError::Store {
             id: id.to_string(),
             path: path.clone(),
@@ -563,7 +572,7 @@ impl LoginStore {
     /// keychain custody the record is trusted (checking would read the keychain,
     /// and `list`, `doctor` and the daemon must never prompt).
     pub fn is_stored(&self, fw: &Framework) -> bool {
-        if self.secret_path(&fw.id).is_file() {
+        if self.secret_path(&fw.id).is_ok_and(|p| p.is_file()) {
             return true;
         }
         self.record(&fw.id)
@@ -578,7 +587,7 @@ impl LoginStore {
         secret: &Secret,
         now: i64,
     ) -> Result<StoredAt, AgentLoginError> {
-        let path = self.secret_path(&fw.id);
+        let path = self.secret_path(&fw.id)?;
         let mut custody = None;
         let mut reason = None;
         if self.use_keychain {
@@ -640,7 +649,7 @@ impl LoginStore {
                 Err(e) => keychain_error = Some(e),
             }
         }
-        if let Ok(text) = std::fs::read_to_string(self.secret_path(&fw.id)) {
+        if let Some(Ok(text)) = self.secret_path(&fw.id).ok().map(std::fs::read_to_string) {
             let text = text.trim();
             if !text.is_empty() {
                 return Ok(Some(Secret(text.to_string())));
@@ -658,7 +667,9 @@ impl LoginStore {
     /// Remove the stored secret (keychain item and file) and record `missing`.
     /// Returns whether anything was removed.
     pub fn remove(&self, fw: &Framework, now: i64) -> Result<bool, AgentLoginError> {
-        let mut removed = std::fs::remove_file(self.secret_path(&fw.id)).is_ok();
+        let mut removed = self
+            .secret_path(&fw.id)
+            .is_ok_and(|p| std::fs::remove_file(p).is_ok());
         let mut keychain_error = None;
         let held_in_keychain = self
             .record(&fw.id)
@@ -785,7 +796,7 @@ impl LoginStore {
         if self.is_stored(fw) {
             let custody = match rec.as_ref().and_then(|r| r.custody.as_deref()) {
                 Some("keychain") => "the OS keychain".to_string(),
-                _ => format!("{}", self.secret_path(&fw.id).display()),
+                _ => self.secret_location(&fw.id),
             };
             let (state, checked_at, detail) = match rec {
                 Some(r) if matches!(r.state, State::Ok | State::Invalid | State::Unknown) => {
@@ -874,7 +885,7 @@ pub fn launch_login(
                     secret,
                     held_in: match store.record(&fw.id).and_then(|r| r.custody).as_deref() {
                         Some("keychain") => "the OS keychain".to_string(),
-                        _ => store.secret_path(&fw.id).display().to_string(),
+                        _ => store.secret_location(&fw.id),
                     },
                 })
             }
@@ -1086,14 +1097,14 @@ method = "prompt"
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(s.secret_path("openai"))
+            let mode = std::fs::metadata(s.secret_path("openai").unwrap())
                 .unwrap()
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         // the record never holds the secret
-        let rec = std::fs::read_to_string(s.record_path("openai")).unwrap();
+        let rec = std::fs::read_to_string(s.record_path("openai").unwrap()).unwrap();
         assert!(!rec.contains("SENTINEL"), "{rec}");
         assert!(s.remove(fw, 200).unwrap());
         assert!(!s.is_stored(fw));
@@ -1272,5 +1283,24 @@ method = "prompt"
             .to_string();
         assert!(e.contains("could not store the openai login"), "{e}");
         assert!(!e.contains("SENTINEL"), "{e}");
+    }
+
+    #[test]
+    fn a_store_without_a_state_directory_reads_empty_and_refuses_writes() {
+        let c = Catalog::shipped();
+        let fw = c.get("openai").unwrap();
+        let s = LoginStore {
+            dir: Err(human::UserStateDirError::NoHome),
+            use_keychain: false,
+        };
+        assert!(!s.is_stored(fw));
+        assert!(s.record("openai").is_none());
+        assert!(s.load(fw).unwrap().is_none());
+        let err = s.store(fw, &Secret::new("x"), 1).unwrap_err();
+        assert!(matches!(err, AgentLoginError::StateDir(_)), "{err}");
+        assert!(err.to_string().contains("TA_USER_STATE_DIR"), "{err}");
+        assert!(s
+            .describe_location(fw)
+            .contains("no per-user state directory"));
     }
 }

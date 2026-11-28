@@ -83,26 +83,63 @@ impl Custody {
     }
 }
 
-/// The per-user state directory for human credentials: never inside a
-/// project tree. `$TA_USER_STATE_DIR` wins, otherwise `~/.config/ta/human`
-/// (the literal `~/.config/ta` TA uses everywhere, also on macOS and Windows).
-pub fn user_state_dir() -> PathBuf {
-    user_state_dir_with(&|k| std::env::var(k).ok(), dirs::home_dir().as_deref())
-        .unwrap_or_else(|| PathBuf::from("."))
+/// Why the per-user state directory could not be resolved. TA never guesses a
+/// directory relative to the current working directory: the human credential,
+/// custody file and org rules must not land inside whatever project tree the
+/// process happens to be started in.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UserStateDirError {
+    #[error(
+        "cannot determine the per-user TA state directory: {STATE_DIR_ENV} is not set and this \
+         process has no home directory (HOME/USERPROFILE is unset or unusable). Set \
+         {STATE_DIR_ENV} to an absolute directory you own, or set HOME. TA will not fall back \
+         to the current working directory."
+    )]
+    NoHome,
+    #[error(
+        "{STATE_DIR_ENV} is set to {value:?}, which is not an absolute path. A relative state \
+         directory would resolve differently in every working directory and could place \
+         credentials inside a project tree. Set {STATE_DIR_ENV} to an absolute directory, or \
+         unset it to use ~/.config/ta/human."
+    )]
+    RelativeOverride { value: String },
+    #[error(
+        "the home directory {home:?} is not an absolute path, so the per-user TA state \
+         directory cannot be derived from it. Set HOME to an absolute path, or set \
+         {STATE_DIR_ENV} to an absolute directory you own."
+    )]
+    RelativeHome { home: PathBuf },
 }
 
-/// The pure form of [`user_state_dir`]: `None` when the user has no home
-/// directory and `$TA_USER_STATE_DIR` is unset. The state-directory resolver
-/// (`state_dir`) uses this so it can report that case instead of falling back
-/// to the current directory.
+/// The per-user state directory for human credentials: never inside a
+/// project tree. `$TA_USER_STATE_DIR` (absolute) wins, otherwise
+/// `~/.config/ta/human` (the literal `~/.config/ta` TA uses everywhere, also
+/// on macOS and Windows). Fails rather than returning a relative path.
+pub fn user_state_dir() -> Result<PathBuf, UserStateDirError> {
+    user_state_dir_with(&|k| std::env::var(k).ok(), dirs::home_dir().as_deref())
+}
+
+/// The pure form of [`user_state_dir`], taking the environment and home
+/// directory as arguments so it can be tested without touching process state.
+/// Errors when the override is relative, when the home directory is relative,
+/// or when there is neither an override nor a home directory.
 pub fn user_state_dir_with(
     env: &dyn Fn(&str) -> Option<String>,
     home: Option<&Path>,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, UserStateDirError> {
     if let Some(dir) = env(STATE_DIR_ENV).filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
+        if !Path::new(&dir).is_absolute() {
+            return Err(UserStateDirError::RelativeOverride { value: dir });
+        }
+        return Ok(PathBuf::from(dir));
     }
-    home.map(|h| h.join(".config").join("ta").join("human"))
+    let home = home.ok_or(UserStateDirError::NoHome)?;
+    if !home.is_absolute() {
+        return Err(UserStateDirError::RelativeHome {
+            home: home.to_path_buf(),
+        });
+    }
+    Ok(home.join(".config").join("ta").join("human"))
 }
 
 fn hash_secret(secret: &str) -> String {
@@ -1303,5 +1340,58 @@ mod tests {
         let env = |k: &str| (k == "CLAUDECODE").then(|| "1".to_string());
         assert_eq!(agent_markers_from_env(&env), vec!["CLAUDECODE is set"]);
         assert!(agent_markers_from_env(&|_| None).is_empty());
+    }
+
+    #[test]
+    fn user_state_dir_errors_without_override_or_home() {
+        let err = user_state_dir_with(&no_env, None).unwrap_err();
+        assert_eq!(err, UserStateDirError::NoHome);
+        let msg = err.to_string();
+        assert!(msg.contains(STATE_DIR_ENV) && msg.contains("HOME"), "{msg}");
+        // An empty override counts as unset.
+        let empty = |k: &str| (k == STATE_DIR_ENV).then(String::new);
+        assert_eq!(
+            user_state_dir_with(&empty, None).unwrap_err(),
+            UserStateDirError::NoHome
+        );
+    }
+
+    #[test]
+    fn user_state_dir_rejects_relative_override() {
+        let env = |k: &str| (k == STATE_DIR_ENV).then(|| "state/human".to_string());
+        let home = tempfile::tempdir().unwrap();
+        let err = user_state_dir_with(&env, Some(home.path())).unwrap_err();
+        assert!(matches!(
+            err,
+            UserStateDirError::RelativeOverride { ref value } if value == "state/human"
+        ));
+        assert!(err.to_string().contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn user_state_dir_rejects_relative_home() {
+        let err = user_state_dir_with(&no_env, Some(Path::new("."))).unwrap_err();
+        assert!(
+            matches!(err, UserStateDirError::RelativeHome { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn user_state_dir_override_and_home_paths_resolve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let over = tmp.path().join("custom");
+        let over_s = over.display().to_string();
+        let env = |k: &str| (k == STATE_DIR_ENV).then(|| over_s.clone());
+        assert_eq!(user_state_dir_with(&env, None).unwrap(), over);
+        assert_eq!(
+            user_state_dir_with(&env, Some(tmp.path())).unwrap(),
+            over,
+            "the override wins over the home directory"
+        );
+        assert_eq!(
+            user_state_dir_with(&no_env, Some(tmp.path())).unwrap(),
+            tmp.path().join(".config").join("ta").join("human")
+        );
     }
 }

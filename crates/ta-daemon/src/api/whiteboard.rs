@@ -580,7 +580,7 @@ mod tests {
             "[whiteboard]\nenabled = true\ntransport = \"memory\"\n",
         )
         .unwrap();
-        Arc::new(AppState::new(dir.to_path_buf(), DaemonConfig::default()))
+        Arc::new(AppState::new(dir.to_path_buf(), DaemonConfig::default()).unwrap())
     }
 
     fn mint_test_token(dir: &std::path::Path, team_session: &str) -> String {
@@ -946,10 +946,8 @@ mod tests {
             "[whiteboard]\nenabled = false\n",
         )
         .unwrap();
-        let state = Arc::new(AppState::new(
-            dir.path().to_path_buf(),
-            DaemonConfig::default(),
-        ));
+        let state =
+            Arc::new(AppState::new(dir.path().to_path_buf(), DaemonConfig::default()).unwrap());
         let token = mint_test_token(dir.path(), "sess-1");
         let router = crate::api::build_api_router(state).into_service();
 
@@ -989,10 +987,8 @@ mod tests {
             "[whiteboard]\nenabled = false\n",
         )
         .unwrap();
-        let state = Arc::new(AppState::new(
-            dir.path().to_path_buf(),
-            DaemonConfig::default(),
-        ));
+        let state =
+            Arc::new(AppState::new(dir.path().to_path_buf(), DaemonConfig::default()).unwrap());
         let token = mint_test_token(dir.path(), "sess-1");
         let router = crate::api::build_api_router(state).into_service();
 
@@ -1028,10 +1024,8 @@ mod tests {
             "[whiteboard]\nenabled = false\n",
         )
         .unwrap();
-        let state = Arc::new(AppState::new(
-            dir.path().to_path_buf(),
-            DaemonConfig::default(),
-        ));
+        let state =
+            Arc::new(AppState::new(dir.path().to_path_buf(), DaemonConfig::default()).unwrap());
         let token = mint_test_token(dir.path(), "sess-1");
         let router = crate::api::build_api_router(state).into_service();
 
@@ -1071,10 +1065,8 @@ mod tests {
             "[whiteboard]\nenabled = false\n",
         )
         .unwrap();
-        let state = Arc::new(AppState::new(
-            dir.path().to_path_buf(),
-            DaemonConfig::default(),
-        ));
+        let state =
+            Arc::new(AppState::new(dir.path().to_path_buf(), DaemonConfig::default()).unwrap());
         let token = mint_test_token(dir.path(), "sess-1");
         let router = crate::api::build_api_router(state).into_service();
 
@@ -1115,10 +1107,8 @@ mod tests {
             "[whiteboard]\nenabled = false\n",
         )
         .unwrap();
-        let state = Arc::new(AppState::new(
-            dir.path().to_path_buf(),
-            DaemonConfig::default(),
-        ));
+        let state =
+            Arc::new(AppState::new(dir.path().to_path_buf(), DaemonConfig::default()).unwrap());
         let token = mint_test_token(dir.path(), "sess-1");
         let router = crate::api::build_api_router(state).into_service();
 
@@ -1570,10 +1560,8 @@ mod tests {
             "[whiteboard]\nenabled = true\ntransport = \"memory\"\nrequire_stamped_outcomes = true\n",
         )
         .unwrap();
-        let state = Arc::new(AppState::new(
-            dir.path().to_path_buf(),
-            DaemonConfig::default(),
-        ));
+        let state =
+            Arc::new(AppState::new(dir.path().to_path_buf(), DaemonConfig::default()).unwrap());
         let router = crate::api::build_api_router(state).into_service();
         let (st, body) = post_json(
             &router,

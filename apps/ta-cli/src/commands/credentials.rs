@@ -307,7 +307,7 @@ pub(crate) fn running_binary_team_id() -> Option<(std::path::PathBuf, TeamId)> {
 /// and hints are testable.
 pub(crate) fn custody_status_text(
     resolution: &ta_credentials::custody::Resolution,
-    custody_file: &std::path::Path,
+    custody_file: Result<&std::path::Path, &ta_credentials::human::UserStateDirError>,
     binary: Option<&(std::path::PathBuf, TeamId)>,
 ) -> String {
     use ta_credentials::custody::{read_custody_file, CustodyFileState, CustodyMode};
@@ -323,15 +323,20 @@ pub(crate) fn custody_status_text(
         "  Why:            {}\n",
         resolution.reason.describe()
     ));
-    let file_state = match read_custody_file(custody_file) {
-        CustodyFileState::Missing => "not present".to_string(),
-        CustodyFileState::Mode(m) => format!("holds `{}`", m.as_str()),
-        CustodyFileState::Invalid(_) => "present but NOT valid (ignored)".to_string(),
-    };
-    out.push_str(&format!(
-        "  Custody file:   {} ({file_state})\n",
-        custody_file.display()
-    ));
+    match custody_file {
+        Ok(custody_file) => {
+            let file_state = match read_custody_file(custody_file) {
+                CustodyFileState::Missing => "not present".to_string(),
+                CustodyFileState::Mode(m) => format!("holds `{}`", m.as_str()),
+                CustodyFileState::Invalid(_) => "present but NOT valid (ignored)".to_string(),
+            };
+            out.push_str(&format!(
+                "  Custody file:   {} ({file_state})\n",
+                custody_file.display()
+            ));
+        }
+        Err(e) => out.push_str(&format!("  Custody file:   not located: {e}\n")),
+    }
     if let Some(w) = &resolution.warning {
         out.push_str(&format!("  Warning:        {w}\n"));
     }
@@ -448,20 +453,27 @@ pub(crate) fn custody_switch_text(
 fn custody(config: &GatewayConfig, action: Option<&CustodyCommands>) -> anyhow::Result<()> {
     use ta_credentials::custody::{self, CustodyMode};
     use ta_credentials::state::{ProjectState, StateLocator};
-    let custody_path = custody::custody_file_path();
     let target = match action {
         None | Some(CustodyCommands::Status) => {
+            let custody_path = custody::custody_file_path();
             let resolution = custody::resolve();
             let binary = running_binary_team_id();
             print!(
                 "{}",
-                custody_status_text(&resolution, &custody_path, binary.as_ref())
+                custody_status_text(&resolution, custody_path.as_deref(), binary.as_ref())
             );
             return Ok(());
         }
         Some(CustodyCommands::File) => CustodyMode::File,
         Some(CustodyCommands::Keychain) => CustodyMode::Keychain,
     };
+    let human_dir = ta_credentials::human::user_state_dir().map_err(|e| {
+        anyhow::anyhow!(
+            "cannot switch key custody: the per-user state directory (where the custody file \
+             lives) could not be resolved: {e} Nothing was changed."
+        )
+    })?;
+    let custody_path = human_dir.join(custody::CUSTODY_FILENAME);
     let locator = StateLocator::from_env()?;
     let ps = ProjectState::open(&config.workspace_root, &locator).map_err(|e| {
         anyhow::anyhow!(
@@ -469,7 +481,6 @@ fn custody(config: &GatewayConfig, action: Option<&CustodyCommands>) -> anyhow::
             config.workspace_root.display()
         )
     })?;
-    let human_dir = ta_credentials::human::user_state_dir();
     let env_set = std::env::var_os(ta_credentials::encryption::NO_KEYCHAIN_ENV).is_some();
     let switch = custody::switch(&ps, &human_dir, &custody_path, target, !env_set);
     let env_overrides = target == CustodyMode::Keychain && env_set;
@@ -1011,24 +1022,24 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let missing = dir.path().join("custody");
 
-        let t = custody_status_text(&resolution(false, false, &missing), &missing, None);
+        let t = custody_status_text(&resolution(false, false, &missing), Ok(&missing), None);
         assert!(
             t.contains("Key custody: keychain") && t.contains("default:"),
             "{t}"
         );
         assert!(t.contains("not present"), "{t}");
 
-        let t = custody_status_text(&resolution(true, false, &missing), &missing, None);
+        let t = custody_status_text(&resolution(true, false, &missing), Ok(&missing), None);
         assert!(
             t.contains("Key custody: file") && t.contains("TA_NO_KEYCHAIN is set"),
             "{t}"
         );
 
-        let t = custody_status_text(&resolution(false, true, &missing), &missing, None);
+        let t = custody_status_text(&resolution(false, true, &missing), Ok(&missing), None);
         assert!(t.contains("test guard"), "{t}");
 
         std::fs::write(&missing, "file\n").unwrap();
-        let t = custody_status_text(&resolution(false, false, &missing), &missing, None);
+        let t = custody_status_text(&resolution(false, false, &missing), Ok(&missing), None);
         assert!(
             t.contains("Key custody: file") && t.contains("custody file:"),
             "{t}"
@@ -1036,7 +1047,7 @@ mod tests {
         assert!(t.contains("holds `file`"), "{t}");
 
         std::fs::write(&missing, "bogus").unwrap();
-        let t = custody_status_text(&resolution(false, false, &missing), &missing, None);
+        let t = custody_status_text(&resolution(false, false, &missing), Ok(&missing), None);
         assert!(t.contains("NOT valid") && t.contains("Warning:"), "{t}");
     }
 
@@ -1046,12 +1057,16 @@ mod tests {
         let p = dir.path().join("custody");
         let exe = std::path::PathBuf::from("/x/ta");
         let r = resolution(false, false, &p);
-        let none = custody_status_text(&r, &p, Some(&(exe.clone(), TeamId::NotSet)));
+        let none = custody_status_text(&r, Ok(&p), Some(&(exe.clone(), TeamId::NotSet)));
         assert!(
             none.contains("Team ID:        not set") && none.contains("cdhash"),
             "{none}"
         );
-        let some = custody_status_text(&r, &p, Some(&(exe, TeamId::Present("ABCDE12345".into()))));
+        let some = custody_status_text(
+            &r,
+            Ok(&p),
+            Some(&(exe, TeamId::Present("ABCDE12345".into()))),
+        );
         assert!(
             some.contains("ABCDE12345") && some.contains("stable"),
             "{some}"
