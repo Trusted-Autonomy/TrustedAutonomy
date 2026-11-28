@@ -42,8 +42,9 @@ pub use alignment::{
     ProposedAgent,
 };
 pub use business_budget::{
-    append_ledger_entry, check_budget, ledger_running_total, read_ledger_entries,
-    record_ledger_spend, BudgetCheckResult, BudgetGuardrails, BudgetLedgerEntry,
+    check_budget, ledger_running_total, outstanding_reservations, read_ledger_entries,
+    record_ledger_spend, reserve, BudgetCheckResult, BudgetGuardrails, BudgetLedgerEntry,
+    BudgetReservation, LedgerEntryKind, ReserveOutcome,
 };
 pub use capability::{CapabilityGrant, CapabilityManifest};
 pub use cascade::{CliOverrides, PolicyCascade};
