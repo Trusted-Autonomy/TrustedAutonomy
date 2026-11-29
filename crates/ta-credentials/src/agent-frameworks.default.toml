@@ -2,7 +2,9 @@
 # (`ta agent-login`). It is DATA: nothing in TA branches on a framework id.
 #
 # Override or extend it per user in `~/.config/ta/agent-frameworks.toml` and per
-# project in `.ta/agent-frameworks.toml` (project beats user beats shipped). An
+# project in `.ta/agent-frameworks.toml` (project beats user beats shipped; a
+# project's override of settings that decide where a login is sent or what TA runs
+# applies only after `ta agent-login approve-overrides`). An
 # entry with the same `id` replaces the whole shipped entry; a new `id` adds a
 # framework. A framework appears in `ta agent-login list` and in the Wayfinder
 # "Agent login" panel as soon as it is in the catalog.

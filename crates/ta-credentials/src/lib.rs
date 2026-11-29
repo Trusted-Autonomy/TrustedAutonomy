@@ -20,6 +20,7 @@
 //! ```
 
 pub mod agent_login;
+pub mod agent_login_overrides;
 pub mod config;
 pub mod connector_registry;
 pub mod custody;

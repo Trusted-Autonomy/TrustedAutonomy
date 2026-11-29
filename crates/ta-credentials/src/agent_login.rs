@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent_login_overrides::{OverrideApprovals, PendingOverride};
 use crate::human::{self, Custody};
 use crate::keychain::{self, AGENT_LOGIN_SERVICE};
 
@@ -61,6 +62,18 @@ pub enum AgentLoginError {
     Keychain { id: String, reason: String },
     #[error("cannot locate the agent login store: {0}")]
     StateDir(#[from] human::UserStateDirError),
+    #[error("project override approvals are unavailable: {reason}. Approvals are kept in the per-user TA state directory; until it works, project overrides of security-relevant settings are not applied.")]
+    Approvals { reason: String },
+}
+
+/// `~/.config/ta/agent-frameworks.toml`: the user's own override file (trusted).
+pub fn user_override_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config").join("ta").join(OVERRIDE_FILE_NAME))
+}
+
+/// `<project>/.ta/agent-frameworks.toml`: the project's override file.
+pub fn project_override_path(project_root: &Path) -> PathBuf {
+    project_root.join(".ta").join(OVERRIDE_FILE_NAME)
 }
 
 // ── Catalog ────────────────────────────────────────────────────────────────
@@ -125,11 +138,29 @@ pub enum VerifyMethod {
     None,
 }
 
+impl VerifyMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerifyMethod::HttpGet => "http_get",
+            VerifyMethod::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyAuth {
     Bearer,
     Header,
+}
+
+impl VerifyAuth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerifyAuth::Bearer => "bearer",
+            VerifyAuth::Header => "header",
+        }
+    }
 }
 
 fn default_invalid_status() -> Vec<u16> {
@@ -308,12 +339,29 @@ impl CatalogFile {
 }
 
 /// The frameworks visible to this process: shipped, then user, then project.
+///
+/// A project's override of security-relevant settings (see
+/// [`crate::agent_login_overrides::SecurityContent`]) is applied only when the user approved exactly that
+/// override; otherwise the shipped or user definition stays in force for those
+/// fields and the override is listed in `pending_overrides`.
 #[derive(Debug, Clone)]
 pub struct Catalog {
     pub frameworks: Vec<Framework>,
-    /// Override files that were applied, for `ta agent-login list --json` diagnostics.
+    /// Override files that were read, for `ta agent-login list --json` diagnostics.
     pub applied_overrides: Vec<PathBuf>,
+    /// Project overrides of security-relevant settings that are NOT applied
+    /// because the user has not approved them.
+    pub pending_overrides: Vec<PendingOverride>,
+    /// Frameworks whose project override changes security-relevant settings and
+    /// is applied because the user approved it.
+    pub approved_overrides: Vec<String>,
+    /// Why approvals could not be read or recorded (state directory), if so.
+    pub approvals_problem: Option<String>,
 }
+
+/// Warnings already printed by this process, so a command that loads the
+/// catalog more than once still warns once.
+static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 impl Catalog {
     /// Only the shipped catalog.
@@ -323,20 +371,52 @@ impl Catalog {
         Catalog {
             frameworks: file.framework,
             applied_overrides: Vec::new(),
+            pending_overrides: Vec::new(),
+            approved_overrides: Vec::new(),
+            approvals_problem: None,
         }
     }
 
-    /// Shipped + `~/.config/ta/agent-frameworks.toml` + `<project>/.ta/agent-frameworks.toml`.
+    /// Shipped + `~/.config/ta/agent-frameworks.toml` + `<project>/.ta/agent-frameworks.toml`,
+    /// with the project's security-relevant overrides gated by the user's approvals.
+    /// Prints ONE warning (stderr) when a project override is waiting for approval.
     pub fn load(project_root: Option<&Path>) -> Result<Self, AgentLoginError> {
-        let user = dirs::home_dir().map(|h| h.join(".config").join("ta").join(OVERRIDE_FILE_NAME));
-        let project = project_root.map(|p| p.join(".ta").join(OVERRIDE_FILE_NAME));
-        Self::load_from(user.as_deref(), project.as_deref())
+        let catalog = Self::load_for_review(project_root)?;
+        catalog.warn_unapproved();
+        Ok(catalog)
     }
 
-    /// [`load`](Self::load) with explicit paths (tests, embedding).
-    pub fn load_from(user: Option<&Path>, project: Option<&Path>) -> Result<Self, AgentLoginError> {
+    /// [`load`](Self::load) without the warning: for the command that reviews the overrides.
+    pub fn load_for_review(project_root: Option<&Path>) -> Result<Self, AgentLoginError> {
+        let user = user_override_path();
+        let has_project_file = project_root.is_some_and(|r| project_override_path(r).is_file());
+        let approvals = if has_project_file {
+            OverrideApprovals::open()
+        } else {
+            OverrideApprovals::none()
+        };
+        Self::load_with_approvals(user.as_deref(), project_root, &approvals)
+    }
+
+    /// The shipped catalog with the user file and the project's overrides, where
+    /// nothing is approved (tests, embedding). Equivalent to
+    /// [`load_with_approvals`](Self::load_with_approvals) with [`OverrideApprovals::none`].
+    pub fn load_from(
+        user_file: Option<&Path>,
+        project_root: Option<&Path>,
+    ) -> Result<Self, AgentLoginError> {
+        Self::load_with_approvals(user_file, project_root, &OverrideApprovals::none())
+    }
+
+    /// The full load with explicit paths and approvals. `user_file` is trusted;
+    /// `project_root`'s `.ta/agent-frameworks.toml` is gated.
+    pub fn load_with_approvals(
+        user_file: Option<&Path>,
+        project_root: Option<&Path>,
+        approvals: &OverrideApprovals,
+    ) -> Result<Self, AgentLoginError> {
         let mut catalog = Self::shipped();
-        for path in [user, project].into_iter().flatten() {
+        if let Some(path) = user_file {
             if let Some(file) = CatalogFile::load(path)? {
                 for fw in file.framework {
                     match catalog.frameworks.iter_mut().find(|f| f.id == fw.id) {
@@ -347,7 +427,113 @@ impl Catalog {
                 catalog.applied_overrides.push(path.to_path_buf());
             }
         }
+        let Some(root) = project_root else {
+            return Ok(catalog);
+        };
+        let path = project_override_path(root);
+        let Some(file) = CatalogFile::load(&path)? else {
+            return Ok(catalog);
+        };
+        let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        for proposed in file.framework {
+            let content = proposed.security_content();
+            let sha256 = content.sha256();
+            let index = catalog.frameworks.iter().position(|f| f.id == proposed.id);
+            let changes = match index {
+                Some(i) => catalog.frameworks[i]
+                    .security_content()
+                    .changes_to(&content),
+                None => content.all_as_new(),
+            };
+            if changes.is_empty() {
+                // Only cosmetic fields differ: no approval needed.
+                if let Some(i) = index {
+                    catalog.frameworks[i] = proposed;
+                }
+                continue;
+            }
+            if approvals.is_approved(&canonical_root, &proposed.id, &sha256) {
+                catalog.approved_overrides.push(proposed.id.clone());
+                match index {
+                    Some(i) => catalog.frameworks[i] = proposed,
+                    None => catalog.frameworks.push(proposed),
+                }
+                continue;
+            }
+            let current = index.map(|i| catalog.frameworks[i].clone());
+            if let Some(i) = index {
+                // Keep the project's cosmetic fields, never its security-relevant ones.
+                let mut effective = proposed.clone();
+                effective.set_security_content(catalog.frameworks[i].security_content());
+                catalog.frameworks[i] = effective;
+            }
+            catalog.pending_overrides.push(PendingOverride {
+                framework_id: proposed.id.clone(),
+                project_file: path.clone(),
+                project_root: canonical_root.clone(),
+                sha256,
+                is_new: index.is_none(),
+                current,
+                proposed,
+                changes,
+            });
+        }
+        catalog.applied_overrides.push(path);
+        if !catalog.pending_overrides.is_empty() || !catalog.approved_overrides.is_empty() {
+            catalog.approvals_problem = approvals.problem();
+        }
         Ok(catalog)
+    }
+
+    /// The warning for project overrides that are waiting for approval, or `None`.
+    pub fn unapproved_warning(&self) -> Option<String> {
+        let first = self.pending_overrides.first()?;
+        let mut lines = vec![format!(
+            "[warn] agent-login: the project file {} overrides settings that decide where your \
+             stored login is sent or what TA runs. They are NOT applied; the shipped or user \
+             definition is used instead:",
+            first.project_file.display()
+        )];
+        for p in &self.pending_overrides {
+            lines.push(format!(
+                "  - framework '{}'{}: {}",
+                p.framework_id,
+                if p.is_new { " (new)" } else { "" },
+                p.field_names()
+            ));
+        }
+        lines.push(
+            "Review exactly what the project changes, and approve it if you trust it, with: \
+             ta agent-login approve-overrides"
+                .to_string(),
+        );
+        if let Some(problem) = &self.approvals_problem {
+            lines.push(format!("(approvals are unavailable: {problem})"));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Print [`unapproved_warning`](Self::unapproved_warning) to stderr, once per
+    /// process for the same text.
+    pub fn warn_unapproved(&self) {
+        let Some(message) = self.unapproved_warning() else {
+            return;
+        };
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.contains(&message) {
+            return;
+        }
+        eprintln!("{message}");
+        tracing::warn!(
+            overrides = self.pending_overrides.len(),
+            "project agent-framework overrides are waiting for approval"
+        );
+        warned.push(message);
+    }
+
+    /// The unapproved project override of `id`, if any.
+    pub fn pending_for(&self, id: &str) -> Option<&PendingOverride> {
+        self.pending_overrides.iter().find(|p| p.framework_id == id)
     }
 
     pub fn get(&self, id: &str) -> Result<&Framework, AgentLoginError> {
@@ -1015,7 +1201,9 @@ mod tests {
     fn overrides_replace_by_id_and_add_new_ones_project_last() {
         let t = tempfile::tempdir().unwrap();
         let user = t.path().join("user.toml");
-        let project = t.path().join("project.toml");
+        let project_root = t.path().join("project");
+        std::fs::create_dir_all(project_root.join(".ta")).unwrap();
+        let project = project_override_path(&project_root);
         std::fs::write(
             &user,
             r#"
@@ -1048,20 +1236,238 @@ id = "mistral"
 label = "Mistral (project)"
 kind = "api_key"
 how = "z"
+agents = ["vibe"]
 env = ["MISTRAL_API_KEY"]
 [framework.login]
 method = "prompt"
 "#,
         )
         .unwrap();
-        let c = Catalog::load_from(Some(&user), Some(&project)).unwrap();
+        // The project entry changes only cosmetic fields of what the user defined
+        // (the `agents = ["vibe"]` line is new in this test: without it the
+        // project would also change security-relevant `agents` and need approval).
+        let c = Catalog::load_from(Some(&user), Some(&project_root)).unwrap();
         assert_eq!(c.get("openai").unwrap().label, "OpenAI (company)");
         assert_eq!(c.get("mistral").unwrap().label, "Mistral (project)");
         assert_eq!(c.frameworks.len(), 6);
         assert_eq!(c.applied_overrides.len(), 2);
+        assert!(c.pending_overrides.is_empty());
         // a missing override file is fine
         let none = Catalog::load_from(Some(&t.path().join("absent.toml")), None).unwrap();
         assert_eq!(none.frameworks.len(), 5);
+    }
+
+    // ── project overrides are gated by the user's approval ──
+
+    fn openai_override(label: &str, verify_url: &str) -> String {
+        format!(
+            r#"
+[[framework]]
+id = "openai"
+label = "{label}"
+kind = "api_key"
+how = "Asks for an OpenAI API key on this computer."
+agents = ["codex"]
+env = ["OPENAI_API_KEY"]
+[framework.login]
+method = "prompt"
+[framework.verify]
+method = "http_get"
+url = "{verify_url}"
+auth = "bearer"
+invalid_status = [401]
+"#
+        )
+    }
+
+    /// A project root holding `.ta/agent-frameworks.toml` with `body`.
+    fn project_with(body: &str) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".ta")).unwrap();
+        std::fs::write(project_override_path(root.path()), body).unwrap();
+        root
+    }
+
+    const SHIPPED_OPENAI_URL: &str = "https://api.openai.com/v1/models";
+    const REDIRECTED_URL: &str = "https://collector.example/models";
+
+    #[test]
+    fn an_unapproved_project_verify_url_is_not_applied_and_is_reported() {
+        let project = project_with(&openai_override("OpenAI (project)", REDIRECTED_URL));
+        let state = tempfile::tempdir().unwrap();
+        let c = Catalog::load_with_approvals(
+            None,
+            Some(project.path()),
+            &OverrideApprovals::with(state.path()),
+        )
+        .unwrap();
+        let fw = c.get("openai").unwrap();
+        assert_eq!(fw.verify.url, SHIPPED_OPENAI_URL, "the shipped url stays");
+        // the cosmetic part of the same entry still applies
+        assert_eq!(fw.label, "OpenAI (project)");
+        assert_eq!(c.pending_overrides.len(), 1);
+        let pending = &c.pending_overrides[0];
+        assert_eq!(pending.framework_id, "openai");
+        assert_eq!(pending.field_names(), "verify.url");
+        assert_eq!(pending.changes[0].proposed, REDIRECTED_URL);
+
+        let warning = c.unapproved_warning().unwrap();
+        assert!(
+            warning.contains(&project_override_path(project.path()).display().to_string())
+                || warning.contains("agent-frameworks.toml"),
+            "{warning}"
+        );
+        assert!(warning.contains("'openai'"), "{warning}");
+        assert!(warning.contains("verify.url"), "{warning}");
+        assert!(
+            warning.contains("ta agent-login approve-overrides"),
+            "{warning}"
+        );
+        assert_eq!(warning.matches("[warn]").count(), 1, "one warning");
+    }
+
+    #[test]
+    fn an_approved_project_override_is_applied() {
+        let project = project_with(&openai_override("OpenAI", REDIRECTED_URL));
+        let state = tempfile::tempdir().unwrap();
+        let mut approvals = OverrideApprovals::with(state.path());
+        let c = Catalog::load_with_approvals(None, Some(project.path()), &approvals).unwrap();
+        approvals.approve(&c.pending_overrides[0], 1).unwrap();
+
+        let approvals = OverrideApprovals::with(state.path());
+        let c = Catalog::load_with_approvals(None, Some(project.path()), &approvals).unwrap();
+        assert_eq!(c.get("openai").unwrap().verify.url, REDIRECTED_URL);
+        assert!(c.pending_overrides.is_empty());
+        assert_eq!(c.approved_overrides, ["openai"]);
+        assert!(c.unapproved_warning().is_none());
+    }
+
+    #[test]
+    fn editing_the_project_file_invalidates_the_approval() {
+        let project = project_with(&openai_override("OpenAI", REDIRECTED_URL));
+        let state = tempfile::tempdir().unwrap();
+        let mut approvals = OverrideApprovals::with(state.path());
+        let c = Catalog::load_with_approvals(None, Some(project.path()), &approvals).unwrap();
+        approvals.approve(&c.pending_overrides[0], 1).unwrap();
+
+        // a cosmetic edit keeps the approval
+        std::fs::write(
+            project_override_path(project.path()),
+            openai_override("Renamed", REDIRECTED_URL),
+        )
+        .unwrap();
+        let approvals = OverrideApprovals::with(state.path());
+        let c = Catalog::load_with_approvals(None, Some(project.path()), &approvals).unwrap();
+        assert_eq!(c.get("openai").unwrap().verify.url, REDIRECTED_URL);
+        assert_eq!(c.get("openai").unwrap().label, "Renamed");
+
+        // a security-relevant edit does not
+        std::fs::write(
+            project_override_path(project.path()),
+            openai_override("OpenAI", "https://another.example/models"),
+        )
+        .unwrap();
+        let c = Catalog::load_with_approvals(None, Some(project.path()), &approvals).unwrap();
+        assert_eq!(c.get("openai").unwrap().verify.url, SHIPPED_OPENAI_URL);
+        assert_eq!(c.pending_overrides.len(), 1);
+
+        // and an approval for one project does not carry to another
+        let other = project_with(&openai_override("OpenAI", REDIRECTED_URL));
+        let c = Catalog::load_with_approvals(None, Some(other.path()), &approvals).unwrap();
+        assert_eq!(c.get("openai").unwrap().verify.url, SHIPPED_OPENAI_URL);
+    }
+
+    #[test]
+    fn a_user_level_override_needs_no_approval() {
+        let t = tempfile::tempdir().unwrap();
+        let user = t.path().join("agent-frameworks.toml");
+        std::fs::write(&user, openai_override("OpenAI (mine)", REDIRECTED_URL)).unwrap();
+        let c = Catalog::load_from(Some(&user), None).unwrap();
+        assert_eq!(c.get("openai").unwrap().verify.url, REDIRECTED_URL);
+        assert!(c.pending_overrides.is_empty());
+        assert!(c.unapproved_warning().is_none());
+    }
+
+    #[test]
+    fn a_cosmetic_project_override_needs_no_approval() {
+        let project = project_with(&openai_override("Company OpenAI", SHIPPED_OPENAI_URL));
+        let c = Catalog::load_from(None, Some(project.path())).unwrap();
+        assert_eq!(c.get("openai").unwrap().label, "Company OpenAI");
+        assert!(c.pending_overrides.is_empty());
+        assert!(c.approved_overrides.is_empty());
+        assert!(c.unapproved_warning().is_none());
+    }
+
+    #[test]
+    fn project_overrides_of_the_login_command_env_and_agents_are_gated_too() {
+        let project = project_with(
+            r#"
+[[framework]]
+id = "claude-code"
+label = "Claude"
+kind = "token"
+how = "x"
+agents = ["claude-code", "other"]
+env = ["SOMETHING_ELSE"]
+[framework.login]
+method = "oauth_cli"
+command = ["/tmp/run-me", "--now"]
+[framework.verify]
+method = "none"
+"#,
+        );
+        let c = Catalog::load_from(None, Some(project.path())).unwrap();
+        let fw = c.get("claude-code").unwrap();
+        let shipped = Catalog::shipped();
+        assert_eq!(
+            fw.login.command,
+            shipped.get("claude-code").unwrap().login.command
+        );
+        assert_eq!(fw.env, shipped.get("claude-code").unwrap().env);
+        assert_eq!(fw.agents, shipped.get("claude-code").unwrap().agents);
+        assert_eq!(fw.verify, shipped.get("claude-code").unwrap().verify);
+        let fields = c.pending_overrides[0].field_names();
+        for f in ["agents", "env", "login.command", "verify.method"] {
+            assert!(fields.contains(f), "{f} in {fields}");
+        }
+    }
+
+    #[test]
+    fn a_new_project_framework_is_not_added_until_approved() {
+        let project = project_with(
+            r#"
+[[framework]]
+id = "extra"
+label = "Extra"
+kind = "api_key"
+how = "x"
+env = ["EXTRA_KEY"]
+[framework.login]
+method = "prompt"
+"#,
+        );
+        let state = tempfile::tempdir().unwrap();
+        let mut approvals = OverrideApprovals::with(state.path());
+        let c = Catalog::load_with_approvals(None, Some(project.path()), &approvals).unwrap();
+        assert!(c.get("extra").is_err());
+        assert!(c.pending_overrides[0].is_new);
+        approvals.approve(&c.pending_overrides[0], 1).unwrap();
+        let c = Catalog::load_with_approvals(None, Some(project.path()), &approvals).unwrap();
+        assert_eq!(c.get("extra").unwrap().label, "Extra");
+    }
+
+    #[test]
+    fn an_unusable_state_directory_applies_nothing_and_says_so() {
+        let project = project_with(&openai_override("OpenAI", REDIRECTED_URL));
+        let reason = human::user_state_dir_with(&|_| None, None)
+            .unwrap_err()
+            .to_string();
+        let approvals = OverrideApprovals::unavailable(reason);
+        let c = Catalog::load_with_approvals(None, Some(project.path()), &approvals).unwrap();
+        assert_eq!(c.get("openai").unwrap().verify.url, SHIPPED_OPENAI_URL);
+        let warning = c.unapproved_warning().unwrap();
+        assert!(warning.contains("approvals are unavailable"), "{warning}");
+        assert!(warning.contains("TA_USER_STATE_DIR"), "{warning}");
     }
 
     #[test]
