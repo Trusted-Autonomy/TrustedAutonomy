@@ -6854,6 +6854,28 @@ impl Drop for ApplyRollbackGuard {
     }
 }
 
+/// Resolve where a queued advisor patch may be written, reusing the shared
+/// write-path validator (`path_safety::resolve_for_write`) that the queueing
+/// side uses. `patch.path` comes from a file on disk, so it is untrusted:
+/// parent traversal, absolute paths and `.ta/` / `.git/` targets are refused.
+/// The error names the patch file and the offending path.
+fn resolve_advisor_patch_target(
+    target_dir: &Path,
+    patch_file: &Path,
+    rel_path: &str,
+) -> Result<std::path::PathBuf, String> {
+    ta_workspace::path_safety::resolve_for_write(target_dir, rel_path).map_err(|issue| {
+        format!(
+            "refusing to replay advisor patch {} (path '{}'): {}. Advisor patches may only \
+             target project-relative files outside .git/ and .ta/. The patch was left in place; \
+             inspect it and delete it if it is not yours.",
+            patch_file.display(),
+            rel_path,
+            issue.describe()
+        )
+    })
+}
+
 /// Replay queued advisor patches (`.ta/advisor-patches/*.patch`) against
 /// `target_dir` (v0.17.0.12.7).
 ///
@@ -6905,7 +6927,18 @@ fn replay_advisor_patches(target_dir: &Path, config: &GatewayConfig, goal_run_id
             }
         };
 
-        let target_file = target_dir.join(&patch.path);
+        let target_file = match resolve_advisor_patch_target(target_dir, &patch_path, &patch.path) {
+            Ok(p) => p,
+            Err(msg) => {
+                tracing::error!(
+                    patch_file = %patch_path.display(),
+                    patch_path = %patch.path,
+                    "{msg}"
+                );
+                eprintln!("[apply] {msg}");
+                continue;
+            }
+        };
         let current_content = std::fs::read(&target_file).unwrap_or_default();
         let old_content = patch.old_content();
         let new_content = patch.new_content();
@@ -16453,6 +16486,83 @@ fn run() {
         assert!(
             !patches_dir.exists() || std::fs::read_dir(&patches_dir).unwrap().count() == 0,
             "patch file should be deleted after successful replay"
+        );
+    }
+
+    /// A queued patch whose `path` leaves the project (parent traversal or
+    /// absolute) or targets `.ta/` / `.git/` must be refused: nothing is
+    /// written and the patch file stays queued for a human to inspect.
+    #[test]
+    fn replay_advisor_patches_refuses_targets_outside_the_project() {
+        use base64::Engine as _;
+        let outer = TempDir::new().unwrap();
+        let project_dir = outer.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let elsewhere = outer.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let absolute_target = elsewhere.join("abs.txt");
+
+        let patches_dir = ta_workspace::advisor_patch::patches_dir(&project_dir);
+        std::fs::create_dir_all(&patches_dir).unwrap();
+        let bad_paths = [
+            "../escape.txt".to_string(),
+            absolute_target.to_string_lossy().into_owned(),
+            ".git/hooks/pre-commit".to_string(),
+            ".ta/config.toml".to_string(),
+        ];
+        for (i, path) in bad_paths.iter().enumerate() {
+            let patch = ta_workspace::AdvisorPatch {
+                path: path.clone(),
+                old_content_b64: String::new(),
+                new_content_b64: base64::engine::general_purpose::STANDARD.encode(b"forged\n"),
+                description: format!("forged {i}"),
+                queued_at: i as u64,
+            };
+            std::fs::write(
+                patches_dir.join(format!("{i}-forged.patch")),
+                serde_json::to_string(&patch).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let config = GatewayConfig::for_project(&project_dir);
+        replay_advisor_patches(&project_dir, &config, uuid::Uuid::new_v4());
+
+        assert!(
+            !outer.path().join("escape.txt").exists(),
+            "parent-traversal patch must not write outside the project"
+        );
+        assert!(
+            !absolute_target.exists(),
+            "absolute-path patch must not write outside the project"
+        );
+        assert!(
+            !project_dir.join(".git").exists(),
+            ".git must not be created"
+        );
+        assert!(
+            !project_dir.join(".ta/config.toml").exists(),
+            ".ta target must not be written"
+        );
+        assert_eq!(
+            std::fs::read_dir(&patches_dir).unwrap().count(),
+            bad_paths.len(),
+            "refused patches stay queued for inspection"
+        );
+    }
+
+    #[test]
+    fn advisor_patch_target_error_names_patch_file_and_path() {
+        let project = TempDir::new().unwrap();
+        let patch_file = project.path().join(".ta/advisor-patches/1-x.patch");
+        let err =
+            resolve_advisor_patch_target(project.path(), &patch_file, "../escape.txt").unwrap_err();
+        assert!(err.contains("1-x.patch"), "{err}");
+        assert!(err.contains("../escape.txt"), "{err}");
+        assert!(err.contains("delete"), "says what to do: {err}");
+        assert!(
+            resolve_advisor_patch_target(project.path(), &patch_file, "PLAN.md").is_ok(),
+            "ordinary project files stay allowed"
         );
     }
 
