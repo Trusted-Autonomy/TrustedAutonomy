@@ -1037,6 +1037,27 @@ mod tests {
         assert_ne!(one, sample_activity(&roots));
     }
 
+    /// Whether `pid` is a live process. A zombie (killed, but not yet reaped because
+    /// its parent, e.g. PID 1 in a container, does not wait) is dead: on Linux it
+    /// still answers `kill(pid, 0)`, so the `/proc` state letter decides.
+    #[cfg(unix)]
+    fn process_is_running(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // `pid (comm) S ...`: comm may contain spaces or parentheses, so the
+            // state is the first letter after the LAST `)`.
+            Ok(stat) => !matches!(
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim_start().chars().next()),
+                Some('Z' | 'X')
+            ),
+            Err(_) => true,
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn timeout_kills_background_children_too() {
@@ -1050,11 +1071,12 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // Give the kernel a moment to reap, then the pid must be gone.
+        // Give the kernel a moment to deliver the kill, then the process must be gone.
         std::thread::sleep(Duration::from_millis(200));
-        // SAFETY: signal 0 only probes for existence.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(!alive, "background child {pid} survived the timeout");
+        assert!(
+            !process_is_running(pid),
+            "background child {pid} survived the timeout"
+        );
     }
 
     #[test]
