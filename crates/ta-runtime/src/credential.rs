@@ -12,10 +12,13 @@
 //   - VM: secure channel post-boot (e.g., virtio-vsock or MMIO region)
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 
 /// A scoped, short-lived credential to be injected into an agent runtime.
-#[derive(Clone, Serialize, Deserialize)]
+///
+/// Deliberately has no `Serialize`/`Deserialize` impls: `value` is a raw
+/// secret, and nothing may write it into JSON, config or a plugin message.
+/// It reaches an agent only through `apply_credentials_to_env`.
+#[derive(Clone)]
 pub struct ScopedCredential {
     /// Human-readable name (e.g., "ANTHROPIC_API_KEY", "GITHUB_TOKEN").
     pub name: String,
@@ -38,7 +41,6 @@ pub struct ScopedCredential {
     /// (unchanged, reduced-security env-injection behavior) so declaring a
     /// connector doesn't silently change any existing credential's
     /// delivery path.
-    #[serde(default)]
     pub broker_mediated: bool,
 
     /// The `SessionToken.token_id` (as a string) minted for this
@@ -46,7 +48,6 @@ pub struct ScopedCredential {
     /// the only credential-shaped value the agent ever receives for a
     /// broker-mediated connector — an opaque, independently-verifiable
     /// reference, never `value` itself.
-    #[serde(default)]
     pub session_token_id: Option<String>,
 
     /// The moment `session_token_id` stops being cryptographically valid
@@ -58,7 +59,6 @@ pub struct ScopedCredential {
     /// `min(parent_remaining_ttl, ...)` without decoding the token, via the
     /// `TA_SESSION_TOKEN_<name>_EXPIRES_AT` sibling env var
     /// `apply_credentials_to_env` injects when this is `Some`.
-    #[serde(default)]
     pub session_token_expires_at: Option<DateTime<Utc>>,
 }
 
@@ -178,5 +178,35 @@ mod tests {
         // Everything else stays visible for diagnostics.
         assert!(shown.contains("GITHUB_TOKEN"));
         assert!(shown.contains("11111111-1111-1111-1111-111111111111"));
+    }
+
+    /// The credential has no serde impls at all, so no JSON/TOML/log path can
+    /// ever emit `value`. Inherent associated consts win over trait ones only
+    /// when the bound holds, which makes this a compile-time probe.
+    #[test]
+    fn credential_cannot_be_serialized_or_deserialized() {
+        use std::marker::PhantomData;
+        trait Fallback {
+            const SERIALIZE: bool = false;
+            const DESERIALIZE: bool = false;
+        }
+        impl<T> Fallback for T {}
+        struct Probe<T>(PhantomData<T>);
+        #[allow(dead_code)]
+        impl<T: serde::Serialize> Probe<T> {
+            const SERIALIZE: bool = true;
+        }
+        #[allow(dead_code)]
+        impl<T: serde::de::DeserializeOwned> Probe<T> {
+            const DESERIALIZE: bool = true;
+        }
+        assert!(
+            !Probe::<ScopedCredential>::SERIALIZE,
+            "ScopedCredential must not implement Serialize: it would write the secret value"
+        );
+        assert!(
+            !Probe::<ScopedCredential>::DESERIALIZE,
+            "ScopedCredential must not implement Deserialize"
+        );
     }
 }
