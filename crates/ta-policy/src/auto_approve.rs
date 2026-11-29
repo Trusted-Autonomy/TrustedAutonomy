@@ -267,7 +267,7 @@ pub fn should_auto_approve_draft(draft: &DraftInfo, doc: &PolicyDocument) -> Aut
     if let Some(refusal) = origin_refusal(draft) {
         return refusal;
     }
-    let config = resolve_agent_config(doc, &draft.agent_id);
+    let config = effective_draft_config(doc, &draft.agent_id);
 
     let mut reasons = Vec::new();
 
@@ -394,7 +394,7 @@ pub fn should_auto_approve_draft(draft: &DraftInfo, doc: &PolicyDocument) -> Aut
 ///
 /// If the agent has a per-agent override, tighten the project config
 /// with it (most restrictive wins).
-fn resolve_agent_config<'a>(
+pub fn effective_draft_config<'a>(
     doc: &'a PolicyDocument,
     agent_id: &str,
 ) -> std::borrow::Cow<'a, AutoApproveDraftConfig> {
@@ -466,8 +466,23 @@ fn merge_conditions(
         // Tighten: if either requires, require.
         require_tests_pass: base.require_tests_pass || overlay.require_tests_pass,
         require_clean_clippy: base.require_clean_clippy || overlay.require_clean_clippy,
-        test_command: overlay.test_command.clone(),
-        lint_command: overlay.lint_command.clone(),
+        // A per-agent block that leaves a command out deserializes to the built-in
+        // default; that must not replace the project's own command. Only a command
+        // the override actually sets (anything but the default) wins.
+        test_command: if overlay.test_command
+            == crate::document::AutoApproveConditions::default().test_command
+        {
+            base.test_command.clone()
+        } else {
+            overlay.test_command.clone()
+        },
+        lint_command: if overlay.lint_command
+            == crate::document::AutoApproveConditions::default().lint_command
+        {
+            base.lint_command.clone()
+        } else {
+            overlay.lint_command.clone()
+        },
         // Intersection of allowed phases (more restrictive). An empty list means
         // "any phase", so two lists that share nothing must not collapse to empty:
         // they keep a placeholder no real phase equals, so every draft is refused.
@@ -838,5 +853,46 @@ mod tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn agent_override_keeps_project_custom_verification_commands() {
+        let mut doc = make_doc(true);
+        let project = &mut doc.defaults.auto_approve.drafts.conditions;
+        project.require_tests_pass = true;
+        project.require_clean_clippy = true;
+        project.test_command = "make check".to_string();
+        project.lint_command = "make lint".to_string();
+        // The override says nothing about the commands (serde fills the defaults).
+        doc.agents.insert(
+            "narrow-agent".to_string(),
+            agent_override_with(AutoApproveConditions {
+                max_files: Some(3),
+                ..Default::default()
+            }),
+        );
+        let cfg = effective_draft_config(&doc, "narrow-agent");
+        assert_eq!(cfg.conditions.test_command, "make check");
+        assert_eq!(cfg.conditions.lint_command, "make lint");
+        assert!(cfg.conditions.require_tests_pass);
+        assert_eq!(cfg.conditions.max_files, Some(3));
+    }
+
+    #[test]
+    fn agent_override_that_sets_a_command_wins_for_that_command_only() {
+        let mut doc = make_doc(true);
+        let project = &mut doc.defaults.auto_approve.drafts.conditions;
+        project.test_command = "make check".to_string();
+        project.lint_command = "make lint".to_string();
+        doc.agents.insert(
+            "narrow-agent".to_string(),
+            agent_override_with(AutoApproveConditions {
+                test_command: "make agent-check".to_string(),
+                ..Default::default()
+            }),
+        );
+        let cfg = effective_draft_config(&doc, "narrow-agent");
+        assert_eq!(cfg.conditions.test_command, "make agent-check");
+        assert_eq!(cfg.conditions.lint_command, "make lint");
     }
 }
