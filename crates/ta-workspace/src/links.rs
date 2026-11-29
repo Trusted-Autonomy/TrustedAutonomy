@@ -78,7 +78,9 @@ pub struct Link {
     /// Relative or absolute path to the linked project's root directory.
     #[serde(default)]
     pub path: Option<String>,
-    /// GitHub remote: `"github:org/repo"` string. Fetched and cached.
+    /// Remote repository: `"github:org/repo"`, a git/svn URL, a Perforce depot path
+    /// (`"//depot/proj"`), optionally prefixed `git:`/`svn:`/`p4:`. Its manifest is
+    /// fetched through the project's VCS adapter and cached.
     #[serde(default)]
     pub repo: Option<String>,
     /// How this project relates to the linked project.

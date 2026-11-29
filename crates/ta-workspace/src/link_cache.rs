@@ -1,106 +1,53 @@
-// link_cache.rs — Remote manifest caching for cross-project TA links (v0.16.1.5).
+// link_cache.rs — Cache for the manifests of cross-project TA links.
 //
-// Fetches `.ta/project-manifest.md` from GitHub repos via the raw content API.
-// Cache directory: `.ta/link-cache/<name>.md`
-// TTL: 24 hours. Stale entries are refreshed on `ta link refresh`.
+// Cache directory: `.ta/link-cache/<name>.md`, written by `ta link add` /
+// `ta link refresh`. The manifest is normally fetched through the project's own
+// VCS adapter (see `ta-submit`'s `SourceAdapter::fetch_remote_file`), which this
+// crate cannot depend on; the orchestration lives in the CLI. What stays here is
+// the cache itself and the GitHub raw-content fallback for projects with no VCS
+// configured.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tracing::{debug, warn};
 
-const CACHE_TTL_SECS: u64 = 24 * 3600;
+/// Path of a linked project's manifest inside its repository.
+pub const MANIFEST_PATH: &str = ".ta/project-manifest.md";
 
 /// Fetches the manifest at `url`, sending `Authorization: Bearer <token>` only
 /// when a token is given. Returns the response body, or `None` on any failure.
 /// Injectable so tests never touch the network.
 pub type ManifestFetcher<'a> = &'a dyn Fn(&str, Option<&str>) -> Option<String>;
 
-/// Ensure a cached manifest exists and is not stale.
+/// Write `content` as the cached manifest for link `name`, creating the cache
+/// directory. Returns the cache file's path.
+pub fn store(name: &str, link_cache_dir: &Path, content: &str) -> std::io::Result<PathBuf> {
+    let path = link_cache_dir.join(format!("{}.md", crate::links::sanitize_name(name)));
+    std::fs::create_dir_all(link_cache_dir)?;
+    std::fs::write(&path, content)?;
+    debug!(name, path = %path.display(), "cached remote manifest");
+    Ok(path)
+}
+
+/// Fetch a GitHub repository's manifest from raw.githubusercontent.com.
 ///
-/// If the cache is missing or older than 24h, attempts to fetch from GitHub.
-/// `token` is sent to GitHub only when the caller has decided the user's token
-/// may be used for this repo (see `ta link refresh`); `None` fetches without
-/// credentials, which still works for public repos.
-/// Returns the manifest content (from cache or freshly fetched).
-/// Returns `None` on any error — callers must degrade gracefully.
-pub fn get_or_refresh(
-    name: &str,
-    repo: &str,
-    link_cache_dir: &Path,
-    token: Option<&str>,
-) -> Option<String> {
-    let cache_path = link_cache_dir.join(format!("{}.md", crate::links::sanitize_name(name)));
-
-    // Check if we have a fresh cached copy.
-    if cache_path.exists() {
-        if let Ok(meta) = std::fs::metadata(&cache_path) {
-            if let Ok(modified) = meta.modified() {
-                let age = std::time::SystemTime::now()
-                    .duration_since(modified)
-                    .unwrap_or_default();
-                if age.as_secs() < CACHE_TTL_SECS {
-                    debug!(name, "using cached manifest (within TTL)");
-                    return std::fs::read_to_string(&cache_path).ok();
-                }
-            }
-        }
-        debug!(name, "cached manifest is stale — refreshing");
-    }
-
-    // Fetch from GitHub.
-    fetch_and_cache(name, repo, &cache_path, token, &http_fetch)
+/// This is the fallback for projects with no VCS adapter: it is GitHub-only.
+/// `token` is sent only when the caller has decided the user's token may be
+/// used for this repo (see `ta link refresh`); `None` fetches without
+/// credentials, which still works for public repos. `None` for a `repo` that is
+/// not a GitHub slug, or on any fetch failure.
+pub fn fetch_github_raw(repo: &str, token: Option<&str>) -> Option<String> {
+    fetch_github_raw_with(repo, token, &http_fetch)
 }
 
-/// Force-refresh a cached manifest from GitHub, regardless of TTL.
-/// `token`: see [`get_or_refresh`].
-pub fn force_refresh(
-    name: &str,
+/// [`fetch_github_raw`] with an injected fetcher.
+pub fn fetch_github_raw_with(
     repo: &str,
-    link_cache_dir: &Path,
-    token: Option<&str>,
-) -> Option<String> {
-    force_refresh_with(name, repo, link_cache_dir, token, &http_fetch)
-}
-
-/// [`force_refresh`] with an injected fetcher.
-pub fn force_refresh_with(
-    name: &str,
-    repo: &str,
-    link_cache_dir: &Path,
-    token: Option<&str>,
-    fetch: ManifestFetcher<'_>,
-) -> Option<String> {
-    let cache_path = link_cache_dir.join(format!("{}.md", crate::links::sanitize_name(name)));
-    fetch_and_cache(name, repo, &cache_path, token, fetch)
-}
-
-/// Fetch the manifest and write it to the cache file.
-fn fetch_and_cache(
-    name: &str,
-    repo: &str,
-    cache_path: &Path,
     token: Option<&str>,
     fetch: ManifestFetcher<'_>,
 ) -> Option<String> {
     let raw_url = github_raw_url(repo)?;
-
-    let content = fetch(&raw_url, token)?;
-
-    // Write to cache.
-    if let Some(parent) = cache_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            warn!(path = %parent.display(), err = %e, "failed to create link-cache dir");
-            return None;
-        }
-    }
-
-    if let Err(e) = std::fs::write(cache_path, &content) {
-        warn!(path = %cache_path.display(), err = %e, "failed to write cached manifest");
-    } else {
-        debug!(name, path = %cache_path.display(), "cached remote manifest");
-    }
-
-    Some(content)
+    fetch(&raw_url, token)
 }
 
 /// The real fetcher: a blocking GET against raw.githubusercontent.com.
@@ -142,17 +89,18 @@ fn http_fetch(raw_url: &str, token: Option<&str>) -> Option<String> {
     }
 }
 
-/// Normalize a GitHub link target (`github:org/repo`, `github.com/org/repo`,
-/// `https://github.com/org/repo`, or bare `org/repo`) to a lowercase
-/// `org/repo` slug. `None` unless it is exactly two segments of letters,
-/// digits, `-`, `_` or `.` (and neither segment is `.` or `..`), so a
-/// links.toml entry cannot steer the request to another path on the host.
+/// Normalize a GitHub link target (`github:org/repo`, `github.com/org/repo` or
+/// `https://github.com/org/repo[.git]`) to a lowercase `org/repo` slug. A bare
+/// `org/repo` is not GitHub: it names a repository on the project's own VCS
+/// host. `None` unless it is exactly two segments of letters, digits, `-`, `_`
+/// or `.` (and neither segment is `.`, `..` or empty), so a links.toml entry
+/// cannot steer the request to another path on the host.
 pub fn repo_slug(repo: &str) -> Option<String> {
     let slug = repo
         .strip_prefix("github:")
         .or_else(|| repo.strip_prefix("github.com/"))
-        .or_else(|| repo.strip_prefix("https://github.com/"))
-        .unwrap_or(repo);
+        .or_else(|| repo.strip_prefix("https://github.com/"))?;
+    let slug = slug.strip_suffix(".git").unwrap_or(slug);
 
     let mut parts = slug.split('/');
     let (owner, name) = (parts.next()?, parts.next()?);
@@ -180,8 +128,7 @@ fn github_raw_url(repo: &str) -> Option<String> {
     };
 
     Some(format!(
-        "https://raw.githubusercontent.com/{}/HEAD/.ta/project-manifest.md",
-        slug
+        "https://raw.githubusercontent.com/{slug}/HEAD/{MANIFEST_PATH}"
     ))
 }
 
@@ -241,18 +188,24 @@ mod tests {
         );
         assert_eq!(github_raw_url("not-a-valid-repo"), None);
         assert_eq!(github_raw_url("github:invalid"), None);
+        // A bare slug names the project's own host, never GitHub.
+        assert_eq!(github_raw_url("org/repo"), None);
     }
 
     #[test]
-    fn repo_slug_normalizes_supported_spellings() {
+    fn repo_slug_normalizes_github_spellings_only() {
         for s in [
             "github:Org/Repo",
             "github.com/org/repo",
             "https://github.com/ORG/repo",
-            "org/repo",
+            "https://github.com/org/repo.git",
+            "github:org/repo.git",
         ] {
             assert_eq!(repo_slug(s).as_deref(), Some("org/repo"), "{s}");
         }
+        // Previously a bare `org/repo` meant GitHub; it now means "on the
+        // project's own VCS host", so it is not a GitHub slug.
+        assert_eq!(repo_slug("org/repo"), None);
         assert_eq!(repo_slug("github:invalid"), None);
         assert_eq!(repo_slug("github:/repo"), None);
         for bad in [
@@ -260,14 +213,14 @@ mod tests {
             "github:org/repo/extra",
             "github:org/repo?x=1",
             "github:org/re po",
+            "github:org/.git",
         ] {
             assert_eq!(repo_slug(bad), None, "{bad}");
         }
     }
 
     #[test]
-    fn force_refresh_with_passes_only_the_given_token_to_the_fetcher() {
-        let dir = tempfile::tempdir().unwrap();
+    fn raw_fetch_passes_only_the_given_token_to_the_fetcher() {
         let seen: std::cell::RefCell<Vec<(String, Option<String>)>> = Default::default();
         let fetch = |url: &str, token: Option<&str>| {
             seen.borrow_mut()
@@ -275,9 +228,9 @@ mod tests {
             Some("# manifest\n".to_string())
         };
 
-        let got = force_refresh_with("p", "github:org/repo", dir.path(), None, &fetch);
+        let got = fetch_github_raw_with("github:org/repo", None, &fetch);
         assert_eq!(got.as_deref(), Some("# manifest\n"));
-        let got = force_refresh_with("p", "github:org/repo", dir.path(), Some("tok"), &fetch);
+        let got = fetch_github_raw_with("github:org/repo", Some("tok"), &fetch);
         assert!(got.is_some());
 
         let seen = seen.borrow();
@@ -290,38 +243,39 @@ mod tests {
             )
         );
         assert_eq!(seen[1].1.as_deref(), Some("tok"));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("p.md")).unwrap(),
-            "# manifest\n"
-        );
     }
 
     #[test]
-    fn force_refresh_with_does_not_fetch_for_an_invalid_repo() {
-        let dir = tempfile::tempdir().unwrap();
+    fn raw_fetch_does_not_fetch_for_a_non_github_repo() {
         let fetch = |_: &str, _: Option<&str>| -> Option<String> {
-            panic!("fetcher must not be called for an invalid repo")
+            panic!("fetcher must not be called for a repo that is not a GitHub slug")
         };
-        assert!(force_refresh_with("p", "nonsense", dir.path(), Some("tok"), &fetch).is_none());
+        for repo in [
+            "nonsense",
+            "org/repo",
+            "https://git.example.com/org/repo.git",
+        ] {
+            assert!(fetch_github_raw_with(repo, Some("tok"), &fetch).is_none());
+        }
     }
 
     #[test]
-    fn remote_cache_refreshes_after_ttl() {
+    fn store_writes_the_sanitized_cache_file() {
         let dir = tempfile::tempdir().unwrap();
-        let cache_path = dir.path().join("test-repo.md");
+        let nested = dir.path().join("ta/link-cache");
+        let path = store("p", &nested, "# manifest\n").unwrap();
+        assert_eq!(path, nested.join("p.md"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# manifest\n");
+        let path = store("a/../b", &nested, "x").unwrap();
+        assert_eq!(path.parent().unwrap(), nested);
+        assert!(path.starts_with(&nested));
+    }
 
-        // Write a stale cache file (backdated by setting modification time via content alone
-        // — we just verify the logic path, not live HTTP).
-        std::fs::write(&cache_path, "old content").unwrap();
-
-        // With a 0-second TTL simulation: the cached file was just written, so it's fresh.
-        // Real stale behavior requires OS mtime manipulation; we test logic via TTL check.
-        let meta = std::fs::metadata(&cache_path).unwrap();
-        let modified = meta.modified().unwrap();
-        let age = std::time::SystemTime::now()
-            .duration_since(modified)
-            .unwrap_or_default();
-        // Just written — should be within TTL.
-        assert!(age.as_secs() < CACHE_TTL_SECS);
+    #[test]
+    fn store_reports_an_unwritable_cache_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        assert!(store("p", &blocker.join("cache"), "x").is_err());
     }
 }

@@ -15784,27 +15784,46 @@ From now on, every `ta run` in `cinepipe-ui` injects cinepipe-core's manifest in
 
 ### Cross-machine links (example: PRagma + game engine)
 
-For projects on a different machine or in a separate GitHub repository, use the `repo` field:
+For a project in another repository, use the `repo` field. `ta link add` takes any of these forms:
 
 ```bash
 ta link add github:myorg/pragma --relationship dependency \
   --description "Procedural graphics framework used by the renderer"
+ta link add https://git.example.com/team/pragma.git          # a git URL (https or ssh)
+ta link add git@git.example.com:team/pragma.git              # scp-style ssh
+ta link add git:team/pragma                                  # owner/repo on this project's own git host
+ta link add svn:https://svn.example.com/repos/pragma/trunk   # Subversion (https or svn+ssh)
+ta link add p4://depot/pragma                                # Perforce depot path
 ```
 
-TA fetches `.ta/project-manifest.md` from the GitHub repository's default branch and caches it in `.ta/link-cache/pragma.md`. The cache is refreshed automatically when it's more than 24 hours old, or manually with:
+A bare `team/pragma` is a relative local path, not a repository; add the `git:` prefix (or write the full URL) to name a repository. In `.ta/links.toml` the same strings go in `repo = "..."`. Entries are validated: TA refuses `file://` and `git://`, plain `http://`, URLs with embedded credentials, whitespace, a leading `-`, and `..` path segments, and says why.
+
+**TA reads the manifest through your project's own VCS**, with your own credentials, never a token it collects itself. It fetches `.ta/project-manifest.md` from the remote's default branch and caches it in `.ta/link-cache/pragma.md`; re-fetch it with:
 
 ```bash
 ta link refresh pragma
 ta link refresh         # refresh all remote links
 ```
 
-Private repositories need `GITHUB_TOKEN` in your environment or `gh auth login`. Public repositories work without authentication.
+| Project VCS (`[submit] adapter`) | How the file is read | Credentials |
+|---|---|---|
+| `git` | shallow, blob-less clone into a temporary directory (only the one file is downloaded; no checkout, no hooks, no LFS) | your git credential helper or ssh agent; prompts are disabled, so a failure tells you to check `git ls-remote <url>` |
+| `svn` | `svn cat <url>/.ta/project-manifest.md` | Subversion's cached login (run `svn ls <url>` once to authenticate) |
+| `perforce` | `p4 print -q //depot/path/.ta/project-manifest.md` on the server `P4PORT`/`P4CONFIG` select | your Perforce ticket (`p4 login`) |
+| a VCS plugin | the plugin's `fetch_remote_file` method, if its handshake lists the `fetch_remote_file` capability | whatever the plugin uses |
 
-`.ta/links.toml` comes with the project, so a project you just cloned decides which repositories these commands contact. TA therefore does not send your GitHub token to a repository until you approve it:
+A plugin that does not declare `fetch_remote_file` cannot be used for remote links: TA says so and suggests linking a local checkout instead. Plugin authors: the method receives `project_root`, `remote` (the `links.toml` string, after TA's generic checks: no `file://`, no embedded password, no whitespace or leading `-`), `rel_path`, `timeout_secs` and `max_bytes`, and returns `{"found": true, "content": "..."}` or `{"found": false}`. The plugin must not prompt, run hooks from the remote, or return more than `max_bytes`.
 
-- In a terminal, `ta link add` / `ta link refresh` list the repositories they are about to contact with your token and ask once. Your answer is remembered per repository in `trusted-links.txt` in your per-user state directory (`~/.config/ta/human/`, or `$TA_USER_STATE_DIR`); edit or delete that file to withdraw approval.
-- `--yes` (`-y`) approves the repositories in that run only and does not remember them. Use it in scripts.
-- Without a terminal and without `--yes`, TA fetches without your token and prints why. Public repositories still work; private ones report "could not fetch".
+**No VCS configured?** `ta link` then explains what to do. Run `ta setup vcs` (it detects git, Subversion, Perforce or an installed VCS plugin and writes `[submit] adapter` to `.ta/workflow.toml`), or name one yourself with `ta setup vcs --vcs git`, or set `adapter = "git"` under `[submit]` in `.ta/workflow.toml`. Only a `github:owner/repo` entry still works without one (and in a git project when git cannot reach github.com): TA then reads it from GitHub's raw content API, which works for public repositories, and for private ones with `GITHUB_TOKEN` or `gh auth login` after you approve (below). Subversion, Perforce and plugin projects do not use GitHub's API; link those repositories through their own VCS.
+
+`.ta/links.toml` comes with the project, so a project you just cloned decides which hosts these commands contact. TA therefore asks before using your credentials:
+
+- In a terminal, `ta link add` / `ta link refresh` list the hosts they are about to read from with your VCS credentials and ask once. A GitHub token is a separate question, asked per repository, and only when the raw-content fallback is actually used. Answers are remembered in `trusted-links.txt` in your per-user state directory (`~/.config/ta/human/`, or `$TA_USER_STATE_DIR`) as `host:<name>` and `owner/repo` lines; edit or delete that file to withdraw approval.
+- `--yes` (`-y`) approves in that run only and does not remember it. Use it in scripts.
+- Without a terminal and without `--yes`, TA does not contact unapproved hosts and prints why; a `github:` entry can still be read anonymously from GitHub's raw content API.
+- A repository whose host is reachable but has no manifest is reported as such (run `ta manifest init` there and commit it); it is not retried elsewhere.
+
+Remote manifests are read when you run `ta link add` or `ta link refresh`; nothing refreshes the cache in the background, so run `ta link refresh` when the other project's manifest changes.
 
 ### Manifest format
 
