@@ -31,15 +31,16 @@ use crate::adapter::{
     SourceAdapter, SubmitError, SyncResult,
 };
 use crate::config::SubmitConfig;
+use crate::remote_fetch::{RemoteFetchLimits, RemoteFileFetch};
 use crate::vcs_plugin_manifest::VcsPluginManifest;
 use crate::vcs_plugin_protocol::{
     ChangedPathsSinceParams, ChangedPathsSinceResult, CheckReviewParams, CheckReviewResult,
     CommitParams, CommitResult as PluginCommitResult, DetectParams, DetectResult, DiffSinceParams,
-    DiffSinceResult, ExcludePatternsResult, HandshakeParams, HandshakeResult, IsPathIgnoredParams,
-    IsPathIgnoredResult, MergeReviewParams, MergeReviewResult, OpenReviewParams, OpenReviewResult,
-    PrepareParams, ProtectedTargetsResult, PushParams, PushResult as PluginPushResult,
-    RestoreStateParams, SaveStateResult, SyncUpstreamResult, VcsPluginRequest, VcsPluginResponse,
-    PROTOCOL_VERSION,
+    DiffSinceResult, ExcludePatternsResult, FetchRemoteFileParams, FetchRemoteFileResult,
+    HandshakeParams, HandshakeResult, IsPathIgnoredParams, IsPathIgnoredResult, MergeReviewParams,
+    MergeReviewResult, OpenReviewParams, OpenReviewResult, PrepareParams, ProtectedTargetsResult,
+    PushParams, PushResult as PluginPushResult, RestoreStateParams, SaveStateResult,
+    SyncUpstreamResult, VcsPluginRequest, VcsPluginResponse, PROTOCOL_VERSION,
 };
 
 /// In-process representation of saved state from an external plugin.
@@ -594,6 +595,44 @@ impl SourceAdapter for ExternalVcsAdapter {
         Ok(Some(result.diff))
     }
 
+    fn fetch_remote_file(
+        &self,
+        remote: &str,
+        rel_path: &str,
+        limits: &RemoteFetchLimits,
+    ) -> Result<RemoteFileFetch> {
+        if !self.has_capability("fetch_remote_file") {
+            return Ok(RemoteFileFetch::Unsupported);
+        }
+        crate::remote_fetch::validate_plugin_remote(remote)?;
+        crate::bounded_cmd::check_rel_path(rel_path)?;
+        let params = FetchRemoteFileParams {
+            project_root: self.work_dir.to_string_lossy().into_owned(),
+            remote: remote.to_string(),
+            rel_path: rel_path.to_string(),
+            timeout_secs: limits.total_timeout.as_secs().max(1),
+            max_bytes: limits.max_bytes as u64,
+        };
+        let result: FetchRemoteFileResult = self.call_with_timeout(
+            "fetch_remote_file",
+            serde_json::to_value(params).unwrap_or_default(),
+            limits.total_timeout,
+        )?;
+        if !result.found {
+            return Ok(RemoteFileFetch::NotFound);
+        }
+        if result.content.len() > limits.max_bytes {
+            return Err(SubmitError::VcsError(format!(
+                "VCS plugin '{}' returned {} bytes for {rel_path} in {remote}, more than the {} \
+                 bytes TA reads",
+                self.adapter_name,
+                result.content.len(),
+                limits.max_bytes
+            )));
+        }
+        Ok(RemoteFileFetch::Found(result.content.into_bytes()))
+    }
+
     fn stage_env(
         &self,
         _staging_dir: &Path,
@@ -834,6 +873,12 @@ case "$line" in
     echo '{{"ok":false,"error":"unknown baseline"}}' ;;
   *'"method":"diff_since"'*'"rel_path":"docs/a.md"'*)
     printf '%s\n' '{{"ok":true,"result":{{"diff":"@@ -1 +1 @@\n-a\n+b\n"}}}}' ;;
+  *'"method":"fetch_remote_file"'*'"remote":"hg://hg.example.com/proj"'*)
+    printf '%s\n' '{{"ok":true,"result":{{"found":true,"content":"name: proj\n"}}}}' ;;
+  *'"method":"fetch_remote_file"'*'"remote":"hg://hg.example.com/big"'*)
+    printf '%s\n' '{{"ok":true,"result":{{"found":true,"content":"0123456789"}}}}' ;;
+  *'"method":"fetch_remote_file"'*)
+    printf '%s\n' '{{"ok":true,"result":{{"found":false}}}}' ;;
   *)
     echo '{{"ok":false,"error":"unexpected request"}}' ;;
 esac
@@ -842,6 +887,56 @@ esac
         let plugin_path = write_mock_plugin(dir, &script);
         let manifest = mock_manifest(&plugin_path.display().to_string(), dir);
         ExternalVcsAdapter::new(&manifest, dir, "0.17.0-alpha").unwrap()
+    }
+
+    #[test]
+    fn fetch_remote_file_uses_the_declared_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = history_plugin(dir.path(), r#""fetch_remote_file""#);
+        let limits = RemoteFetchLimits::default();
+        let m = ".ta/project-manifest.md";
+        assert_eq!(
+            a.fetch_remote_file("hg://hg.example.com/proj", m, &limits)
+                .unwrap(),
+            RemoteFileFetch::Found(b"name: proj\n".to_vec())
+        );
+        assert_eq!(
+            a.fetch_remote_file("hg://hg.example.com/other", m, &limits)
+                .unwrap(),
+            RemoteFileFetch::NotFound
+        );
+        // Generic validation happens before the plugin is asked.
+        for bad in ["file:///etc", "hg://u:p@h/x", "-oFoo", "a b"] {
+            assert!(a.fetch_remote_file(bad, m, &limits).is_err(), "{bad}");
+        }
+        assert!(a
+            .fetch_remote_file("hg://hg.example.com/proj", "../x", &limits)
+            .is_err());
+        // The size limit applies to what the plugin returns.
+        let small = RemoteFetchLimits {
+            max_bytes: 4,
+            ..limits
+        };
+        let err = a
+            .fetch_remote_file("hg://hg.example.com/big", m, &small)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("10 bytes") && err.contains("mock"), "{err}");
+    }
+
+    #[test]
+    fn fetch_remote_file_is_unsupported_without_the_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = history_plugin(dir.path(), r#""commit""#);
+        assert_eq!(
+            a.fetch_remote_file(
+                "hg://hg.example.com/proj",
+                ".ta/project-manifest.md",
+                &RemoteFetchLimits::default()
+            )
+            .unwrap(),
+            RemoteFileFetch::Unsupported
+        );
     }
 
     #[test]

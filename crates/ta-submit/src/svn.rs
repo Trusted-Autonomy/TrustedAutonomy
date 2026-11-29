@@ -17,6 +17,7 @@ use crate::adapter::{
     CommitResult, PushResult, Result, ReviewResult, SourceAdapter, SubmitError, SyncResult,
 };
 use crate::config::SubmitConfig;
+use crate::remote_fetch::{RemoteFetchLimits, RemoteFileFetch};
 
 /// SVN adapter implementing Subversion workflow.
 ///
@@ -379,6 +380,16 @@ impl SourceAdapter for SvnAdapter {
             .map_err(|e| SubmitError::VcsError(format!("svn status failed: {}", e)))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         Ok(stdout.lines().any(|l| l.starts_with('I')))
+    }
+
+    fn fetch_remote_file(
+        &self,
+        remote: &str,
+        rel_path: &str,
+        limits: &RemoteFetchLimits,
+    ) -> Result<RemoteFileFetch> {
+        let url = crate::remote_fetch::parse_svn_url(remote)?;
+        crate::remote_fetch::svn_fetch_file(&url, rel_path, &self.work_dir, limits)
     }
 
     fn commit_diff(&self) -> Option<String> {

@@ -19,6 +19,7 @@ use crate::adapter::{
     SourceAdapter, SubmitError, SyncResult,
 };
 use crate::config::SubmitConfig;
+use crate::remote_fetch::{RemoteFetchLimits, RemoteFileFetch};
 
 /// Saved Perforce state: current changelist number and client name.
 #[derive(Debug, Clone)]
@@ -214,6 +215,16 @@ impl SourceAdapter for PerforceAdapter {
     fn is_path_ignored(&self, project_root: &Path, ta_rel_path: &str) -> Result<bool> {
         ta_workspace::partitioning::p4_is_ignored(project_root, ta_rel_path)
             .map_err(SubmitError::VcsError)
+    }
+
+    fn fetch_remote_file(
+        &self,
+        remote: &str,
+        rel_path: &str,
+        limits: &RemoteFetchLimits,
+    ) -> Result<RemoteFileFetch> {
+        let depot = crate::remote_fetch::parse_depot_path(remote)?;
+        crate::remote_fetch::p4_fetch_file(&depot, rel_path, &self.work_dir, limits)
     }
 
     fn changed_paths_since(

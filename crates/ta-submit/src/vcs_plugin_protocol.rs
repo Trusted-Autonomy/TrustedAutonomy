@@ -34,6 +34,7 @@
 //! | `merge_review`      | TA→plugin | Merge / submit a review                          |
 //! | `changed_paths_since` | TA→plugin | Project-relative paths changed since a revision (optional capability) |
 //! | `diff_since`        | TA→plugin | Zero-context diff of one path since a revision (optional capability) |
+//! | `fetch_remote_file` | TA→plugin | Read one file from a remote repository for `ta link` (optional capability) |
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -379,6 +380,49 @@ pub struct DiffSinceResult {
 }
 
 // ---------------------------------------------------------------------------
+// fetch_remote_file  (optional capability)
+// ---------------------------------------------------------------------------
+//
+// A plugin declares `"fetch_remote_file"` in its handshake `capabilities` to
+// let `ta link` read a linked project's `.ta/project-manifest.md` through the
+// project's VCS with the developer's own credentials. TA never calls the
+// method otherwise (the project is told this VCS cannot fetch remote files).
+//
+// `remote` is copied from `.ta/links.toml`, which is project content that may
+// come from a repository the developer just cloned: treat it as untrusted.
+// TA rejects an empty or option-looking `remote`, whitespace/control
+// characters, `file://` and URLs with an embedded password before the call,
+// but the plugin owns the rest of the validation for its own syntax, must not
+// prompt (stdin is closed), must not run hooks or scripts from the remote,
+// and must not follow links outside the repository.
+
+/// Parameters for the `fetch_remote_file` method.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FetchRemoteFileParams {
+    /// Absolute path to the project root (the project that has the link).
+    pub project_root: String,
+    /// Remote repository, exactly as written in `links.toml` (after TA's
+    /// generic checks). Its syntax is the plugin's own (URL, depot path, ...).
+    pub remote: String,
+    /// File to read, relative to the remote repository's root; no `..`.
+    pub rel_path: String,
+    /// Seconds the plugin may spend; TA kills the plugin process after this.
+    pub timeout_secs: u64,
+    /// Largest file TA accepts; return an error rather than a larger file.
+    pub max_bytes: u64,
+}
+
+/// Result from the `fetch_remote_file` method.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FetchRemoteFileResult {
+    /// `false` when the remote was reached but has no such file.
+    pub found: bool,
+    /// The file's UTF-8 text at the remote's default revision (when `found`).
+    #[serde(default)]
+    pub content: String,
+}
+
+// ---------------------------------------------------------------------------
 // sync_upstream
 // ---------------------------------------------------------------------------
 
@@ -546,6 +590,25 @@ mod tests {
     #[test]
     fn protocol_version_is_one() {
         assert_eq!(PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn fetch_remote_file_roundtrip() {
+        let p = FetchRemoteFileParams {
+            project_root: "/p".into(),
+            remote: "hg://hg.example.com/proj".into(),
+            rel_path: ".ta/project-manifest.md".into(),
+            timeout_secs: 30,
+            max_bytes: 1024,
+        };
+        let parsed: FetchRemoteFileParams =
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(parsed.remote, "hg://hg.example.com/proj");
+        let r: FetchRemoteFileResult =
+            serde_json::from_str(r#"{"found":true,"content":"name: x\n"}"#).unwrap();
+        assert!(r.found && r.content == "name: x\n");
+        let r: FetchRemoteFileResult = serde_json::from_str(r#"{"found":false}"#).unwrap();
+        assert!(!r.found && r.content.is_empty());
     }
 
     #[test]

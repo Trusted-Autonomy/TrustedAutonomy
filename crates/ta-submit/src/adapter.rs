@@ -12,6 +12,7 @@ use ta_goal::CommitContext;
 use thiserror::Error;
 
 use crate::config::SubmitConfig;
+use crate::remote_fetch::{RemoteFetchLimits, RemoteFileFetch};
 
 /// Errors that can occur during source operations
 #[derive(Debug, Error)]
@@ -552,6 +553,33 @@ pub trait SourceAdapter: Send + Sync {
     fn is_path_ignored(&self, _project_root: &Path, _ta_rel_path: &str) -> Result<bool> {
         Ok(false)
     }
+
+    /// Read one file from a *remote* repository named by `remote`, using the
+    /// developer's own VCS credentials (git credential helper / ssh agent, a
+    /// Perforce ticket, Subversion's credential cache): used by `ta link` to
+    /// read a linked project's `.ta/project-manifest.md`.
+    ///
+    /// `remote` comes from `.ta/links.toml`, i.e. project content, so every
+    /// implementation must validate it (see [`crate::remote_fetch`]) and run
+    /// its tool without a shell, prompts or hooks, bounded by `limits`.
+    /// `rel_path` is relative to the remote's root, without `..`.
+    ///
+    /// Git: `https://…`, `ssh://…`, `git@host:owner/repo`, or `owner/repo` on
+    ///   the project's own git host; shallow blob-less clone, one blob read.
+    /// Perforce: a depot path `//depot/project`, read with `p4 print -q`.
+    /// SVN: `https://…` or `svn+ssh://…`, read with `svn cat`.
+    /// External plugin: the `fetch_remote_file` method, when declared.
+    ///
+    /// Default: [`RemoteFileFetch::Unsupported`], so adapters and plugins that
+    /// do not implement it keep working.
+    fn fetch_remote_file(
+        &self,
+        _remote: &str,
+        _rel_path: &str,
+        _limits: &RemoteFetchLimits,
+    ) -> Result<RemoteFileFetch> {
+        Ok(RemoteFileFetch::Unsupported)
+    }
 }
 
 /// Result of merging a review (PR, shelved CL, etc.) into the target branch.
@@ -712,6 +740,19 @@ mod tests {
     fn check_failures_default_returns_empty_vec() {
         let adapter = MockAdapter;
         assert_eq!(adapter.check_failures("123").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn fetch_remote_file_defaults_to_unsupported() {
+        let adapter = MockAdapter;
+        let got = adapter
+            .fetch_remote_file(
+                "https://git.example.com/o/r.git",
+                ".ta/project-manifest.md",
+                &RemoteFetchLimits::default(),
+            )
+            .unwrap();
+        assert_eq!(got, RemoteFileFetch::Unsupported);
     }
 
     #[test]

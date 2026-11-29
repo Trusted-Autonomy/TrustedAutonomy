@@ -9,9 +9,12 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::adapter::{Result, SubmitError};
+use crate::remote_fetch::RemoteFetchLimits;
 
 /// Run `program args` in `cwd` without a shell and return its stdout bytes.
 ///
@@ -119,6 +122,181 @@ pub(crate) fn run_bounded(
         )));
     }
     Ok(stdout)
+}
+
+/// Output of [`run_watched`]. A non-zero exit is reported in `success`, not as
+/// an error, so callers can map tool-specific "not found" messages.
+pub(crate) struct WatchedOutput {
+    pub success: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+const WATCHED_STDERR_CAP: usize = 64 * 1024;
+
+/// Run `program args` without a shell, with stdin closed, killing it when it
+/// goes quiet or runs too long.
+///
+/// * Idle: any byte on stdout/stderr (e.g. `git --progress` output) counts as
+///   progress; no output for `limits.idle_timeout` kills the child.
+/// * Total: `limits.total_timeout` is a hard deadline.
+/// * Size: more than `limits.max_bytes` on stdout kills the child.
+///
+/// `env` is added to and `remove_env` removed from the child's environment.
+/// Errors name the command (with `-c key=value` pairs elided), where it ran,
+/// and which limit was hit.
+pub(crate) fn run_watched(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, &str)],
+    remove_env: &[&str],
+    limits: &RemoteFetchLimits,
+) -> Result<WatchedOutput> {
+    let mut shown: Vec<&str> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if *a == "-c" {
+            it.next();
+        } else {
+            shown.push(a);
+        }
+    }
+    let display = format!("{} {}", program, shown.join(" "));
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for var in remove_env {
+        cmd.env_remove(var);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        let hint = if e.kind() == std::io::ErrorKind::NotFound {
+            format!(" — is `{}` installed and on PATH?", program)
+        } else {
+            String::new()
+        };
+        SubmitError::VcsError(format!("could not start `{}`: {}{}", display, e, hint))
+    })?;
+
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let overflow = Arc::new(AtomicBool::new(false));
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = {
+        let (last, over, cap) = (last_activity.clone(), overflow.clone(), limits.max_bytes);
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stdout_pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = s.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut t) = last.lock() {
+                        *t = Instant::now();
+                    }
+                    if buf.len() + n > cap {
+                        over.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+            buf
+        })
+    };
+    let stderr_reader = {
+        let last = last_activity.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stderr_pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = s.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut t) = last.lock() {
+                        *t = Instant::now();
+                    }
+                    let room = WATCHED_STDERR_CAP.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+            buf
+        })
+    };
+
+    let started = Instant::now();
+    let kill = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                kill(&mut child);
+                return Err(SubmitError::VcsError(format!(
+                    "could not wait for `{}`: {}",
+                    display, e
+                )));
+            }
+        }
+        if overflow.load(Ordering::SeqCst) {
+            kill(&mut child);
+            return Err(SubmitError::VcsError(format!(
+                "`{}` produced more than {} bytes of output and was killed; the file is larger than TA reads for a linked project's manifest",
+                display, limits.max_bytes
+            )));
+        }
+        let quiet = last_activity
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
+        if quiet >= limits.idle_timeout {
+            kill(&mut child);
+            return Err(SubmitError::VcsError(format!(
+                "`{}` made no progress for {}s (idle timeout) and was killed; the server may be                  unreachable or waiting for credentials (prompts are disabled) — check access                  from a terminal, then retry",
+                display,
+                limits.idle_timeout.as_secs_f64()
+            )));
+        }
+        if started.elapsed() >= limits.total_timeout {
+            kill(&mut child);
+            return Err(SubmitError::VcsError(format!(
+                "`{}` did not finish within {}s and was killed; the repository may be very                  large or the server slow — retry later",
+                display,
+                limits.total_timeout.as_secs_f64()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| SubmitError::VcsError(format!("`{}`: stdout reader panicked", display)))?;
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if overflow.load(Ordering::SeqCst) {
+        return Err(SubmitError::VcsError(format!(
+            "`{}` produced more than {} bytes of output; the file is larger than TA reads for a \
+             linked project's manifest",
+            display, limits.max_bytes
+        )));
+    }
+    Ok(WatchedOutput {
+        success: status.success(),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
 /// Reject a caller-supplied revision that could be parsed as a command-line
@@ -260,5 +438,95 @@ mod tests {
         assert!(check_rel_path("../x").is_err());
         assert!(check_rel_path("/etc/passwd").is_err());
         assert!(check_rel_path("").is_err());
+    }
+
+    fn limits(idle_ms: u64, total_ms: u64, max: usize) -> RemoteFetchLimits {
+        RemoteFetchLimits {
+            idle_timeout: Duration::from_millis(idle_ms),
+            total_timeout: Duration::from_millis(total_ms),
+            max_bytes: max,
+        }
+    }
+
+    #[test]
+    fn watched_reports_exit_status_and_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_watched(
+            "sh",
+            &["-c", "printf out; printf err >&2; exit 4"],
+            dir.path(),
+            &[("TA_WATCHED_TEST", "1")],
+            &[],
+            &limits(5_000, 10_000, 1024),
+        )
+        .unwrap();
+        assert!(!out.success);
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, "err");
+    }
+
+    #[test]
+    fn watched_idle_timeout_kills_a_silent_child_but_not_a_chatty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let err = run_watched(
+            "sh",
+            &["-c", "sleep 30"],
+            dir.path(),
+            &[],
+            &[],
+            &limits(300, 20_000, 1024),
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(err.contains("idle timeout"), "{err}");
+
+        // Emits progress every 100ms for ~1s: longer than the idle limit, so
+        // only the progress signal keeps it alive.
+        let out = run_watched(
+            "sh",
+            &[
+                "-c",
+                "for i in 1 2 3 4 5 6 7 8 9 10; do echo p >&2; sleep 0.1; done",
+            ],
+            dir.path(),
+            &[],
+            &[],
+            &limits(500, 20_000, 1024),
+        )
+        .unwrap();
+        assert!(out.success);
+    }
+
+    #[test]
+    fn watched_total_timeout_and_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run_watched(
+            "sh",
+            &["-c", "while true; do echo p >&2; sleep 0.05; done"],
+            dir.path(),
+            &[],
+            &[],
+            &limits(5_000, 400, 1024),
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("did not finish within"), "{err}");
+
+        let err = run_watched(
+            "sh",
+            &["-c", "head -c 100000 /dev/zero; sleep 30"],
+            dir.path(),
+            &[],
+            &[],
+            &limits(5_000, 20_000, 1000),
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("more than 1000 bytes"), "{err}");
     }
 }

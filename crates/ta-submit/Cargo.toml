@@ -23,9 +23,7 @@ ta-task-intake = { path = "../ta-task-intake", version = "0.17.12-alpha.11" }
 ta-plugin = { path = "../ta-plugin", version = "0.17.12-alpha.11" }
 ta-decision = { git = "https://github.com/Trusted-Autonomy/decision-gate", tag = "v0.1.0", version = "0.1.0", package = "decision-gate" }
 toml = "0.8"
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = { workspace = true }

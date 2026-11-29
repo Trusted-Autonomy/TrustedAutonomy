@@ -13,6 +13,7 @@ use crate::adapter::{
 };
 use crate::config::SubmitConfig;
 use crate::config::SyncConfig;
+use crate::remote_fetch::{self, RemoteFetchLimits, RemoteFileFetch};
 
 /// Environment variables that make `git` operate on a repository other than
 /// the one in its working directory; removed for read-only history queries.
@@ -2043,6 +2044,22 @@ impl SourceAdapter for GitAdapter {
     fn is_path_ignored(&self, project_root: &Path, ta_rel_path: &str) -> Result<bool> {
         ta_workspace::partitioning::git_is_ignored(project_root, ta_rel_path)
             .map_err(SubmitError::VcsError)
+    }
+
+    fn fetch_remote_file(
+        &self,
+        remote: &str,
+        rel_path: &str,
+        limits: &RemoteFetchLimits,
+    ) -> Result<RemoteFileFetch> {
+        let remote = if remote_fetch::is_repo_slug(remote) {
+            // `owner/repo`: same host and style as this project's own remote.
+            let origin = self.git_cmd(&["remote", "get-url", &self.sync_config.remote])?;
+            remote_fetch::git_remote_from_origin(&origin, remote)?
+        } else {
+            remote_fetch::parse_git_remote(remote)?
+        };
+        remote_fetch::git_fetch_file(&remote, rel_path, limits)
     }
 
     fn changed_paths_since(
