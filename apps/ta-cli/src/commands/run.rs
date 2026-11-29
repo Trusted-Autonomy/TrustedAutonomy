@@ -7606,7 +7606,7 @@ fn launch_agent_via_runtime(
                 runtime: config.runtime.name.clone(),
                 error: format!(
                     "Failed to resolve runtime '{}': {}. \
-                     Check that ta-runtime-{} is installed in .ta/plugins/runtimes/ or on $PATH.",
+                     Check that an executable named ta-runtime-{} is on your $PATH.",
                     config.runtime.name, e, config.runtime.name
                 ),
             }));

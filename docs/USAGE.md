@@ -8584,11 +8584,7 @@ runtime_options:
 
 #### Installing runtime plugins
 
-External runtimes are provided as plugin binaries named `ta-runtime-<name>`. TA discovers them in order:
-
-1. `.ta/plugins/runtimes/` — project-local
-2. `~/.config/ta/plugins/runtimes/` — user-global
-3. Directories on `$PATH`
+External runtimes are provided as plugin binaries named `ta-runtime-<name>`. TA finds them in the directories on your `$PATH`. It does not look inside the project (such as `.ta/plugins/`) for an executable to launch, so a cloned repository cannot supply a runtime; install the binary yourself, for example into `~/.local/bin`.
 
 The plugin binary speaks a JSON-over-stdio protocol. See `crates/ta-runtime/src/plugin.rs` for the protocol specification.
 

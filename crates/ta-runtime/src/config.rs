@@ -18,16 +18,16 @@
 // ## Plugin loading
 //
 // If a requested runtime is not built-in, the registry looks for a binary
-// named `ta-runtime-<name>` in:
-//   1. `.ta/plugins/runtimes/`
-//   2. `~/.config/ta/plugins/runtimes/`
-//   3. Directories on `$PATH`
+// named `ta-runtime-<name>` in directories added with
+// `RuntimeRegistry::add_plugin_dir`, then in the directories on `$PATH`. The
+// `ta` CLI adds none, so only `$PATH` is searched: a project directory is
+// never searched for an executable to launch.
 //
 // The binary speaks the JSON-over-stdio runtime plugin protocol (see
 // `plugin.rs`).  An `ExternalRuntimeAdapter` wraps it as a `RuntimeAdapter`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -111,22 +111,6 @@ impl RuntimeRegistry {
         self.plugin_dirs.push(dir.into());
     }
 
-    /// Populate plugin directories for a given project root.
-    ///
-    /// Adds `.ta/plugins/runtimes/` (project-local) and
-    /// `~/.config/ta/plugins/runtimes/` (user-global).
-    pub fn add_default_plugin_dirs(&mut self, project_root: &Path) {
-        self.add_plugin_dir(project_root.join(".ta").join("plugins").join("runtimes"));
-        if let Some(home) = home_dir() {
-            self.add_plugin_dir(
-                home.join(".config")
-                    .join("ta")
-                    .join("plugins")
-                    .join("runtimes"),
-            );
-        }
-    }
-
     /// Resolve a runtime by name.
     ///
     /// Lookup order:
@@ -170,7 +154,7 @@ impl RuntimeRegistry {
         Err(RuntimeError::NotAvailable(format!(
             "No runtime adapter found for '{}'. \
              Built-in adapters: {}. \
-             To add a plugin, install ta-runtime-{} in .ta/plugins/runtimes/ or on $PATH.",
+             To add a plugin, put an executable named ta-runtime-{} on your $PATH.",
             name,
             self.adapters.keys().cloned().collect::<Vec<_>>().join(", "),
             name,
@@ -195,10 +179,6 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self::bare_process()
     }
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -231,6 +211,19 @@ mod tests {
             }
             Err(other) => panic!("unexpected error: {}", other),
         }
+    }
+
+    #[test]
+    fn unknown_runtime_hint_names_only_searched_locations() {
+        // The registry only searches directories added with `add_plugin_dir`
+        // and `$PATH`; the hint must not send users to a directory that is
+        // never searched.
+        let reg = RuntimeRegistry::new();
+        let Err(RuntimeError::NotAvailable(msg)) = reg.resolve("oci") else {
+            panic!("expected NotAvailable for an unknown runtime");
+        };
+        assert!(msg.contains("$PATH"), "{msg}");
+        assert!(!msg.contains(".ta/plugins/runtimes"), "{msg}");
     }
 
     #[test]
