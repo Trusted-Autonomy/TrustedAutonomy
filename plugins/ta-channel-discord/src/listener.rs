@@ -325,7 +325,7 @@ async fn run_session(
 
     // Presents the human credential (`ta login --file`) the daemon requires for
     // approve, deny, commands and answers.
-    let http_client = crate::human_credential::client();
+    let http_client = crate::human_credential::client()?;
     let cmd_url = format!("{}/api/cmd", daemon_url);
     let interactions_url = format!("{}/api/interactions", daemon_url);
     let goal_input_base_url = format!("{}/api/goals", daemon_url);
