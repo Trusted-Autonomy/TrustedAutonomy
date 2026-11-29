@@ -40,6 +40,7 @@ ta-goal = { path = "../ta-goal", version = "0.17.12-alpha.11" }
 ta-plan = { path = "../ta-plan", version = "0.17.12-alpha.11" }
 ta-plan-wayfinder = { path = "../ta-plan-wayfinder", version = "0.17.12-alpha.11" }
 ta-policy = { path = "../ta-policy", version = "0.17.12-alpha.11" }
+ta-runtime = { path = "../ta-runtime", version = "0.17.12-alpha.11" }
 ta-workspace = { path = "../ta-workspace", version = "0.17.12-alpha.11" }
 ta-workflow = { path = "../ta-workflow", version = "0.17.12-alpha.11" }
 ta-actions = { path = "../ta-actions", version = "0.17.12-alpha.11" }

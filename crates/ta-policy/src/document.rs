@@ -1,11 +1,9 @@
 // document.rs — PolicyDocument: the unified policy configuration surface.
 //
-// All supervision configuration resolves to a single PolicyDocument. This is
-// the merged result of the 6-layer policy cascade (see cascade.rs).
+// All supervision configuration resolves to a single PolicyDocument.
 //
-// Users configure policy via `.ta/policy.yaml`. The cascade merges built-in
-// defaults, project config, workflow overrides, agent profiles, goal
-// constitutions, and CLI flags into one document.
+// Users configure policy via `.ta/policy.yaml`; it is loaded over the
+// built-in defaults. No other file is merged into the document.
 
 use std::collections::HashMap;
 
@@ -192,9 +190,24 @@ pub struct AutoApproveConditions {
     #[serde(default)]
     pub allowed_phases: Vec<String>,
 
-    /// Verification timeout in seconds (default: 300 = 5 minutes).
+    /// Wall-clock limit, in seconds, for each verification command (default: 300).
+    /// The command's whole process group is killed at the limit and the draft goes
+    /// to human review.
     #[serde(default = "default_verification_timeout")]
     pub verification_timeout_secs: u64,
+
+    /// Let the sandboxed verification commands reach the network (default: false).
+    /// Needed when the test or lint command downloads dependencies.
+    #[serde(default)]
+    pub verify_allow_network: bool,
+
+    /// Run the verification commands WITHOUT the OS sandbox, as the daemon user with
+    /// its full environment (default: false). With the default, a host that cannot
+    /// sandbox the commands never auto-approves. Setting this accepts that
+    /// agent-written code (tests, build scripts, proc macros) runs with your
+    /// credentials and network.
+    #[serde(default)]
+    pub verify_unsandboxed: bool,
 }
 
 fn default_test_command() -> String {
@@ -222,6 +235,8 @@ impl Default for AutoApproveConditions {
             lint_command: default_lint_command(),
             allowed_phases: Vec::new(),
             verification_timeout_secs: default_verification_timeout(),
+            verify_allow_network: false,
+            verify_unsandboxed: false,
         }
     }
 }
@@ -281,8 +296,7 @@ pub struct AgentPolicyOverride {
 
 /// Security level — controls how strictly TA mediates actions.
 ///
-/// Ordered from least to most restrictive. The cascade can only increase
-/// the security level, never decrease it.
+/// Ordered from least to most restrictive.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default, Hash,
 )]

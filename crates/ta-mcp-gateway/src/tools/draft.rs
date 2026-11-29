@@ -221,13 +221,17 @@ pub fn handle_draft(
     state: &Arc<Mutex<GatewayState>>,
     params: DraftToolParams,
 ) -> Result<CallToolResult, McpError> {
+    // `submit` may run verification commands for minutes; it manages the lock
+    // itself so every other gateway call keeps being served meanwhile.
+    if params.action == "submit" {
+        return handle_draft_submit(state, &params);
+    }
     let mut state = state
         .lock()
         .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
 
     match params.action.as_str() {
         "build" => handle_draft_build(&mut state, &params),
-        "submit" => handle_draft_submit(&mut state, &params),
         "status" => handle_draft_status(&state, &params),
         "list" => handle_draft_list(&state),
         _ => Err(McpError::invalid_params(
@@ -431,10 +435,72 @@ fn constitution_gate_for_submit(
     outcome.decision
 }
 
+/// Everything `submit` needs after the verification commands ran.
+struct SubmitPrepared {
+    goal: ta_goal::GoalRun,
+    goal_run_id: uuid::Uuid,
+    pkg_id: uuid::Uuid,
+    artifact_count: usize,
+    decision: Option<auto_approve::AutoApproveDecision>,
+    auto_apply: bool,
+    git_commit: bool,
+    /// Present only when auto-approve was granted and the policy requires
+    /// verification commands.
+    verify_plan: Option<VerifyPlan>,
+}
+
+enum SubmitStep {
+    Respond(CallToolResult),
+    Continue(Box<SubmitPrepared>),
+}
+
+/// Owned copy of everything the verification commands need, so they can run with
+/// the gateway state lock released.
+struct VerifyPlan {
+    conditions: ta_policy::document::AutoApproveConditions,
+    staging: std::path::PathBuf,
+    project_root: std::path::PathBuf,
+    state_dir: Option<std::path::PathBuf>,
+    user_home: Option<std::path::PathBuf>,
+    env: std::collections::HashMap<String, String>,
+    goal_id: String,
+}
+
+fn lock_state(
+    state: &Arc<Mutex<GatewayState>>,
+) -> Result<std::sync::MutexGuard<'_, GatewayState>, McpError> {
+    state
+        .lock()
+        .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))
+}
+
+/// `ta_draft` submit in three steps: decide under the lock, run the verification
+/// commands with the lock released, then record the outcome under the lock again.
 fn handle_draft_submit(
-    state: &mut GatewayState,
+    state_arc: &Arc<Mutex<GatewayState>>,
     params: &DraftToolParams,
 ) -> Result<CallToolResult, McpError> {
+    let mut guard = lock_state(state_arc)?;
+    let prepared = match submit_prepare(&mut guard, params)? {
+        SubmitStep::Respond(response) => return Ok(response),
+        SubmitStep::Continue(prepared) => *prepared,
+    };
+    let verification = match prepared.verify_plan.as_ref() {
+        Some(plan) => {
+            drop(guard);
+            let result = run_verification(plan, ta_runtime::verify_sandbox::detect_provider());
+            guard = lock_state(state_arc)?;
+            Some(result)
+        }
+        None => None,
+    };
+    submit_finish(&mut guard, prepared, verification)
+}
+
+fn submit_prepare(
+    state: &mut GatewayState,
+    params: &DraftToolParams,
+) -> Result<SubmitStep, McpError> {
     let goal_run_id = parse_uuid(
         params
             .goal_run_id
@@ -456,7 +522,7 @@ fn handle_draft_submit(
     // for why a shadow goal must never be closed or advanced toward PrReady
     // from here). Bail out before touching state or dispatching any event.
     if goal.auto_cancel_after_draft {
-        return shadow_experiment_no_review_response(goal_run_id);
+        return shadow_experiment_no_review_response(goal_run_id).map(SubmitStep::Respond);
     }
 
     let goal_id_str = goal_run_id.to_string();
@@ -498,7 +564,7 @@ fn handle_draft_submit(
             let require_review = params.require_review.unwrap_or(false);
 
             // v0.9.8.1: Check auto-approval before routing to ReviewChannel.
-            let mut auto_approve_decision = if require_review {
+            let auto_approve_decision = if require_review {
                 tracing::info!(
                     draft_id = %pkg_id,
                     goal_id = %goal_run_id,
@@ -554,120 +620,196 @@ fn handle_draft_submit(
                 }
             };
 
-            if let Some(auto_approve::AutoApproveDecision::Approved { ref mut reasons }) =
-                auto_approve_decision
+            let (auto_apply, git_commit, verify_plan) = match &auto_approve_decision {
+                Some(auto_approve::AutoApproveDecision::Approved { .. }) => {
+                    approved_submit_settings(state, &goal)
+                }
+                _ => (false, false, None),
+            };
+
+            Ok(SubmitStep::Continue(Box::new(SubmitPrepared {
+                goal,
+                goal_run_id,
+                pkg_id,
+                artifact_count,
+                decision: auto_approve_decision,
+                auto_apply,
+                git_commit,
+                verify_plan,
+            })))
+        }
+        None => {
+            let response = serde_json::json!({
+                "error": "no_draft",
+                "message": "No draft package found. Call ta_draft with action: 'build' first.",
+            });
+            Ok(SubmitStep::Respond(CallToolResult::success(vec![
+                Content::json(response)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+            ])))
+        }
+    }
+}
+
+/// `(auto_apply, git_commit, verification plan)` for a draft the policy approved.
+/// Uses the agent-merged config, so a per-agent override can only tighten.
+fn approved_submit_settings(
+    state: &GatewayState,
+    goal: &ta_goal::GoalRun,
+) -> (bool, bool, Option<VerifyPlan>) {
+    let root = &state.config.workspace_root;
+    let Some(doc) = std::fs::read_to_string(root.join(".ta/policy.yaml"))
+        .ok()
+        .and_then(|c| serde_yaml::from_str::<ta_policy::PolicyDocument>(&c).ok())
+    else {
+        return (false, false, None);
+    };
+    let cfg = auto_approve::effective_draft_config(&doc, &goal.agent_id).into_owned();
+    let conditions = cfg.conditions;
+    if !conditions.require_tests_pass && !conditions.require_clean_clippy {
+        return (cfg.auto_apply, cfg.git_commit, None);
+    }
+    let env = crate::chat_launch::read_env(root);
+    let plan = VerifyPlan {
+        conditions,
+        staging: goal.workspace_path.clone(),
+        project_root: root.clone(),
+        state_dir: env.state_dir.clone(),
+        user_home: env.home.clone(),
+        env: std::env::vars().collect(),
+        goal_id: goal.goal_run_id.to_string(),
+    };
+    (cfg.auto_apply, cfg.git_commit, Some(plan))
+}
+
+/// Run the test and lint commands the policy requires. `Ok` carries the audit
+/// reasons; `Err` the reason auto-approve is declined (the draft then goes to
+/// human review). Commands run inside the OS sandbox of `provider`; with no usable
+/// sandbox nothing runs and the draft is declined, unless the owner set
+/// `verify_unsandboxed`.
+fn run_verification(
+    plan: &VerifyPlan,
+    provider: ta_runtime::SandboxProvider,
+) -> Result<Vec<String>, String> {
+    use ta_runtime::verify_sandbox::{run_sandboxed, run_unsandboxed, VerifyRequest};
+
+    let c = &plan.conditions;
+    let mut reasons = Vec::new();
+    let steps = [
+        (c.require_tests_pass, &c.test_command, "require_tests_pass"),
+        (
+            c.require_clean_clippy,
+            &c.lint_command,
+            "require_clean_clippy",
+        ),
+    ];
+    for (required, command, label) in steps {
+        if !required {
+            continue;
+        }
+        let req = VerifyRequest {
+            command,
+            staging: &plan.staging,
+            project_root: &plan.project_root,
+            state_dir: plan.state_dir.as_deref(),
+            user_home: plan.user_home.as_deref(),
+            inherited_env: &plan.env,
+            allow_network: c.verify_allow_network,
+            timeout: std::time::Duration::from_secs(c.verification_timeout_secs.max(1)),
+            goal_id: &plan.goal_id,
+        };
+        let (outcome, mode) = if c.verify_unsandboxed {
+            tracing::warn!(
+                command = command.as_str(),
+                "verify_unsandboxed is set: running agent-written code from the draft \
+                 WITHOUT the OS sandbox, with the daemon's full environment and network"
+            );
+            (run_unsandboxed(&req), "UNSANDBOXED")
+        } else {
+            (run_sandboxed(&req, provider.clone()), "sandboxed")
+        };
+        if outcome.passed() {
+            reasons.push(format!("{label}: '{command}' passed ({mode})"));
+        } else {
+            let why = outcome.failure_reason(command);
+            tracing::warn!(
+                command = command.as_str(),
+                reason = why.as_str(),
+                "auto-approve verification did not pass"
+            );
+            return Err(format!("{label}: {why}"));
+        }
+    }
+    Ok(reasons)
+}
+
+/// Record the outcome: auto-approve (with the verification reasons) or fall
+/// through to human review.
+fn submit_finish(
+    state: &mut GatewayState,
+    prepared: SubmitPrepared,
+    verification: Option<Result<Vec<String>, String>>,
+) -> Result<CallToolResult, McpError> {
+    let SubmitPrepared {
+        goal,
+        goal_run_id,
+        pkg_id,
+        artifact_count,
+        decision: mut auto_approve_decision,
+        auto_apply,
+        git_commit,
+        verify_plan: _,
+    } = prepared;
+    let mut verification_reasons = Vec::new();
+    match verification {
+        Some(Ok(reasons)) => verification_reasons = reasons,
+        Some(Err(blocker)) => {
+            tracing::info!(
+                draft_id = %pkg_id,
+                "auto-approve denied: verification commands did not pass"
+            );
+            auto_approve_decision = Some(auto_approve::AutoApproveDecision::Denied {
+                blockers: vec![blocker],
+            });
+        }
+        None => {}
+    }
+
+    if let Some(auto_approve::AutoApproveDecision::Approved { ref mut reasons }) =
+        auto_approve_decision
+    {
+        reasons.extend(verification_reasons);
+        {
+            // Auto-approved by policy — skip ReviewChannel.
+            state.event_dispatcher.dispatch(&TaEvent::PrApproved {
+                goal_run_id,
+                pr_package_id: pkg_id,
+                approved_by: "policy:auto".to_string(),
+                timestamp: Utc::now(),
+            });
+            state
+                .event_dispatcher
+                .dispatch(&TaEvent::draft_auto_approved(
+                    &pkg_id.to_string(),
+                    goal_run_id,
+                    reasons.clone(),
+                    auto_apply,
+                ));
+
+            // v0.10.15 Item 8: Write audit trail entry for auto-approved draft.
             {
-                // v0.10.15 Item 4: Run verification commands before accepting auto-approve.
-                let (verify_passed, auto_apply, git_commit) = {
-                    let policy_path = state.config.workspace_root.join(".ta/policy.yaml");
-                    if let Ok(content) = std::fs::read_to_string(&policy_path) {
-                        if let Ok(doc) = serde_yaml::from_str::<ta_policy::PolicyDocument>(&content)
-                        {
-                            let cfg = &doc.defaults.auto_approve.drafts;
-                            let conditions = &cfg.conditions;
-                            let mut passed = true;
-
-                            if conditions.require_tests_pass {
-                                let staging_dir = goal.workspace_path.clone();
-                                let cmd = &conditions.test_command;
-                                let status = std::process::Command::new("sh")
-                                    .args(["-c", cmd])
-                                    .current_dir(&staging_dir)
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .status();
-                                match status {
-                                    Ok(s) if s.success() => {
-                                        reasons
-                                            .push(format!("require_tests_pass: '{}' passed", cmd));
-                                    }
-                                    _ => {
-                                        tracing::warn!(
-                                            draft_id = %pkg_id,
-                                            command = cmd,
-                                            "auto-approve verification failed: tests did not pass"
-                                        );
-                                        passed = false;
-                                    }
-                                }
-                            }
-
-                            if passed && conditions.require_clean_clippy {
-                                let staging_dir = goal.workspace_path.clone();
-                                let cmd = &conditions.lint_command;
-                                let status = std::process::Command::new("sh")
-                                    .args(["-c", cmd])
-                                    .current_dir(&staging_dir)
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .status();
-                                match status {
-                                    Ok(s) if s.success() => {
-                                        reasons.push(format!(
-                                            "require_clean_clippy: '{}' passed",
-                                            cmd
-                                        ));
-                                    }
-                                    _ => {
-                                        tracing::warn!(
-                                            draft_id = %pkg_id,
-                                            command = cmd,
-                                            "auto-approve verification failed: clippy not clean"
-                                        );
-                                        passed = false;
-                                    }
-                                }
-                            }
-
-                            (passed, cfg.auto_apply, cfg.git_commit)
-                        } else {
-                            (true, false, false)
-                        }
-                    } else {
-                        (true, false, false)
-                    }
+                let agent_id = state.resolve_agent_id();
+                let reasoning = ta_audit::DecisionReasoning {
+                    alternatives: vec![ta_audit::Alternative {
+                        description: "Route to human review".to_string(),
+                        score: None,
+                        rejected_reason: "All auto-approve conditions met".to_string(),
+                    }],
+                    rationale: format!("Auto-approved: {}", reasons.join("; ")),
+                    applied_principles: vec!["auto-approve-policy".to_string()],
                 };
-
-                if !verify_passed {
-                    // Verification failed — fall through to human review.
-                    tracing::info!(
-                        draft_id = %pkg_id,
-                        "auto-approve denied: verification commands failed"
-                    );
-                    // Don't return — fall through to ReviewChannel below.
-                } else {
-                    // Auto-approved by policy — skip ReviewChannel.
-                    state.event_dispatcher.dispatch(&TaEvent::PrApproved {
-                        goal_run_id,
-                        pr_package_id: pkg_id,
-                        approved_by: "policy:auto".to_string(),
-                        timestamp: Utc::now(),
-                    });
-                    state
-                        .event_dispatcher
-                        .dispatch(&TaEvent::draft_auto_approved(
-                            &pkg_id.to_string(),
-                            goal_run_id,
-                            reasons.clone(),
-                            auto_apply,
-                        ));
-
-                    // v0.10.15 Item 8: Write audit trail entry for auto-approved draft.
-                    {
-                        let agent_id = state.resolve_agent_id();
-                        let reasoning = ta_audit::DecisionReasoning {
-                            alternatives: vec![ta_audit::Alternative {
-                                description: "Route to human review".to_string(),
-                                score: None,
-                                rejected_reason: "All auto-approve conditions met".to_string(),
-                            }],
-                            rationale: format!("Auto-approved: {}", reasons.join("; ")),
-                            applied_principles: vec!["auto-approve-policy".to_string()],
-                        };
-                        let mut audit_event = ta_audit::AuditEvent::new(
-                            &agent_id,
-                            ta_audit::AuditAction::AutoApproval,
-                        )
+                let mut audit_event =
+                    ta_audit::AuditEvent::new(&agent_id, ta_audit::AuditAction::AutoApproval)
                         .with_target(format!("draft://{}", pkg_id))
                         .with_caller_mode(state.caller_mode.as_str())
                         .with_goal_run_id(goal_run_id)
@@ -677,182 +819,167 @@ fn handle_draft_submit(
                             "reasons": reasons,
                             "auto_apply": auto_apply,
                         }));
-                        if let Err(e) = state.audit_log.append(&mut audit_event) {
-                            tracing::warn!("failed to write auto-approval audit entry: {}", e);
+                if let Err(e) = state.audit_log.append(&mut audit_event) {
+                    tracing::warn!("failed to write auto-approval audit entry: {}", e);
+                }
+            }
+
+            tracing::info!(
+                draft_id = %pkg_id,
+                goal_id = %goal_run_id,
+                "Draft auto-approved by policy: {:?}",
+                reasons,
+            );
+
+            if goal.is_macro {
+                if let Ok(Some(mut g)) = state.goal_store.get(goal_run_id) {
+                    if g.state == GoalRunState::PrReady {
+                        let _ = g.transition(GoalRunState::Running);
+                        let _ = state.goal_store.save(&g);
+                    }
+                }
+            }
+
+            // v0.10.15 Item 5: Auto-apply if configured.
+            // Copies staged files from the goal's staging directory to the source.
+            let mut auto_applied = false;
+            if auto_apply {
+                let target_dir = state.config.workspace_root.clone();
+                let staging_dir = goal.workspace_path.clone();
+                if let Some(pkg) = state.pr_packages.get(&pkg_id) {
+                    let mut applied_count = 0;
+                    for artifact in &pkg.changes.artifacts {
+                        let bare_path = artifact
+                            .resource_uri
+                            .strip_prefix("fs://workspace/")
+                            .unwrap_or(&artifact.resource_uri);
+                        let staged_path = staging_dir.join(bare_path);
+                        let target_path = target_dir.join(bare_path);
+                        if staged_path.exists() {
+                            if let Some(parent) = target_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if std::fs::copy(&staged_path, &target_path).is_ok() {
+                                applied_count += 1;
+                            }
                         }
                     }
-
                     tracing::info!(
                         draft_id = %pkg_id,
-                        goal_id = %goal_run_id,
-                        "Draft auto-approved by policy: {:?}",
-                        reasons,
+                        files = applied_count,
+                        git_commit = git_commit,
+                        "auto-apply: applied {} files to {}",
+                        applied_count,
+                        target_dir.display()
                     );
-
-                    if goal.is_macro {
-                        if let Ok(Some(mut g)) = state.goal_store.get(goal_run_id) {
-                            if g.state == GoalRunState::PrReady {
-                                let _ = g.transition(GoalRunState::Running);
-                                let _ = state.goal_store.save(&g);
-                            }
-                        }
-                    }
-
-                    // v0.10.15 Item 5: Auto-apply if configured.
-                    // Copies staged files from the goal's staging directory to the source.
-                    let mut auto_applied = false;
-                    if auto_apply {
-                        let target_dir = state.config.workspace_root.clone();
-                        let staging_dir = goal.workspace_path.clone();
-                        if let Some(pkg) = state.pr_packages.get(&pkg_id) {
-                            let mut applied_count = 0;
-                            for artifact in &pkg.changes.artifacts {
-                                let bare_path = artifact
-                                    .resource_uri
-                                    .strip_prefix("fs://workspace/")
-                                    .unwrap_or(&artifact.resource_uri);
-                                let staged_path = staging_dir.join(bare_path);
-                                let target_path = target_dir.join(bare_path);
-                                if staged_path.exists() {
-                                    if let Some(parent) = target_path.parent() {
-                                        let _ = std::fs::create_dir_all(parent);
-                                    }
-                                    if std::fs::copy(&staged_path, &target_path).is_ok() {
-                                        applied_count += 1;
-                                    }
-                                }
-                            }
-                            tracing::info!(
-                                draft_id = %pkg_id,
-                                files = applied_count,
-                                git_commit = git_commit,
-                                "auto-apply: applied {} files to {}",
-                                applied_count,
-                                target_dir.display()
-                            );
-                            auto_applied = applied_count > 0;
-                        }
-                    }
-
-                    let mut response = serde_json::json!({
-                        "draft_id": pkg_id.to_string(),
-                        "goal_run_id": goal_run_id.to_string(),
-                        "status": "auto_approved",
-                        "decision": "approved",
-                        "approved_by": "policy:auto",
-                        "reasons": reasons,
-                        "message": "Draft auto-approved by policy. All conditions met.",
-                    });
-                    if auto_applied {
-                        response["auto_applied"] = serde_json::json!(true);
-                    }
-                    return Ok(CallToolResult::success(vec![Content::json(response)
-                        .map_err(|e| McpError::internal_error(e.to_string(), None))?]));
+                    auto_applied = applied_count > 0;
                 }
             }
-
-            // Route to ReviewChannel for human review.
-            let interaction_req =
-                InteractionRequest::draft_review(pkg_id, &goal.title, artifact_count)
-                    .with_goal_id(goal_run_id);
-
-            // If auto-approve was evaluated but denied, include blockers.
-            if let Some(auto_approve::AutoApproveDecision::Denied { ref blockers }) =
-                auto_approve_decision
-            {
-                tracing::debug!(
-                    draft_id = %pkg_id,
-                    "Draft auto-approval denied, routing to human review: {:?}",
-                    blockers,
-                );
-            }
-
-            let review_result = state.request_review(&interaction_req);
-
-            let (review_status, review_decision) = match &review_result {
-                Ok(resp) => {
-                    let decision_str = format!("{}", resp.decision);
-                    if decision_str == "approved" {
-                        state.event_dispatcher.dispatch(&TaEvent::PrApproved {
-                            goal_run_id,
-                            pr_package_id: pkg_id,
-                            approved_by: "human".to_string(),
-                            timestamp: Utc::now(),
-                        });
-
-                        if goal.is_macro {
-                            if let Ok(Some(mut g)) = state.goal_store.get(goal_run_id) {
-                                if g.state == GoalRunState::PrReady {
-                                    let _ = g.transition(GoalRunState::Running);
-                                    let _ = state.goal_store.save(&g);
-                                }
-                            }
-                        }
-                    } else {
-                        state.event_dispatcher.dispatch(&TaEvent::PrDenied {
-                            goal_run_id,
-                            pr_package_id: pkg_id,
-                            reason: resp
-                                .reasoning
-                                .clone()
-                                .unwrap_or_else(|| "denied".to_string()),
-                            denied_by: "human".to_string(),
-                            timestamp: Utc::now(),
-                        });
-
-                        let reject_event = DraftRejectEvent {
-                            goal_id: goal_run_id,
-                            draft_id: pkg_id,
-                            agent_framework: goal.agent_id.clone(),
-                            attempted: goal.title.clone(),
-                            rejection_reason: resp
-                                .reasoning
-                                .clone()
-                                .unwrap_or_else(|| "denied".to_string()),
-                            phase_id: goal.plan_phase.clone(),
-                        };
-                        let capture = AutoCapture::new(state.auto_capture_config.clone());
-                        let _ = capture.on_draft_reject(&mut state.memory_store, &reject_event);
-                    }
-                    ("reviewed".to_string(), decision_str)
-                }
-                Err(_) => ("submitted".to_string(), "pending".to_string()),
-            };
 
             let mut response = serde_json::json!({
                 "draft_id": pkg_id.to_string(),
                 "goal_run_id": goal_run_id.to_string(),
-                "status": review_status,
-                "decision": review_decision,
-                "message": if review_decision == "pending" {
-                    "Draft submitted for human review. Use ta_draft with action: 'status' to check review progress."
-                } else {
-                    "Draft reviewed through ReviewChannel."
-                },
+                "status": "auto_approved",
+                "decision": "approved",
+                "approved_by": "policy:auto",
+                "reasons": reasons,
+                "message": "Draft auto-approved by policy. All conditions met.",
             });
-            // Observability: say why auto-approve did not apply (e.g. H9's
-            // "auto-approve refused: origin=cos"), not only that it didn't.
-            if let Some(auto_approve::AutoApproveDecision::Denied { ref blockers }) =
-                auto_approve_decision
-            {
-                response["auto_approve_blockers"] = serde_json::json!(blockers);
+            if auto_applied {
+                response["auto_applied"] = serde_json::json!(true);
             }
-            Ok(CallToolResult::success(vec![Content::json(response)
-                .map_err(|e| {
-                    McpError::internal_error(e.to_string(), None)
-                })?]))
-        }
-        None => {
-            let response = serde_json::json!({
-                "error": "no_draft",
-                "message": "No draft package found. Call ta_draft with action: 'build' first.",
-            });
-            Ok(CallToolResult::success(vec![Content::json(response)
-                .map_err(|e| {
-                    McpError::internal_error(e.to_string(), None)
-                })?]))
+            return Ok(CallToolResult::success(vec![Content::json(response)
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?]));
         }
     }
+
+    // Route to ReviewChannel for human review.
+    let interaction_req = InteractionRequest::draft_review(pkg_id, &goal.title, artifact_count)
+        .with_goal_id(goal_run_id);
+
+    // If auto-approve was evaluated but denied, include blockers.
+    if let Some(auto_approve::AutoApproveDecision::Denied { ref blockers }) = auto_approve_decision
+    {
+        tracing::debug!(
+            draft_id = %pkg_id,
+            "Draft auto-approval denied, routing to human review: {:?}",
+            blockers,
+        );
+    }
+
+    let review_result = state.request_review(&interaction_req);
+
+    let (review_status, review_decision) = match &review_result {
+        Ok(resp) => {
+            let decision_str = format!("{}", resp.decision);
+            if decision_str == "approved" {
+                state.event_dispatcher.dispatch(&TaEvent::PrApproved {
+                    goal_run_id,
+                    pr_package_id: pkg_id,
+                    approved_by: "human".to_string(),
+                    timestamp: Utc::now(),
+                });
+
+                if goal.is_macro {
+                    if let Ok(Some(mut g)) = state.goal_store.get(goal_run_id) {
+                        if g.state == GoalRunState::PrReady {
+                            let _ = g.transition(GoalRunState::Running);
+                            let _ = state.goal_store.save(&g);
+                        }
+                    }
+                }
+            } else {
+                state.event_dispatcher.dispatch(&TaEvent::PrDenied {
+                    goal_run_id,
+                    pr_package_id: pkg_id,
+                    reason: resp
+                        .reasoning
+                        .clone()
+                        .unwrap_or_else(|| "denied".to_string()),
+                    denied_by: "human".to_string(),
+                    timestamp: Utc::now(),
+                });
+
+                let reject_event = DraftRejectEvent {
+                    goal_id: goal_run_id,
+                    draft_id: pkg_id,
+                    agent_framework: goal.agent_id.clone(),
+                    attempted: goal.title.clone(),
+                    rejection_reason: resp
+                        .reasoning
+                        .clone()
+                        .unwrap_or_else(|| "denied".to_string()),
+                    phase_id: goal.plan_phase.clone(),
+                };
+                let capture = AutoCapture::new(state.auto_capture_config.clone());
+                let _ = capture.on_draft_reject(&mut state.memory_store, &reject_event);
+            }
+            ("reviewed".to_string(), decision_str)
+        }
+        Err(_) => ("submitted".to_string(), "pending".to_string()),
+    };
+
+    let mut response = serde_json::json!({
+        "draft_id": pkg_id.to_string(),
+        "goal_run_id": goal_run_id.to_string(),
+        "status": review_status,
+        "decision": review_decision,
+        "message": if review_decision == "pending" {
+            "Draft submitted for human review. Use ta_draft with action: 'status' to check review progress."
+        } else {
+            "Draft reviewed through ReviewChannel."
+        },
+    });
+    // Observability: say why auto-approve did not apply (e.g. H9's
+    // "auto-approve refused: origin=cos"), not only that it didn't.
+    if let Some(auto_approve::AutoApproveDecision::Denied { ref blockers }) = auto_approve_decision
+    {
+        response["auto_approve_blockers"] = serde_json::json!(blockers);
+    }
+    Ok(CallToolResult::success(vec![Content::json(response)
+        .map_err(|e| {
+            McpError::internal_error(e.to_string(), None)
+        })?]))
 }
 
 fn handle_draft_status(
@@ -1255,5 +1382,224 @@ mod tests {
     fn draft_within_max_lines_changed_is_still_auto_approved() {
         let response = submit_with_line_limit("one\ntwo\n", 5);
         assert_eq!(response["status"], "auto_approved", "{response}");
+    }
+
+    // ── Verification commands: lock, timeout, sandbox ───────────────────────
+
+    /// Submit a draft under auto-approve with `require_tests_pass` and the given
+    /// conditions applied. `on_started` runs on the calling thread once the
+    /// test command has created `<workspace>/started`, while submit is still
+    /// running on another thread.
+    fn submit_with_verification(
+        configure: impl FnOnce(&mut ta_policy::document::AutoApproveConditions),
+        on_started: impl FnOnce(&std::sync::Arc<std::sync::Mutex<GatewayState>>),
+    ) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let state_arc = make_state(dir.path());
+        let mut doc = ta_policy::PolicyDocument::default();
+        doc.defaults.auto_approve.drafts.enabled = true;
+        let conditions = &mut doc.defaults.auto_approve.drafts.conditions;
+        conditions.require_tests_pass = true;
+        configure(conditions);
+        std::fs::create_dir_all(dir.path().join(".ta")).unwrap();
+        std::fs::write(
+            dir.path().join(".ta/policy.yaml"),
+            serde_yaml::to_string(&doc).unwrap(),
+        )
+        .unwrap();
+        let goal_run_id = {
+            let mut state = state_arc.lock().unwrap();
+            state.set_review_channel(Box::new(ta_changeset::AutoApproveChannel::new()));
+            let goal = state.start_goal("t", "o", "test-agent").unwrap();
+            state
+                .connectors
+                .get_mut(&goal.goal_run_id)
+                .unwrap()
+                .write_patch("a.txt", b"one\n")
+                .unwrap();
+            goal.goal_run_id
+        };
+        let call = |action: &str| {
+            handle_draft(
+                &state_arc,
+                DraftToolParams {
+                    action: action.to_string(),
+                    goal_run_id: Some(goal_run_id.to_string()),
+                    summary: Some("verify".to_string()),
+                    draft_id: None,
+                    require_review: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("ta_draft {action} failed: {}", e.message))
+        };
+        call("build");
+        let staging = {
+            let state = state_arc.lock().unwrap();
+            state
+                .goal_store
+                .get(goal_run_id)
+                .unwrap()
+                .unwrap()
+                .workspace_path
+        };
+        let submitter = state_arc.clone();
+        let handle = std::thread::spawn(move || {
+            handle_draft(
+                &submitter,
+                DraftToolParams {
+                    action: "submit".to_string(),
+                    goal_run_id: Some(goal_run_id.to_string()),
+                    summary: None,
+                    draft_id: None,
+                    require_review: None,
+                },
+            )
+            .unwrap()
+        });
+        let started = staging.join("started");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !started.exists() && std::time::Instant::now() < deadline && !handle.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if started.exists() {
+            on_started(&state_arc);
+        }
+        let result = handle.join().unwrap();
+        let text = match &result.content[0].raw {
+            rmcp::model::RawContent::Text(t) => t.text.clone(),
+            other => panic!("unexpected content: {other:?}"),
+        };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn verification_commands_run_without_holding_the_state_lock() {
+        let lock_was_free = std::sync::atomic::AtomicBool::new(false);
+        let response = submit_with_verification(
+            |c| {
+                c.test_command = "touch started; sleep 2".to_string();
+                c.verify_unsandboxed = true;
+            },
+            |state| {
+                // The test command is mid-run: another gateway call must get in.
+                lock_was_free.store(
+                    state.try_lock().is_ok(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            },
+        );
+        assert!(
+            lock_was_free.load(std::sync::atomic::Ordering::SeqCst),
+            "the gateway state lock was held while the verification command ran"
+        );
+        assert_eq!(response["status"], "auto_approved", "{response}");
+    }
+
+    #[test]
+    fn verification_timeout_declines_auto_approve_and_says_why() {
+        let started = std::time::Instant::now();
+        let response = submit_with_verification(
+            |c| {
+                c.test_command = "touch started; sleep 30".to_string();
+                c.verify_unsandboxed = true;
+                c.verification_timeout_secs = 1;
+            },
+            |_| {},
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        assert_ne!(response["status"], "auto_approved", "{response}");
+        let blockers = response["auto_approve_blockers"].to_string();
+        assert!(blockers.contains("timed out after 1s"), "{blockers}");
+    }
+
+    #[test]
+    fn failing_verification_command_declines_auto_approve() {
+        let response = submit_with_verification(
+            |c| {
+                c.test_command = "echo broken-test-output; exit 1".to_string();
+                c.verify_unsandboxed = true;
+            },
+            |_| {},
+        );
+        assert_ne!(response["status"], "auto_approved", "{response}");
+        let blockers = response["auto_approve_blockers"].to_string();
+        assert!(blockers.contains("broken-test-output"), "{blockers}");
+    }
+
+    fn plan_for(
+        dir: &std::path::Path,
+        configure: impl FnOnce(&mut ta_policy::document::AutoApproveConditions),
+    ) -> VerifyPlan {
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let mut conditions = ta_policy::document::AutoApproveConditions {
+            require_tests_pass: true,
+            ..Default::default()
+        };
+        configure(&mut conditions);
+        VerifyPlan {
+            conditions,
+            staging,
+            project_root: dir.join("proj"),
+            state_dir: None,
+            user_home: None,
+            env: std::collections::HashMap::from([(
+                "PATH".to_string(),
+                "/usr/bin:/bin".to_string(),
+            )]),
+            goal_id: "g1".to_string(),
+        }
+    }
+
+    #[test]
+    fn without_a_sandbox_verification_is_declined_and_nothing_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let plan = plan_for(dir.path(), |c| {
+            c.test_command = format!("touch {}", marker.display());
+        });
+        let err = run_verification(&plan, ta_runtime::SandboxProvider::None).unwrap_err();
+        assert!(err.contains("no usable OS sandbox"), "{err}");
+        assert!(err.contains("verify_unsandboxed"), "{err}");
+        assert!(!marker.exists(), "the command ran without a sandbox");
+    }
+
+    #[test]
+    fn unsandboxed_opt_out_runs_the_command_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let plan = plan_for(dir.path(), |c| {
+            c.test_command = format!("touch {}", marker.display());
+            c.verify_unsandboxed = true;
+        });
+        let reasons = run_verification(&plan, ta_runtime::SandboxProvider::None).unwrap();
+        assert!(marker.exists());
+        assert!(reasons[0].contains("UNSANDBOXED"), "{reasons:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandboxed_verification_does_not_see_the_callers_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = plan_for(dir.path(), |c| {
+            c.test_command = "test \"$TA_TEST_SECRET\" = '' && echo ok > wrote".to_string();
+        });
+        plan.env
+            .insert("TA_TEST_SECRET".to_string(), "sentinel".to_string());
+        let provider = ta_runtime::verify_sandbox::detect_provider();
+        match run_verification(&plan, provider) {
+            Ok(reasons) => {
+                assert!(reasons[0].contains("sandboxed"), "{reasons:?}");
+                assert!(plan.staging.join("wrote").exists());
+            }
+            Err(e) if e.contains("sandbox_apply") || e.contains("Operation not permitted") => {
+                assert!(
+                    std::env::var("TA_REQUIRE_SANDBOX_CONFORMANCE").as_deref() != Ok("1"),
+                    "{e}"
+                );
+                eprintln!("SKIP: sandbox-exec cannot run here: {e}");
+            }
+            Err(e) => panic!("{e}"),
+        }
     }
 }

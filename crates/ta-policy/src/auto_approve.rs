@@ -483,6 +483,10 @@ fn merge_conditions(
         } else {
             overlay.lint_command.clone()
         },
+        // Loosening switches: an agent block can narrow, never widen, what the
+        // verification sandbox allows, so both sides must opt in.
+        verify_allow_network: base.verify_allow_network && overlay.verify_allow_network,
+        verify_unsandboxed: base.verify_unsandboxed && overlay.verify_unsandboxed,
         // Intersection of allowed phases (more restrictive). An empty list means
         // "any phase", so two lists that share nothing must not collapse to empty:
         // they keep a placeholder no real phase equals, so every draft is refused.
@@ -894,5 +898,40 @@ mod tests {
         let cfg = effective_draft_config(&doc, "narrow-agent");
         assert_eq!(cfg.conditions.test_command, "make agent-check");
         assert_eq!(cfg.conditions.lint_command, "make lint");
+    }
+
+    #[test]
+    fn agent_override_cannot_enable_unsandboxed_or_network_verification() {
+        let mut doc = make_doc(true);
+        doc.agents.insert(
+            "loose-agent".to_string(),
+            agent_override_with(AutoApproveConditions {
+                verify_unsandboxed: true,
+                verify_allow_network: true,
+                ..Default::default()
+            }),
+        );
+        let cfg = effective_draft_config(&doc, "loose-agent");
+        assert!(!cfg.conditions.verify_unsandboxed);
+        assert!(!cfg.conditions.verify_allow_network);
+
+        // Both sides must opt in.
+        doc.defaults
+            .auto_approve
+            .drafts
+            .conditions
+            .verify_unsandboxed = true;
+        doc.agents.insert(
+            "both".to_string(),
+            agent_override_with(AutoApproveConditions {
+                verify_unsandboxed: true,
+                ..Default::default()
+            }),
+        );
+        assert!(
+            effective_draft_config(&doc, "both")
+                .conditions
+                .verify_unsandboxed
+        );
     }
 }

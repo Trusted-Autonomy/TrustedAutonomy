@@ -5851,6 +5851,7 @@ dependencies = [
  "ta-plan",
  "ta-plan-wayfinder",
  "ta-policy",
+ "ta-runtime",
  "ta-session",
  "ta-submit",
  "ta-task-intake",

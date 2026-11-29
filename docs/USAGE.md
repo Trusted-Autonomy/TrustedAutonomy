@@ -5621,6 +5621,25 @@ When `auto_apply: true` is set, auto-approved drafts are also applied to the sou
 
 When `require_tests_pass` or `require_clean_clippy` is enabled, TA runs verification commands (`cargo test`, `cargo clippy`) in the staging workspace before auto-approving. If any verification step fails, the draft falls through to human review instead of being auto-approved.
 
+**Verification runs in the OS sandbox.** The commands run agent-written code (tests, `build.rs`, proc macros), so TA confines them with the same sandbox it uses for agents:
+
+- Writes are limited to the goal's staging directory and a private scratch directory; nothing under your real project or `.ta/` is writable.
+- Credential stores under your home (`~/.ssh`, `~/.aws`, `~/.config/ta`, keychains), the TA state directory and your real project source are unreadable. On macOS the rest of your home is unreadable too, except the Rust toolchain (`~/.cargo`, `~/.rustup`).
+- The environment is reduced to `PATH`, locale and toolchain variables; `HOME` and `TMPDIR` point at the scratch directory. Tokens, cloud credentials and `TA_*` variables are not passed.
+- The network is blocked. If your test or lint command has to download dependencies, opt in with `verify_allow_network: true`; the command then reaches any host.
+- The commands run without holding the gateway lock, so other tool calls keep being served. Each command is killed, with everything it started, after `verification_timeout_secs` (default 300), and a timeout counts as a failed verification. The reason, with the last few KB of output, is shown in the review request.
+
+```yaml
+        require_tests_pass: true
+        test_command: "cargo test --workspace --offline"
+        verification_timeout_secs: 900
+        verify_allow_network: false   # default
+```
+
+If the host has no usable sandbox, the commands are not run and the draft goes to human review with the reason. To run them anyway, as your user with your full environment and network, set `verify_unsandboxed: true`; TA logs a warning each time. Only do this for code you trust.
+
+A per-agent override under `agents.<name>.auto_approve` keeps the project's `test_command` and `lint_command` unless it sets its own, and can narrow but never widen `verify_allow_network` or `verify_unsandboxed`.
+
 All auto-approval decisions are recorded in the audit log with an `auto_approval` action, including which conditions were evaluated and whether verification passed.
 
 To force human review regardless of policy (e.g., for sensitive changes), pass `--require-review` on apply:
