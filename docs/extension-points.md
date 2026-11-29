@@ -52,16 +52,9 @@ mediators:
 
 **Format**: YAML files at well-known paths.
 
-**Policy cascade** (layers that stack, each can tighten but never loosen):
+**Project policy**: `.ta/policy.yaml` applies to all agents and goals and is the only policy file merged into the policy document. Per-goal scope comes from an access constitution (`.ta/constitutions/goal-<id>.yaml`), which is enforced separately.
 
-| Layer | Path | Scope |
-|---|---|---|
-| Project policy | `.ta/policy.yaml` | All agents, all goals |
-| Workflow policy | `.ta/workflows/<name>.yaml` | Per-workflow (e.g., code-review, email-triage) |
-| Agent profile | `agents/<name>.yaml` | Per-agent framework |
-| Goal constitution | `.ta/constitutions/goal-<id>.yaml` | Per-goal |
-
-**How to generate policy**: Write YAML by hand, or use an external tool (like the paid Policy Studio) to generate it. TA's `PolicyCompiler` validates and merges all layers at runtime.
+**How to generate policy**: Write YAML by hand, or use an external tool (like the paid Policy Studio) to generate it. TA's `PolicyCompiler` compiles an agent's alignment profile into the capability manifest the policy engine enforces.
 
 **Key types projects generate**:
 - `AlignmentProfile` — agent capability declarations (bounded actions, forbidden actions, escalation triggers)

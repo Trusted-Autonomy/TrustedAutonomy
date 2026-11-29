@@ -155,7 +155,7 @@ So there are two disconnected systems: the vault's token/scope/TTL primitives (r
 
 ### 5.3 Policy layer governs approval, not credential reachability
 
-`ta-policy::AccessFilter` (glob allow/deny, deny wins, empty-allow = allow-all) and `PolicyCascade` (`cascade.rs`, six layers — built-in → project → workflow → agent profile → goal constitution → CLI flags — strictly tighten-only, a layer may add restrictions but never loosen) decide, via `SchemePolicy`, whether a proposed *action* needs human approval, has a budget/action-count ceiling, or requires some credential to exist for its URI scheme. This governs actions, not which secrets a process can technically read.
+`ta-policy::AccessFilter` (glob allow/deny, deny wins, empty-allow = allow-all) and the `PolicyDocument` loaded from `.ta/policy.yaml` (no other policy file is merged into it) decide, via `SchemePolicy`, whether a proposed *action* needs human approval, has a budget/action-count ceiling, or requires some credential to exist for its URI scheme. This governs actions, not which secrets a process can technically read.
 
 `ta-goal::security::SecurityLevel` (Low/Mid/High) is a per-goal posture knob — sandboxing strictness, audit-chain signing, secret-scan blocking threshold, forbidden Bash patterns — not a credential-scope binding.
 
@@ -179,7 +179,7 @@ No code path was found that pipes `Credential.secret` or `ScopedCredential.value
 
 ### 5.8 Bottom line
 
-No biscuit tokens; no cryptographically-enforced least privilege today. The actual chain is: plaintext-JSON local vault → plaintext env-var injection into the agent's process → policy cascade deciding whether an *action* needs approval (not whether a credential is reachable) → post-hoc MCP-call capture for human review → regex/entropy scan of diffs before apply. The vault's capability-token primitives (scoped, expiring, revocable) exist and are a natural on-ramp to real least-privilege enforcement, but are unwired end-to-end today. The two highest-leverage gaps if/when this becomes a priority: §5.2 (`ScopedCredential.scopes` declared but not enforced) and §5.6 (swarm fan-out has zero credential isolation).
+No biscuit tokens; no cryptographically-enforced least privilege today. The actual chain is: plaintext-JSON local vault → plaintext env-var injection into the agent's process → policy document deciding whether an *action* needs approval (not whether a credential is reachable) → post-hoc MCP-call capture for human review → regex/entropy scan of diffs before apply. The vault's capability-token primitives (scoped, expiring, revocable) exist and are a natural on-ramp to real least-privilege enforcement, but are unwired end-to-end today. The two highest-leverage gaps if/when this becomes a priority: §5.2 (`ScopedCredential.scopes` declared but not enforced) and §5.6 (swarm fan-out has zero credential isolation).
 
 ---
 

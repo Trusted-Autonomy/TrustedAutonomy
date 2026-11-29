@@ -663,7 +663,7 @@ Multiple agents can work simultaneously. Each gets an isolated GoalRun with its 
 crates/
   ta-audit/             Append-only event log + SHA-256 hash chain
   ta-changeset/         Draft package model, review channels, channel registry
-  ta-policy/            Capability engine + policy document cascade
+  ta-policy/            Capability engine + policy document
   ta-workspace/         Staging + overlay workspace manager
   ta-goal/              GoalRun lifecycle state machine + event dispatch
   ta-mcp-gateway/       MCP server — tool handlers, policy enforcement
@@ -708,7 +708,7 @@ For the full per-phase development plan, see [PLAN.md](PLAN.md) or run `ta plan 
 - Credential vault and identity broker
 - Append-only audit log with SHA-256 hash chain
 - URI-aware pattern matching (scheme-scoped — `src/**` can never match `gmail://`)
-- Default-deny capability engine with glob pattern matching and policy cascade
+- Default-deny capability engine with glob pattern matching
 
 **Coming next** (see [PLAN.md](PLAN.md) for details):
 - Work Planner + Implementor split (v0.15.20) — decompose goals into tracked sub-plans

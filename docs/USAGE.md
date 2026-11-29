@@ -12834,7 +12834,7 @@ Sessions are stored in `.ta/sessions/<session-id>.json` and emit events (`Sessio
 
 ### Unified Policy Config
 
-All supervision configuration resolves to a single `PolicyDocument` loaded from `.ta/policy.yaml`. Configuration is merged from 6 layers, where each layer can tighten but never loosen restrictions.
+All supervision configuration resolves to a single `PolicyDocument` loaded from `.ta/policy.yaml`.
 
 ```yaml
 # .ta/policy.yaml
@@ -12871,13 +12871,7 @@ budget:
   warn_at_percent: 80
 ```
 
-**Merge cascade** (each layer tightens, never loosens):
-1. Built-in defaults (Checkpoint level, auto-approve read-only)
-2. `.ta/policy.yaml` (project config)
-3. `.ta/workflows/<name>.yaml` (workflow overrides)
-4. `.ta/agents/<agent>.policy.yaml` (agent-specific)
-5. `.ta/constitutions/goal-<id>.yaml` (goal constitution)
-6. CLI overrides (`--strict`, `--auto-approve=false`)
+**Which files are read**: only `.ta/policy.yaml`, on top of the built-in defaults (Checkpoint level, auto-approve read-only). Policy files for a single workflow, agent or goal (`.ta/workflows/<name>.yaml`, `.ta/agents/<agent>.policy.yaml`, `.ta/constitutions/goal-<id>.yaml`) are not merged into this document, so putting restrictions there does not tighten it. Per-goal scope comes from the goal's access constitution, which is enforced separately.
 
 **Security levels**:
 - **Open**: Audit-only, no approvals required

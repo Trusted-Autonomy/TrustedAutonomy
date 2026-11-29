@@ -26,7 +26,6 @@
 pub mod alignment;
 pub mod business_budget;
 pub mod capability;
-pub mod cascade;
 pub mod chat_manifest;
 pub mod compiler;
 pub mod constitution;
@@ -47,7 +46,6 @@ pub use business_budget::{
     BudgetReservation, LedgerEntryKind, ReserveOutcome,
 };
 pub use capability::{CapabilityGrant, CapabilityManifest};
-pub use cascade::{CliOverrides, PolicyCascade};
 pub use chat_manifest::{
     chat_tool_resource, compile_chat_manifest, compile_chat_manifest_with_read_access,
     ChatReadAccess, CHAT_SCOPE_ALLOW_PREFIX, CHAT_SCOPE_DENY_PREFIX,
