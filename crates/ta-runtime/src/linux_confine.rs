@@ -11,7 +11,8 @@
 //             silent downgrade; the one exception (`auto`, used under bwrap
 //             where the mount namespace already confines the filesystem) says
 //             so on stderr.
-//   seccomp   A deny list: ptrace, process_vm_*, bpf, keyctl, io_uring,
+//   seccomp   A deny list: ptrace, process_vm_*, pidfd_getfd, process_madvise,
+//             kcmp, bpf, keyctl, io_uring,
 //             nested user namespaces, TIOCSTI, mount and module syscalls.
 //             Denied calls return EPERM (or are logged in diagnostic mode).
 //
@@ -181,6 +182,9 @@ pub const X86_64: ArchTable = ArchTable {
         ("ptrace", 101),
         ("process_vm_readv", 310),
         ("process_vm_writev", 311),
+        ("pidfd_getfd", 438),
+        ("process_madvise", 440),
+        ("kcmp", 312),
         ("bpf", 321),
         ("keyctl", 250),
         ("add_key", 248),
@@ -226,6 +230,9 @@ pub const AARCH64: ArchTable = ArchTable {
         ("ptrace", 117),
         ("process_vm_readv", 270),
         ("process_vm_writev", 271),
+        ("pidfd_getfd", 438),
+        ("process_madvise", 440),
+        ("kcmp", 272),
         ("bpf", 280),
         ("keyctl", 219),
         ("add_key", 217),
@@ -1074,6 +1081,9 @@ mod tests {
             "io_uring_setup",
             "io_uring_enter",
             "io_uring_register",
+            "pidfd_getfd",
+            "process_madvise",
+            "kcmp",
         ] {
             assert_eq!(run(nr(arch, name), z), DENY, "{name}");
         }
@@ -1159,6 +1169,20 @@ mod tests {
         assert_eq!(AARCH64.clone, 220);
         assert_eq!(X86_64.ioctl, 16);
         assert_eq!(AARCH64.ioctl, 29);
+    }
+
+    #[test]
+    fn cross_process_fd_and_inspection_calls_are_pinned() {
+        // pidfd_getfd / process_madvise / kcmp act on other processes the way
+        // ptrace and process_vm_* do. Numbers: syscall_64.tbl and the
+        // asm-generic table (pidfd_getfd 438 and process_madvise 440 are shared;
+        // kcmp differs).
+        assert_eq!(nr(&X86_64, "pidfd_getfd"), 438);
+        assert_eq!(nr(&AARCH64, "pidfd_getfd"), 438);
+        assert_eq!(nr(&X86_64, "process_madvise"), 440);
+        assert_eq!(nr(&AARCH64, "process_madvise"), 440);
+        assert_eq!(nr(&X86_64, "kcmp"), 312);
+        assert_eq!(nr(&AARCH64, "kcmp"), 272);
     }
 
     #[test]
