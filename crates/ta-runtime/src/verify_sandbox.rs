@@ -281,18 +281,12 @@ pub(crate) fn build_policy(
 
 /// The scrubbed environment of the command.
 pub(crate) fn build_env(req: &VerifyRequest<'_>, scratch_home: &Path) -> HashMap<String, String> {
-    let mut inherited: HashMap<String, String> = req
+    let inherited: HashMap<String, String> = req
         .inherited_env
         .iter()
         .filter(|(k, _)| is_verify_env_allowed(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    // HOME moves to the scratch dir, so the toolchain homes must be named.
-    for (var, dir) in toolchain_dirs(req) {
-        inherited
-            .entry(var)
-            .or_insert_with(|| dir.to_string_lossy().into_owned());
-    }
     let mut protected = vec![req.project_root.to_path_buf()];
     protected.extend(req.state_dir.map(Path::to_path_buf));
     let scrub = EnvScrub {
@@ -303,7 +297,17 @@ pub(crate) fn build_env(req: &VerifyRequest<'_>, scratch_home: &Path) -> HashMap
         mcp_endpoint: None,
         connection_token: None,
     };
-    scrub_env(&inherited, &HashMap::new(), &scrub).env
+    let mut env = scrub_env(&inherited, &HashMap::new(), &scrub).env;
+    // HOME moves to the scratch dir, so rustup/cargo would find no toolchains and no
+    // default there. The scrub's own allowlist drops these, so they are added after it:
+    // the homes by path (read-only in the policy) and the toolchain name.
+    for (var, dir) in toolchain_dirs(req) {
+        env.insert(var, dir.to_string_lossy().into_owned());
+    }
+    if let Some(toolchain) = req.inherited_env.get("RUSTUP_TOOLCHAIN") {
+        env.insert("RUSTUP_TOOLCHAIN".to_string(), toolchain.clone());
+    }
+    env
 }
 
 /// Run `req.command` inside the sandbox of `provider`. Never runs it unconfined:
@@ -1114,8 +1118,31 @@ mod tests {
         assert_eq!(env["HOME"], scratch.to_string_lossy());
     }
 
+    #[test]
+    fn toolchain_selection_survives_the_move_of_home_to_the_scratch_dir() {
+        let w = world();
+        let cargo_home = w.outside.join("real-cargo");
+        let rustup_home = w.outside.join("real-rustup");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::create_dir_all(&rustup_home).unwrap();
+        let mut inherited = w.env.clone();
+        inherited.insert("CARGO_HOME".into(), cargo_home.to_string_lossy().into());
+        inherited.insert("RUSTUP_HOME".into(), rustup_home.to_string_lossy().into());
+        inherited.insert("RUSTUP_TOOLCHAIN".into(), "1.97.0".into());
+        let mut req = request(&w, "true", 5);
+        req.inherited_env = &inherited;
+        let scratch = w.outside.join("scratch");
+        let env = build_env(&req, &scratch);
+        // HOME moves to the scratch dir, so rustup would find no toolchains and no
+        // default there unless these reach the command.
+        assert_eq!(env["RUSTUP_HOME"], rustup_home.to_string_lossy());
+        assert_eq!(env["CARGO_HOME"], cargo_home.to_string_lossy());
+        assert_eq!(env["RUSTUP_TOOLCHAIN"], "1.97.0");
+    }
+
     // ── Rust prefetch ───────────────────────────────────────────────────────
 
+    #[cfg(unix)]
     const VENDOR_SNIPPET: &str = "[source.crates-io]\\nreplace-with = \"vendored-sources\"\\n\\n\
         [source.\"git+https://example.invalid/x\"]\\ngit = \"https://example.invalid/x\"\\n\
         replace-with = \"vendored-sources\"\\n\\n[source.vendored-sources]\\n\
@@ -1151,11 +1178,13 @@ mod tests {
         (env, rec)
     }
 
+    #[cfg(unix)]
     fn make_rust_project(w: &World) {
         std::fs::write(w.staging.join("Cargo.toml"), "[package]\nname = \"t\"\n").unwrap();
         std::fs::write(w.staging.join("Cargo.lock"), "version = 3\n").unwrap();
     }
 
+    #[cfg(unix)]
     fn scratch_dirs(w: &World) -> (PathBuf, PathBuf) {
         let scratch = w.outside.join("scratch");
         let home = scratch.join("home");
