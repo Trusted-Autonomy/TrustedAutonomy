@@ -323,14 +323,17 @@ mod tests {
 
     #[test]
     fn more_credential_shapes_in_text_are_redacted() {
-        for tok in [
-            "sk-proj-abcdefghijklmnop1234",
-            "ghu_abcdefghijklmnop1234",
-            "ghr_abcdefghijklmnop1234",
-            "xoxs-abcdefghijklmnop1234",
-            "glpat-abcdefghijklmnop1234",
-            "AKIAABCDEFGHIJKLMNOP",
+        // Built at runtime so no key-shaped literal sits in the source tree.
+        for (prefix, body) in [
+            ("sk-", "proj-abcdefghijklmnop1234"),
+            ("ghu_", "abcdefghijklmnop1234"),
+            ("ghr_", "abcdefghijklmnop1234"),
+            ("xoxs-", "abcdefghijklmnop1234"),
+            ("glpat-", "abcdefghijklmnop1234"),
+            ("AK", "IAABCDEFGHIJKLMNOP"),
         ] {
+            let tok = format!("{prefix}{body}");
+            let tok = tok.as_str();
             let out = redact_text(&format!("key is {tok} ok"));
             assert!(!out.contains(tok), "{tok} leaked: {out}");
         }
