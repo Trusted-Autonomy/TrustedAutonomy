@@ -200,13 +200,14 @@ mod tests {
         impl<T: serde::de::DeserializeOwned> Probe<T> {
             const DESERIALIZE: bool = true;
         }
-        assert!(
-            !Probe::<ScopedCredential>::SERIALIZE,
-            "ScopedCredential must not implement Serialize: it would write the secret value"
-        );
-        assert!(
-            !Probe::<ScopedCredential>::DESERIALIZE,
-            "ScopedCredential must not implement Deserialize"
+        assert_eq!(
+            [
+                Probe::<ScopedCredential>::SERIALIZE,
+                Probe::<ScopedCredential>::DESERIALIZE
+            ],
+            [false, false],
+            "ScopedCredential must implement neither Serialize (it would write the secret \
+             value) nor Deserialize"
         );
     }
 }
