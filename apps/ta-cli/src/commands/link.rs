@@ -7,7 +7,9 @@
 //   - `ta link refresh [<name>]`  — re-read/re-fetch manifests
 //   - `ta link remove <name>`     — remove from .ta/links.toml
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use ta_mcp_gateway::GatewayConfig;
@@ -38,6 +40,9 @@ pub enum LinkCommands {
         /// Do not inject manifest into agent context at goal start.
         #[arg(long)]
         no_inject: bool,
+        /// Use your GitHub token for the repository without asking (it is not remembered).
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Show all linked projects.
     List,
@@ -49,6 +54,10 @@ pub enum LinkCommands {
     Refresh {
         /// Name of a specific link to refresh.
         name: Option<String>,
+        /// Use your GitHub token for the repositories in links.toml without asking
+        /// (it is not remembered). Without this, TA asks once per repository.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Remove a linked project by name.
     Remove {
@@ -66,6 +75,7 @@ pub fn execute(command: &LinkCommands, config: &GatewayConfig) -> anyhow::Result
             description,
             name,
             no_inject,
+            yes,
         } => execute_add(
             project_root,
             target,
@@ -73,10 +83,11 @@ pub fn execute(command: &LinkCommands, config: &GatewayConfig) -> anyhow::Result
             description.as_deref(),
             name.as_deref(),
             *no_inject,
+            *yes,
         ),
         LinkCommands::List => execute_list(project_root),
         LinkCommands::Status => execute_status(project_root),
-        LinkCommands::Refresh { name } => execute_refresh(project_root, name.as_deref()),
+        LinkCommands::Refresh { name, yes } => execute_refresh(project_root, name.as_deref(), *yes),
         LinkCommands::Remove { name } => execute_remove(project_root, name),
     }
 }
@@ -90,6 +101,7 @@ fn execute_add(
     description: Option<&str>,
     name_override: Option<&str>,
     no_inject: bool,
+    yes: bool,
 ) -> anyhow::Result<()> {
     let ta_dir = project_root.join(".ta");
     std::fs::create_dir_all(&ta_dir)?;
@@ -134,9 +146,13 @@ fn execute_add(
     if is_remote {
         if let Some(repo) = &link.repo {
             let cache_dir = project_root.join(".ta").join("link-cache");
-            if let Some(_manifest) =
-                ta_workspace::link_cache::force_refresh(&resolved_name, repo, &cache_dir)
-            {
+            let token = github_token_for(std::slice::from_ref(repo), yes);
+            if let Some(_manifest) = ta_workspace::link_cache::force_refresh(
+                &resolved_name,
+                repo,
+                &cache_dir,
+                token.as_deref(),
+            ) {
                 println!(
                     "Fetched manifest for '{}' into .ta/link-cache/",
                     resolved_name
@@ -254,7 +270,7 @@ fn execute_status(project_root: &Path) -> anyhow::Result<()> {
 
 // ── refresh ───────────────────────────────────────────────────────────────────
 
-fn execute_refresh(project_root: &Path, name: Option<&str>) -> anyhow::Result<()> {
+fn execute_refresh(project_root: &Path, name: Option<&str>, yes: bool) -> anyhow::Result<()> {
     let links = ta_workspace::links::load(project_root);
     let cache_dir = project_root.join(".ta").join("link-cache");
     std::fs::create_dir_all(&cache_dir)?;
@@ -271,12 +287,26 @@ fn execute_refresh(project_root: &Path, name: Option<&str>) -> anyhow::Result<()
         links.iter().collect()
     };
 
+    // One decision for the whole run, made before the first request: the
+    // user's GitHub token is only sent to repositories they have approved.
+    let repos: Vec<String> = to_refresh.iter().filter_map(|l| l.repo.clone()).collect();
+    let token = if repos.is_empty() {
+        None
+    } else {
+        github_token_for(&repos, yes)
+    };
+
     let mut refreshed = 0usize;
     let mut skipped = 0usize;
 
     for link in to_refresh {
         if let Some(repo) = &link.repo {
-            match ta_workspace::link_cache::force_refresh(&link.name, repo, &cache_dir) {
+            match ta_workspace::link_cache::force_refresh(
+                &link.name,
+                repo,
+                &cache_dir,
+                token.as_deref(),
+            ) {
                 Some(_) => {
                     println!("  refreshed '{}' from {}", link.name, repo);
                     refreshed += 1;
@@ -376,6 +406,169 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+// ── GitHub token gate ─────────────────────────────────────────────────────────
+//
+// `.ta/links.toml` is project content: a cloned project chooses which GitHub
+// repositories `ta link add/refresh` contact. The user's GitHub token is only
+// sent to a repository after the user approved it (interactive prompt, then
+// remembered in the per-user state dir) or passed `--yes` for this run.
+// Otherwise the fetch is made without a token, which still works for public
+// repositories.
+
+/// Per-user list of repositories the user approved for token use, one
+/// lowercase `owner/repo` per line, kept in the user state directory.
+const TRUSTED_LINKS_FILE: &str = "trusted-links.txt";
+
+fn load_trusted(path: &Path) -> BTreeSet<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn trust_repos(path: &Path, slugs: &[String]) -> std::io::Result<()> {
+    let mut all = load_trusted(path);
+    all.extend(slugs.iter().cloned());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut body =
+        String::from("# Repositories approved for use of your GitHub token by `ta link`.\n");
+    for slug in all {
+        body.push_str(&slug);
+        body.push('\n');
+    }
+    std::fs::write(path, body)
+}
+
+struct TokenGate<'a> {
+    /// `--yes`: approve for this run only.
+    yes: bool,
+    /// Whether a person can answer a prompt.
+    interactive: bool,
+    /// The trust list file, or why it could not be located.
+    trust_file: Result<PathBuf, String>,
+    /// Asks the user about the not-yet-trusted repositories.
+    confirm: &'a mut dyn FnMut(&[String]) -> bool,
+    /// Looks up the user's GitHub token. Only called once use is approved.
+    token_source: &'a dyn Fn() -> Option<String>,
+}
+
+struct TokenDecision {
+    token: Option<String>,
+    notices: Vec<String>,
+}
+
+fn decide_token(repos: &[String], gate: &mut TokenGate<'_>) -> TokenDecision {
+    let slugs: BTreeSet<String> = repos
+        .iter()
+        .filter_map(|r| ta_workspace::link_cache::repo_slug(r))
+        .collect();
+    let mut notices = Vec::new();
+    if slugs.is_empty() {
+        return TokenDecision {
+            token: None,
+            notices,
+        };
+    }
+
+    let trusted = match &gate.trust_file {
+        Ok(p) => load_trusted(p),
+        Err(_) => BTreeSet::new(),
+    };
+    let untrusted: Vec<String> = slugs.difference(&trusted).cloned().collect();
+    let list = untrusted.join(", ");
+
+    let approved = if untrusted.is_empty() || gate.yes {
+        true
+    } else if gate.interactive {
+        if (gate.confirm)(&untrusted) {
+            match &gate.trust_file {
+                Ok(p) => {
+                    if let Err(e) = trust_repos(p, &untrusted) {
+                        notices.push(format!(
+                            "Could not save your approval to {}: {}. You will be asked again next time.",
+                            p.display(),
+                            e
+                        ));
+                    }
+                }
+                Err(reason) => notices.push(format!(
+                    "Your approval was not saved because the per-user state directory could not be \
+                     located ({reason}). You will be asked again next time; set TA_USER_STATE_DIR \
+                     to an absolute path to fix this."
+                )),
+            }
+            true
+        } else {
+            notices.push(format!(
+                "Not using your GitHub token for {list}; fetching without credentials \
+                 (public repositories still work)."
+            ));
+            false
+        }
+    } else {
+        notices.push(format!(
+            "Not using your GitHub token for {list}: .ta/links.toml in this project names them and \
+             you have not approved them, and there is no terminal to ask on. Fetching without \
+             credentials (public repositories still work). To approve, run the command in a \
+             terminal, or pass --yes."
+        ));
+        false
+    };
+
+    TokenDecision {
+        token: if approved {
+            (gate.token_source)()
+        } else {
+            None
+        },
+        notices,
+    }
+}
+
+fn prompt_trust(repos: &[String]) -> bool {
+    eprintln!("This project's .ta/links.toml makes TA contact these GitHub repositories:");
+    for r in repos {
+        eprintln!("  - {r}");
+    }
+    eprintln!(
+        "Your GitHub token (GITHUB_TOKEN or `gh auth token`) would be sent with those requests."
+    );
+    eprint!("Allow this, and remember the choice for these repositories? [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// The GitHub token to use for fetching `repos`, or `None` to fetch without
+/// credentials (the reason is printed).
+fn github_token_for(repos: &[String], yes: bool) -> Option<String> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let trust_file = ta_credentials::human::user_state_dir()
+        .map(|d| d.join(TRUSTED_LINKS_FILE))
+        .map_err(|e| e.to_string());
+    let mut confirm = prompt_trust;
+    let mut gate = TokenGate {
+        yes,
+        interactive,
+        trust_file,
+        confirm: &mut confirm,
+        token_source: &ta_workspace::link_cache::resolve_github_token,
+    };
+    let decision = decide_token(repos, &mut gate);
+    for notice in &decision.notices {
+        eprintln!("{notice}");
+    }
+    decision.token
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -448,5 +641,171 @@ mod tests {
         let config = GatewayConfig::for_project(dir.path());
         let result = execute(&LinkCommands::Status, &config);
         assert!(result.is_ok());
+    }
+
+    fn gate<'a>(
+        trust_file: Result<PathBuf, String>,
+        yes: bool,
+        interactive: bool,
+        confirm: &'a mut dyn FnMut(&[String]) -> bool,
+        token_source: &'a dyn Fn() -> Option<String>,
+    ) -> TokenGate<'a> {
+        TokenGate {
+            yes,
+            interactive,
+            trust_file,
+            confirm,
+            token_source,
+        }
+    }
+
+    fn repos(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn trust_list_round_trips_and_is_case_insensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join(TRUSTED_LINKS_FILE);
+        assert!(load_trusted(&path).is_empty(), "missing file is empty");
+        trust_repos(&path, &["org/one".into()]).unwrap();
+        trust_repos(&path, &["org/two".into(), "org/one".into()]).unwrap();
+        std::fs::write(
+            &path,
+            format!("{}  ORG/Three \n", std::fs::read_to_string(&path).unwrap()),
+        )
+        .unwrap();
+        let trusted = load_trusted(&path);
+        assert_eq!(
+            trusted.into_iter().collect::<Vec<_>>(),
+            vec!["org/one", "org/three", "org/two"]
+        );
+    }
+
+    #[test]
+    fn untrusted_repo_without_a_terminal_gets_no_token_and_a_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = dir.path().join(TRUSTED_LINKS_FILE);
+        let asked = std::cell::Cell::new(0);
+        let looked_up = std::cell::Cell::new(0);
+        let mut confirm = |_: &[String]| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let source = || {
+            looked_up.set(looked_up.get() + 1);
+            Some("secret".to_string())
+        };
+        let mut g = gate(Ok(trust.clone()), false, false, &mut confirm, &source);
+        let d = decide_token(&repos(&["github:Evil/Repo"]), &mut g);
+        assert_eq!(d.token, None);
+        assert_eq!(asked.get(), 0, "must not prompt without a terminal");
+        assert_eq!(looked_up.get(), 0, "token must not even be looked up");
+        assert!(d.notices[0].contains("evil/repo"), "{:?}", d.notices);
+        assert!(d.notices[0].contains("--yes"), "{:?}", d.notices);
+        assert!(!trust.exists(), "nothing is trusted implicitly");
+
+        // The fetch that follows carries no token.
+        let cache = dir.path().join("cache");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let fetch = |_: &str, t: Option<&str>| {
+            seen.borrow_mut().push(t.map(str::to_string));
+            Some("m".to_string())
+        };
+        ta_workspace::link_cache::force_refresh_with(
+            "evil",
+            "github:Evil/Repo",
+            &cache,
+            d.token.as_deref(),
+            &fetch,
+        )
+        .unwrap();
+        assert_eq!(*seen.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn yes_flag_allows_the_token_for_this_run_without_remembering() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = dir.path().join(TRUSTED_LINKS_FILE);
+        let mut confirm = |_: &[String]| panic!("--yes must not prompt");
+        let source = || Some("secret".to_string());
+        let mut g = gate(Ok(trust.clone()), true, false, &mut confirm, &source);
+        let d = decide_token(&repos(&["github:org/repo"]), &mut g);
+        assert_eq!(d.token.as_deref(), Some("secret"));
+        assert!(!trust.exists(), "--yes is not remembered");
+    }
+
+    #[test]
+    fn interactive_approval_is_remembered_and_lists_only_untrusted_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = dir.path().join("s").join(TRUSTED_LINKS_FILE);
+        trust_repos(&trust, &["org/known".into()]).unwrap();
+        let shown = std::cell::RefCell::new(Vec::<String>::new());
+        let mut confirm = |r: &[String]| {
+            shown.borrow_mut().extend(r.iter().cloned());
+            true
+        };
+        let source = || Some("secret".to_string());
+        let mut g = gate(Ok(trust.clone()), false, true, &mut confirm, &source);
+        let d = decide_token(&repos(&["github:org/known", "github:org/new"]), &mut g);
+        assert_eq!(d.token.as_deref(), Some("secret"));
+        assert_eq!(*shown.borrow(), vec!["org/new"]);
+        assert!(d.notices.is_empty(), "{:?}", d.notices);
+
+        // Second run: everything is trusted, so no prompt is needed.
+        let mut no_prompt = |_: &[String]| panic!("already trusted");
+        let mut g = gate(Ok(trust), false, false, &mut no_prompt, &source);
+        let d = decide_token(&repos(&["github:org/known", "github:org/new"]), &mut g);
+        assert_eq!(d.token.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn declined_prompt_means_no_token_and_nothing_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust = dir.path().join(TRUSTED_LINKS_FILE);
+        let mut confirm = |_: &[String]| false;
+        let source = || panic!("token must not be looked up after a refusal");
+        let mut g = gate(Ok(trust.clone()), false, true, &mut confirm, &source);
+        let d = decide_token(&repos(&["github:org/repo"]), &mut g);
+        assert_eq!(d.token, None);
+        assert!(d.notices[0].contains("org/repo"), "{:?}", d.notices);
+        assert!(!trust.exists());
+    }
+
+    #[test]
+    fn unresolvable_state_dir_never_trusts_but_still_allows_a_confirmed_run() {
+        let mut confirm = |_: &[String]| true;
+        let source = || Some("secret".to_string());
+        let mut g = gate(
+            Err("HOME is not set".to_string()),
+            false,
+            true,
+            &mut confirm,
+            &source,
+        );
+        let d = decide_token(&repos(&["github:org/repo"]), &mut g);
+        assert_eq!(d.token.as_deref(), Some("secret"));
+        assert!(d.notices[0].contains("HOME is not set"), "{:?}", d.notices);
+
+        let mut no_prompt = |_: &[String]| panic!("not interactive");
+        let mut g = gate(
+            Err("HOME is not set".to_string()),
+            false,
+            false,
+            &mut no_prompt,
+            &source,
+        );
+        let d = decide_token(&repos(&["github:org/repo"]), &mut g);
+        assert_eq!(d.token, None, "no trust list means no implicit trust");
+    }
+
+    #[test]
+    fn invalid_repo_entries_need_no_token_decision() {
+        let mut confirm = |_: &[String]| panic!("nothing to ask");
+        let source = || panic!("no lookup");
+        let mut g = gate(Err("x".into()), false, true, &mut confirm, &source);
+        let d = decide_token(&repos(&["not-a-repo"]), &mut g);
+        assert_eq!(d.token, None);
+        assert!(d.notices.is_empty());
     }
 }

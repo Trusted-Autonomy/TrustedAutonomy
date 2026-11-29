@@ -15753,7 +15753,13 @@ ta link refresh pragma
 ta link refresh         # refresh all remote links
 ```
 
-Remote manifests require either `GITHUB_TOKEN` in your environment or `gh auth login` for private repositories. Public repositories work without authentication.
+Private repositories need `GITHUB_TOKEN` in your environment or `gh auth login`. Public repositories work without authentication.
+
+`.ta/links.toml` comes with the project, so a project you just cloned decides which repositories these commands contact. TA therefore does not send your GitHub token to a repository until you approve it:
+
+- In a terminal, `ta link add` / `ta link refresh` list the repositories they are about to contact with your token and ask once. Your answer is remembered per repository in `trusted-links.txt` in your per-user state directory (`~/.config/ta/human/`, or `$TA_USER_STATE_DIR`); edit or delete that file to withdraw approval.
+- `--yes` (`-y`) approves the repositories in that run only and does not remember them. Use it in scripts.
+- Without a terminal and without `--yes`, TA fetches without your token and prints why. Public repositories still work; private ones report "could not fetch".
 
 ### Manifest format
 
