@@ -328,14 +328,9 @@ fn load_access_token() -> Result<String, String> {
         return Ok(token);
     }
 
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|_| "Cannot determine home directory for credential lookup".to_string())?;
+    let secrets_dir = secrets_dir_with(&|k| std::env::var(k).ok())?;
 
-    let path = std::path::PathBuf::from(home)
-        .join(".config")
-        .join("ta")
-        .join("secrets")
+    let path = secrets_dir
         .join("ta-social_linkedin");
 
     if path.exists() {
@@ -348,6 +343,33 @@ fn load_access_token() -> Result<String, String> {
         "No LinkedIn access token found. Set {} or run: ta adapter setup social/linkedin",
         env_key
     ))
+}
+
+/// The per-user secrets directory (`<home>/.config/ta/secrets`). Home comes from
+/// `HOME`, else `USERPROFILE`; empty values count as unset and a relative home is
+/// rejected, so the lookup can never resolve against the working directory.
+/// (Plugins are separate crates; same rule as `ta_credentials::human::user_state_dir_with`.)
+fn secrets_dir_with(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<std::path::PathBuf, String> {
+    let home = env("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env("USERPROFILE").filter(|v| !v.is_empty()))
+        .ok_or_else(|| {
+            "Cannot determine the home directory for credential lookup: HOME/USERPROFILE is unset \
+             or empty. Set HOME to an absolute path, or provide the token through the \
+             TA_SECRET_* environment variable."
+                .to_string()
+        })?;
+    let home = std::path::PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err(format!(
+            "The home directory {home:?} is not an absolute path, so the credential file \
+             lookup would depend on the working directory. Set HOME to an absolute path, or \
+             provide the token through the TA_SECRET_* environment variable."
+        ));
+    }
+    Ok(home.join(".config").join("ta").join("secrets"))
 }
 
 // ---------------------------------------------------------------------------
@@ -511,4 +533,39 @@ fn respond(resp: Response) {
     });
     println!("{}", json);
     let _ = std::io::stdout().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_of<'a>(pairs: &'a [(&'a str, String)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn secrets_dir_requires_usable_home() {
+        assert!(secrets_dir_with(&env_of(&[])).is_err());
+        let empty = [("HOME", String::new()), ("USERPROFILE", String::new())];
+        let msg = secrets_dir_with(&env_of(&empty)).unwrap_err();
+        assert!(msg.contains("HOME"), "{msg}");
+        let rel = [("HOME", ".".to_string())];
+        let msg = secrets_dir_with(&env_of(&rel)).unwrap_err();
+        assert!(msg.contains("absolute"), "{msg}");
+    }
+
+    #[test]
+    fn secrets_dir_resolves_under_home() {
+        let home = std::env::temp_dir();
+        let h = [("HOME", home.display().to_string())];
+        assert_eq!(
+            secrets_dir_with(&env_of(&h)).unwrap(),
+            home.join(".config/ta/secrets")
+        );
+        let u = [("HOME", String::new()), ("USERPROFILE", home.display().to_string())];
+        assert_eq!(
+            secrets_dir_with(&env_of(&u)).unwrap(),
+            home.join(".config/ta/secrets")
+        );
+    }
 }
