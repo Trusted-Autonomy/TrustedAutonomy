@@ -1033,6 +1033,7 @@ mod tests {
         assert_ne!(one, sample_activity(&roots));
     }
 
+    #[cfg(unix)]
     #[test]
     fn timeout_kills_background_children_too() {
         let w = world();
