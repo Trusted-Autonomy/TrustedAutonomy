@@ -9736,9 +9736,11 @@ attestation = true
 # keys_dir defaults to .ta/keys/
 ```
 
-On first use, TA auto-generates a keypair:
+When TA starts with attestation enabled and no key exists yet, it generates a keypair:
 - `.ta/keys/attestation.pkcs8` — PKCS8 DER private key (keep private)
 - `.ta/keys/attestation.pub` — hex-encoded public key (safe to share)
+
+`ta audit verify-attestation` only reads an existing key. It never creates one; if no key is found it stops with the path it looked in and tells you to enable `[audit] attestation = true` (or point `--keys` at the right directory).
 
 Verify signatures:
 

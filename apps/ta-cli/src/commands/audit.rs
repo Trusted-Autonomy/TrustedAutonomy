@@ -1532,13 +1532,24 @@ fn execute_verify_attestation(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| config.workspace_root.join(".ta").join("keys"));
 
-    // Load or generate the software backend.
-    let backend = SoftwareAttestationBackend::load_or_generate(&keys_dir).map_err(|e| {
-        anyhow::anyhow!(
+    // Verification only reads a key. It must never create one: a freshly
+    // generated key could not have signed anything in the log, and writing
+    // key material from a read-only command is surprising.
+    let backend = SoftwareAttestationBackend::load(&keys_dir).map_err(|e| match e {
+        ta_audit::AttestationError::KeyMissing { path } => anyhow::anyhow!(
+            "No attestation signing key found at {} (looked in keys directory {}). \
+             `ta audit verify-attestation` only reads an existing key and never creates one. \
+             The key is created when audit signing is enabled: set `attestation = true` under \
+             `[audit]` in .ta/workflow.toml and start TA (for example run a goal), then verify \
+             again. If the key lives elsewhere, pass its directory with `--keys <dir>`.",
+            path.display(),
+            keys_dir.display()
+        ),
+        other => anyhow::anyhow!(
             "Failed to load attestation key from {}: {}",
             keys_dir.display(),
-            e
-        )
+            other
+        ),
     })?;
 
     let events = AuditLog::read_all(&path)?;
@@ -2044,5 +2055,38 @@ mod tests {
             &config,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn verify_attestation_without_a_key_errors_and_creates_no_key_material() {
+        let project = tempfile::tempdir().unwrap();
+        let config = GatewayConfig::for_project(project.path());
+        if let Some(parent) = config.audit_log.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&config.audit_log, "").unwrap();
+        let keys_dir = project.path().join(".ta").join("keys");
+
+        let err = execute_verify_attestation(&config, None, None, None)
+            .expect_err("verify must not succeed without a key");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("attestation.pkcs8"),
+            "names the key path: {msg}"
+        );
+        assert!(
+            msg.contains("attestation = true"),
+            "says how to create one: {msg}"
+        );
+        assert!(
+            !keys_dir.exists(),
+            "verify must not create the keys directory or any key file"
+        );
+
+        // An explicit --keys directory is not populated either.
+        let custom = project.path().join("other-keys");
+        let err = execute_verify_attestation(&config, None, None, custom.to_str()).unwrap_err();
+        assert!(format!("{err:#}").contains("attestation.pkcs8"));
+        assert!(!custom.exists());
     }
 }

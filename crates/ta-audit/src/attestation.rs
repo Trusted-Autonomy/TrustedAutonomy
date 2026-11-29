@@ -57,6 +57,8 @@ pub enum AttestationError {
     VerificationFailed,
     #[error("Invalid base64 signature: {0}")]
     InvalidSignature(String),
+    #[error("No attestation signing key found at {path}")]
+    KeyMissing { path: std::path::PathBuf },
 }
 
 // ─── AttestationRecord ───────────────────────────────────────────────────────
@@ -107,7 +109,37 @@ pub struct SoftwareAttestationBackend {
 }
 
 impl SoftwareAttestationBackend {
+    /// Load an existing key from `keys_dir` without ever creating one.
+    ///
+    /// For read-only paths such as verification: a missing key is an error
+    /// ([`AttestationError::KeyMissing`]) and nothing is written to disk.
+    pub fn load(keys_dir: &Path) -> Result<Self, AttestationError> {
+        let pkcs8_path = keys_dir.join("attestation.pkcs8");
+        if !pkcs8_path.exists() {
+            return Err(AttestationError::KeyMissing { path: pkcs8_path });
+        }
+        Self::load_existing(&pkcs8_path)
+    }
+
+    fn load_existing(pkcs8_path: &Path) -> Result<Self, AttestationError> {
+        let pkcs8_bytes =
+            std::fs::read(pkcs8_path).map_err(|source| AttestationError::KeyRead {
+                path: pkcs8_path.to_path_buf(),
+                source,
+            })?;
+        let key_pair = Ed25519KeyPair::from_pkcs8(&pkcs8_bytes)
+            .map_err(|e| AttestationError::InvalidKey(e.to_string()))?;
+        let public_key_bytes = key_pair.public_key().as_ref().to_vec();
+        Ok(Self {
+            key_pair,
+            public_key_bytes,
+        })
+    }
+
     /// Load an existing key from `keys_dir`, or generate a new one if absent.
+    ///
+    /// Only the signing side (the gateway with `[audit] attestation = true`)
+    /// should call this; verification uses [`Self::load`].
     ///
     /// Key files created:
     /// - `<keys_dir>/attestation.pkcs8` — PKCS8 DER private key (binary)
@@ -115,21 +147,8 @@ impl SoftwareAttestationBackend {
     pub fn load_or_generate(keys_dir: &Path) -> Result<Self, AttestationError> {
         let pkcs8_path = keys_dir.join("attestation.pkcs8");
         let pub_path = keys_dir.join("attestation.pub");
-
         if pkcs8_path.exists() {
-            // Load existing key.
-            let pkcs8_bytes =
-                std::fs::read(&pkcs8_path).map_err(|source| AttestationError::KeyRead {
-                    path: pkcs8_path.clone(),
-                    source,
-                })?;
-            let key_pair = Ed25519KeyPair::from_pkcs8(&pkcs8_bytes)
-                .map_err(|e| AttestationError::InvalidKey(e.to_string()))?;
-            let public_key_bytes = key_pair.public_key().as_ref().to_vec();
-            Ok(Self {
-                key_pair,
-                public_key_bytes,
-            })
+            Self::load_existing(&pkcs8_path)
         } else {
             // Generate new key.
             std::fs::create_dir_all(keys_dir).map_err(|source| AttestationError::KeyWrite {
@@ -257,6 +276,27 @@ mod tests {
             dir.path().join("attestation.pub").exists(),
             "public key file should exist"
         );
+    }
+
+    #[test]
+    fn load_without_a_key_errors_and_writes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let keys = dir.path().join("keys");
+        match SoftwareAttestationBackend::load(&keys) {
+            Err(AttestationError::KeyMissing { path }) => {
+                assert_eq!(path, keys.join("attestation.pkcs8"))
+            }
+            other => panic!("expected KeyMissing, got {:?}", other.err()),
+        }
+        assert!(!keys.exists(), "load must not create the keys directory");
+    }
+
+    #[test]
+    fn load_reads_a_key_made_by_load_or_generate() {
+        let dir = TempDir::new().unwrap();
+        let fp = make_backend(&dir).public_key_fingerprint();
+        let loaded = SoftwareAttestationBackend::load(dir.path()).unwrap();
+        assert_eq!(fp, loaded.public_key_fingerprint());
     }
 
     #[test]
