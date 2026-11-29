@@ -4076,10 +4076,13 @@ pub fn execute(
 
         // v0.16.3: Inject context.files declared in the agent manifest.
         if let Some(fw) = &resolved_framework {
-            let ctx_files = fw.resolved_context_files(&config.workspace_root);
-            for (declared_path, resolved_path) in &ctx_files {
+            let ctx_files = fw.resolve_context_files(&config.workspace_root);
+            for (declared_path, resolved_path) in &ctx_files.paths {
                 match std::fs::read_to_string(resolved_path) {
                     Ok(content) => {
+                        if let Some(outside) = ctx_files.outside_entry(resolved_path) {
+                            outside.announce();
+                        }
                         let block = format!(
                             "\n<!-- context: {} -->\n{}\n<!-- end context: {} -->\n",
                             declared_path, content, declared_path

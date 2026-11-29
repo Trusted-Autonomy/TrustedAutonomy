@@ -1728,7 +1728,8 @@ fn check_agent_context_files(config: &GatewayConfig) -> Vec<CheckResult> {
     let project_root = &config.workspace_root;
 
     for manifest in &all_manifests {
-        let ctx_files = manifest.resolved_context_files(project_root);
+        let resolved = manifest.resolve_context_files(project_root);
+        let ctx_files = &resolved.paths;
         if ctx_files.is_empty() {
             continue;
         }
@@ -1748,6 +1749,21 @@ fn check_agent_context_files(config: &GatewayConfig) -> Vec<CheckResult> {
                 format!("context.files ({})", manifest.name),
                 format!("missing: {}", missing.join(", ")),
                 "Create the missing files or remove them from context.files in the manifest",
+            ));
+        }
+        if !resolved.outside_project.is_empty() {
+            let listed: Vec<String> = resolved
+                .outside_project
+                .iter()
+                .map(|o| o.resolved.display().to_string())
+                .collect();
+            results.push(CheckResult::ok(
+                format!("context.files outside the project ({})", manifest.name),
+                format!(
+                    "{} file(s) read from outside the project: {}",
+                    listed.len(),
+                    listed.join(", ")
+                ),
             ));
         }
     }

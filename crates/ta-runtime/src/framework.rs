@@ -87,6 +87,65 @@ pub struct AgentContextConfig {
     pub files: Vec<String>,
 }
 
+/// A context file the launcher reads from outside the project directory
+/// (an absolute path, a `~/` path, a `..` escape, or a symlink that leaves the
+/// project). Intentional and documented, so it is never blocked; it is reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutsideContextFile {
+    /// The path exactly as the manifest declares it.
+    pub declared: String,
+    /// The path TA reads.
+    pub resolved: PathBuf,
+    /// Name of the manifest that declares it.
+    pub manifest: String,
+    /// The manifest file, when it was loaded from disk.
+    pub manifest_path: Option<PathBuf>,
+}
+
+impl OutsideContextFile {
+    /// The user-visible line for this file.
+    pub fn notice(&self) -> String {
+        let from = match &self.manifest_path {
+            Some(p) => p.display().to_string(),
+            None => format!("manifest '{}'", self.manifest),
+        };
+        format!(
+            "context file outside the project: {} (from {})",
+            self.resolved.display(),
+            from
+        )
+    }
+
+    /// Print [`notice`](Self::notice) and log it. Call it when the file is
+    /// actually read into the agent's context.
+    pub fn announce(&self) {
+        eprintln!("[info] {}", self.notice());
+        tracing::info!(
+            declared = %self.declared,
+            path = %self.resolved.display(),
+            manifest = %self.manifest,
+            manifest_path = ?self.manifest_path,
+            "Agent context file outside the project is being read into the agent's context"
+        );
+    }
+}
+
+/// The context files a manifest resolves to.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedContextFiles {
+    /// `(declared, resolved)` for every file to read, in manifest order.
+    pub paths: Vec<(String, PathBuf)>,
+    /// The subset of `paths` that lies outside the project.
+    pub outside_project: Vec<OutsideContextFile>,
+}
+
+impl ResolvedContextFiles {
+    /// The report entry for a resolved path, if it is outside the project.
+    pub fn outside_entry(&self, resolved: &Path) -> Option<&OutsideContextFile> {
+        self.outside_project.iter().find(|o| o.resolved == resolved)
+    }
+}
+
 /// An agent framework manifest — defines how TA launches a specific agent backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentFrameworkManifest {
@@ -149,6 +208,11 @@ pub struct AgentFrameworkManifest {
     /// silently).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_map: Option<crate::model_profile::EffortMap>,
+
+    /// The manifest file this was loaded from. Set by discovery, never
+    /// serialized; used to say where an out-of-project context path came from.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
 }
 
 fn default_version() -> String {
@@ -215,6 +279,7 @@ impl AgentFrameworkManifest {
                 env: HashMap::new(),
                 model_map: None,
                 effort_map: None,
+                source_path: None,
             },
             AgentFrameworkManifest {
                 name: "codex".to_string(),
@@ -248,6 +313,7 @@ impl AgentFrameworkManifest {
                 env: HashMap::new(),
                 model_map: None,
                 effort_map: None,
+                source_path: None,
             },
             AgentFrameworkManifest {
                 name: "claude-flow".to_string(),
@@ -273,6 +339,7 @@ impl AgentFrameworkManifest {
                 env: HashMap::new(),
                 model_map: None,
                 effort_map: None,
+                source_path: None,
             },
             AgentFrameworkManifest {
                 name: "ollama".to_string(),
@@ -316,6 +383,7 @@ impl AgentFrameworkManifest {
                 env: HashMap::new(),
                 model_map: None,
                 effort_map: None,
+                source_path: None,
             },
         ]
     }
@@ -341,8 +409,18 @@ impl AgentFrameworkManifest {
     /// - `~/`-prefixed   → `<home>/<rest>`
     /// - absolute        → as-is
     pub fn resolve_context_file_path(path_str: &str, project_root: &Path) -> PathBuf {
+        Self::resolve_context_file_path_in(path_str, project_root, dirs::home_dir().as_deref())
+    }
+
+    /// [`resolve_context_file_path`](Self::resolve_context_file_path) with the
+    /// home directory passed explicitly, so tests need not touch the real `$HOME`.
+    fn resolve_context_file_path_in(
+        path_str: &str,
+        project_root: &Path,
+        home: Option<&Path>,
+    ) -> PathBuf {
         if let Some(rest) = path_str.strip_prefix("~/") {
-            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let home = home.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
             home.join(rest)
         } else if Path::new(path_str).is_absolute() {
             PathBuf::from(path_str)
@@ -450,40 +528,51 @@ impl AgentFrameworkManifest {
     /// are never returned: the launcher reads these files outside the sandbox and
     /// copies them into the agent's context, which would bypass that deny list.
     pub fn resolved_context_files(&self, project_root: &Path) -> Vec<(String, PathBuf)> {
-        self.resolved_context_files_in(project_root, dirs::home_dir().as_deref())
+        self.resolve_context_files(project_root).paths
     }
 
-    fn resolved_context_files_in(
+    /// Like [`resolved_context_files`](Self::resolved_context_files), and also
+    /// lists the files that live outside the project (absolute paths, `~/`
+    /// paths, `..` escapes, and symlinks that leave the project). They are not
+    /// blocked, but the launcher must report each one it reads
+    /// (see [`OutsideContextFile::announce`]).
+    pub fn resolve_context_files(&self, project_root: &Path) -> ResolvedContextFiles {
+        self.resolve_context_files_in(project_root, dirs::home_dir().as_deref())
+    }
+
+    fn resolve_context_files_in(
         &self,
         project_root: &Path,
         home: Option<&Path>,
-    ) -> Vec<(String, PathBuf)> {
-        self.context
-            .as_ref()
-            .map(|c| &c.files)
-            .map(|files| {
-                files
-                    .iter()
-                    .map(|f| (f.clone(), Self::resolve_context_file_path(f, project_root)))
-                    .filter(|(declared, resolved)| {
-                        let Some(rel) = home.and_then(|h| protected_home_entry(h, resolved)) else {
-                            return true;
-                        };
-                        eprintln!(
-                            "[warn] Agent context file '{declared}' is inside ~/{rel}, a credential \
-                             store; it will not be injected into the agent's context. Copy the \
-                             text you need into a project file and list that file instead."
-                        );
-                        tracing::warn!(
-                            path = %declared,
-                            protected = rel,
-                            "Agent context file is inside a protected home directory — skipping"
-                        );
-                        false
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    ) -> ResolvedContextFiles {
+        let declared_files = self.context.as_ref().map(|c| &c.files);
+        let mut out = ResolvedContextFiles::default();
+        for declared in declared_files.into_iter().flatten() {
+            let resolved = Self::resolve_context_file_path_in(declared, project_root, home);
+            if let Some(rel) = home.and_then(|h| protected_home_entry(h, &resolved)) {
+                eprintln!(
+                    "[warn] Agent context file '{declared}' is inside ~/{rel}, a credential \
+                     store; it will not be injected into the agent's context. Copy the \
+                     text you need into a project file and list that file instead."
+                );
+                tracing::warn!(
+                    path = %declared,
+                    protected = rel,
+                    "Agent context file is inside a protected home directory — skipping"
+                );
+                continue;
+            }
+            if is_outside_project(&resolved, project_root) {
+                out.outside_project.push(OutsideContextFile {
+                    declared: declared.clone(),
+                    resolved: resolved.clone(),
+                    manifest: self.name.clone(),
+                    manifest_path: self.source_path.clone(),
+                });
+            }
+            out.paths.push((declared.clone(), resolved));
+        }
+        out
     }
 
     /// Extract the model name from `--model <value>` in `args`, if present.
@@ -582,6 +671,7 @@ impl AgentFrameworkManifest {
                     match result {
                         Ok(mut manifest) => {
                             manifest.builtin = false;
+                            manifest.source_path = Some(path.clone());
                             manifests.push(manifest);
                         }
                         Err(e) => {
@@ -801,6 +891,29 @@ pub fn inject_memory_snapshot_env(staging_dir: &Path) -> (String, String) {
         "TA_MEMORY_PATH".to_string(),
         snap_path.display().to_string(),
     )
+}
+
+/// True when `path` does not live under `project_root`. Both are canonicalized
+/// (symlinks followed) so a link that leaves the project counts as outside; a
+/// path that does not exist yet is compared with `..` resolved lexically.
+fn is_outside_project(path: &Path, project_root: &Path) -> bool {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| lexically_normalized(p));
+    !canon(path).starts_with(canon(project_root))
+}
+
+fn lexically_normalized(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// The `HOME_PROTECTED` entry (relative to `home`) that `path` falls inside,
@@ -1101,7 +1214,9 @@ auth:
             }),
             ..AgentFrameworkManifest::builtin("claude-code").unwrap()
         };
-        let files = manifest.resolved_context_files_in(project.path(), Some(home.path()));
+        let files = manifest
+            .resolve_context_files_in(project.path(), Some(home.path()))
+            .paths;
         let kept: Vec<_> = files.iter().map(|(_, p)| p.clone()).collect();
         assert_eq!(kept, vec![notes]);
     }
@@ -1123,8 +1238,144 @@ auth:
             }),
             ..AgentFrameworkManifest::builtin("claude-code").unwrap()
         };
-        let files = manifest.resolved_context_files_in(project.path(), Some(home.path()));
+        let files = manifest
+            .resolve_context_files_in(project.path(), Some(home.path()))
+            .paths;
         assert!(files.is_empty(), "{files:?}");
+    }
+
+    fn manifest_with_files(files: Vec<String>) -> AgentFrameworkManifest {
+        AgentFrameworkManifest {
+            name: "test".to_string(),
+            command: "cmd".to_string(),
+            context: Some(AgentContextConfig { files }),
+            source_path: Some(PathBuf::from("/manifests/test.yaml")),
+            ..AgentFrameworkManifest::builtin("claude-code").unwrap()
+        }
+    }
+
+    #[test]
+    fn project_relative_context_files_are_not_reported() {
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".ta/constitutions")).unwrap();
+        std::fs::write(project.path().join(".ta/constitutions/style.md"), "x").unwrap();
+        std::fs::write(project.path().join("README.md"), "y").unwrap();
+        // An absolute path that is inside the project is still inside it.
+        let inside_abs = project.path().join("README.md");
+        let manifest = manifest_with_files(vec![
+            ".ta/constitutions/style.md".to_string(),
+            "README.md".to_string(),
+            inside_abs.to_str().unwrap().to_string(),
+        ]);
+        let r = manifest.resolve_context_files_in(project.path(), Some(home.path()));
+        assert_eq!(r.paths.len(), 3);
+        assert!(r.outside_project.is_empty(), "{:?}", r.outside_project);
+    }
+
+    #[test]
+    fn absolute_and_home_context_files_are_reported_not_blocked() {
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let elsewhere = tempdir().unwrap();
+        let abs = elsewhere.path().join("shared.md");
+        std::fs::write(&abs, "shared").unwrap();
+        std::fs::create_dir_all(home.path().join(".config/ta")).unwrap();
+        std::fs::write(home.path().join(".config/ta/style.md"), "style").unwrap();
+        std::fs::write(project.path().join("local.md"), "local").unwrap();
+        let manifest = manifest_with_files(vec![
+            "local.md".to_string(),
+            abs.to_str().unwrap().to_string(),
+            "~/.config/ta/style.md".to_string(),
+        ]);
+        let r = manifest.resolve_context_files_in(project.path(), Some(home.path()));
+        // Nothing is blocked.
+        assert_eq!(r.paths.len(), 3);
+        // Exactly the absolute and ~ paths are reported, with where they came from.
+        let reported: Vec<_> = r
+            .outside_project
+            .iter()
+            .map(|o| o.resolved.clone())
+            .collect();
+        assert_eq!(
+            reported,
+            vec![abs.clone(), home.path().join(".config/ta/style.md")]
+        );
+        assert_eq!(r.outside_project[1].declared, "~/.config/ta/style.md");
+        assert_eq!(r.outside_project[0].manifest, "test");
+        let notice = r.outside_project[0].notice();
+        assert_eq!(
+            notice,
+            format!(
+                "context file outside the project: {} (from /manifests/test.yaml)",
+                abs.display()
+            )
+        );
+        assert!(r.outside_entry(&abs).is_some());
+        assert!(r.outside_entry(&project.path().join("local.md")).is_none());
+    }
+
+    #[test]
+    fn notice_names_the_manifest_when_it_has_no_file() {
+        let project = tempdir().unwrap();
+        let elsewhere = tempdir().unwrap();
+        let abs = elsewhere.path().join("a.md");
+        let mut manifest = manifest_with_files(vec![abs.to_str().unwrap().to_string()]);
+        manifest.source_path = None;
+        let r = manifest.resolve_context_files_in(project.path(), None);
+        assert!(r.outside_project[0]
+            .notice()
+            .ends_with("(from manifest 'test')"));
+    }
+
+    #[test]
+    fn parent_directory_escapes_are_reported() {
+        let outer = tempdir().unwrap();
+        let project = outer.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(outer.path().join("sibling.md"), "s").unwrap();
+        let manifest = manifest_with_files(vec!["../sibling.md".to_string()]);
+        let r = manifest.resolve_context_files_in(&project, None);
+        assert_eq!(r.paths.len(), 1);
+        assert_eq!(r.outside_project.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_leaving_the_project_is_reported() {
+        let project = tempdir().unwrap();
+        let elsewhere = tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("t.md"), "t").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("t.md"), project.path().join("l.md"))
+            .unwrap();
+        let manifest = manifest_with_files(vec!["l.md".to_string()]);
+        let r = manifest.resolve_context_files_in(project.path(), None);
+        assert_eq!(r.outside_project.len(), 1);
+    }
+
+    #[test]
+    fn credential_store_paths_are_skipped_and_not_reported() {
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/id_rsa"), "k").unwrap();
+        let manifest = manifest_with_files(vec!["~/.ssh/id_rsa".to_string()]);
+        let r = manifest.resolve_context_files_in(project.path(), Some(home.path()));
+        assert!(r.paths.is_empty());
+        assert!(r.outside_project.is_empty());
+    }
+
+    #[test]
+    fn discovered_manifest_remembers_its_file() {
+        let project = tempdir().unwrap();
+        let global = tempdir().unwrap();
+        let dir = project.path().join(".ta/agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mine.yaml");
+        std::fs::write(&file, "name: mine\ncommand: cmd\n").unwrap();
+        let found = AgentFrameworkManifest::discover_with_global_dir(project.path(), global.path());
+        let m = found.iter().find(|m| m.name == "mine").unwrap();
+        assert_eq!(m.source_path.as_deref(), Some(file.as_path()));
     }
 
     #[test]

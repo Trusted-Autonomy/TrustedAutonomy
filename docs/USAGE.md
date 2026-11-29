@@ -2094,6 +2094,18 @@ effort_map:
   levels: { low: low, medium: medium, high: high, xhigh: xhigh, max: max }
 ```
 
+**Context files.** A manifest can list files whose text TA adds to the agent's context at goal start:
+
+```yaml
+context:
+  files:
+    - .ta/constitutions/style.md      # relative to the project
+    - ~/.config/ta/house-style.md     # your home directory
+    - /srv/shared/glossary.md         # an absolute path
+```
+
+Paths outside the project (absolute, `~/`, `../`, or a symlink that leaves it) are allowed, and each one TA reads is reported when the goal starts, for example `context file outside the project: /srv/shared/glossary.md (from /work/app/.ta/agents/agy.yaml)`. The same line is logged, and `ta doctor` lists them per manifest, so a project manifest you did not write cannot pull in other files unnoticed. Files in your credential stores (`~/.ssh`, `~/.aws`, and the like) are never read into the context; TA warns and skips them. A listed file that does not exist is skipped with a warning.
+
 Virtual-team launches: a `[[members]]` entry in `.ta/team.toml` may set `profile = "deep"` and/or
 `effort = "max"`; the daemon passes `--profile` / `--effort` on every `ta run` it builds for that
 role. The existing `model_tier` / `[model_tiers]` mechanism still resolves to a concrete id passed
