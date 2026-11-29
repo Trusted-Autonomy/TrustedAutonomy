@@ -81,6 +81,7 @@ Never commit directly to `main`. GitHub Actions minutes are limited, so a goal d
 - **Before any `git checkout`, `git commit`, or `git push`**: check for `.ta/apply.lock`. If it exists and the PID inside is alive, a `ta draft apply` is in progress — wait for it to finish before touching the git repo. Doing git operations mid-apply causes "no changes to commit" rollbacks. (v0.15.11.1 will enforce this at the TA level; until then, enforce manually.)
 - **After every commit or set of commits, verify the working tree is clean**: run `git status` and confirm "nothing to commit, working tree clean". If there are uncommitted changes (e.g., Cargo.lock after a version bump, .ta/ files after a draft apply, unstaged modifications), commit or restore them before moving on. Never leave main in a dirty state.
 - Never disable or skip tests
+- **Wait on progress, not on the clock.** When waiting on a long-running operation (build, test run, download, agent, sync), use a progress or idle signal (output, heartbeat, artifact growth) and kill or fail only on lack of progress. A flat timeout is allowed only when no progress signal exists, with the reason in a code comment; an optional high absolute backstop may sit on top.
 - Run tests after every code change, before committing
 - Always run `cargo fmt --all -- --check` before every `git push`
 - Commit in logical working units

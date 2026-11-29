@@ -5639,18 +5639,23 @@ When `require_tests_pass` or `require_clean_clippy` is enabled, TA runs verifica
 - Credential stores under your home (`~/.ssh`, `~/.aws`, `~/.config/ta`, keychains), the TA state directory and your real project source are unreadable. On macOS the rest of your home is unreadable too, except the Rust toolchain (`~/.cargo`, `~/.rustup`).
 - The environment is reduced to `PATH`, locale and toolchain variables; `HOME` and `TMPDIR` point at the scratch directory. Tokens, cloud credentials and `TA_*` variables are not passed.
 - The network is blocked. If your test or lint command has to download dependencies, opt in with `verify_allow_network: true`; the command then reaches any host.
-- The commands run without holding the gateway lock, so other tool calls keep being served. Each command is killed, with everything it started, after `verification_timeout_secs` (default 300), and a timeout counts as a failed verification. The reason, with the last few KB of output, is shown in the review request.
+- The commands run without holding the gateway lock, so other tool calls keep being served.
+- **A command is stopped for lack of progress, not for taking long.** It is killed, with everything it started, only after `verify_idle_timeout_secs` (default 300) with no progress: no bytes on stdout/stderr and no file changes in its scratch directory or the staging `target/` directory (so a silent, long `cargo test` compile that keeps writing artifacts is left alone). `verify_max_secs` (default 3600) is an absolute backstop for a command that never stops producing output; it is not the primary control. Either limit counts as a failed verification: the draft goes to human review with a reason that says which limit fired and the last 4 KB of output. While a command runs, the daemon log gets a status line every 30 seconds (command, elapsed time, age of the last progress).
+- The old `verification_timeout_secs` key is still read, as `verify_idle_timeout_secs`; it no longer means a wall-clock limit.
+- **Rust projects work without network access in the sandbox.** When the staging directory has a `Cargo.toml` and `Cargo.lock`, TA first runs `cargo vendor --locked` outside the sandbox (downloads only: no build script, proc macro or test runs) with your normal environment (`HOME`, proxy and certificate settings, Cargo and rustup variables), under the same idle limit. The sandboxed command then gets a scratch `CARGO_HOME` whose `config.toml` replaces crates.io (and git sources) with that vendor directory, plus `CARGO_NET_OFFLINE=true`; the Rust toolchain stays read-only. If the prefetch fails (no network, private registry without credentials) or the goal changed `.cargo/config.toml` or `rust-toolchain*`, the verification command is not run, auto-approve is declined, and the reason names the failed `cargo vendor` command. Fix the access, vendor the dependencies into your project, or set `verify_prefetch: false` (then the command must work against a pre-populated, offline cache or `verify_allow_network`). Non-Rust projects are unaffected.
 
 ```yaml
         require_tests_pass: true
-        test_command: "cargo test --workspace --offline"
-        verification_timeout_secs: 900
-        verify_allow_network: false   # default
+        test_command: "cargo test --workspace"
+        verify_idle_timeout_secs: 900   # no progress for 15 minutes => killed
+        verify_max_secs: 7200           # absolute backstop
+        verify_prefetch: true           # default
+        verify_allow_network: false     # default
 ```
 
 If the host has no usable sandbox, the commands are not run and the draft goes to human review with the reason. To run them anyway, as your user with your full environment and network, set `verify_unsandboxed: true`; TA logs a warning each time. Only do this for code you trust.
 
-A per-agent override under `agents.<name>.auto_approve` keeps the project's `test_command` and `lint_command` unless it sets its own, and can narrow but never widen `verify_allow_network` or `verify_unsandboxed`.
+A per-agent override under `agents.<name>.auto_approve` keeps the project's `test_command` and `lint_command` unless it sets its own, can narrow but never widen `verify_allow_network` or `verify_unsandboxed`, can lower but never raise `verify_idle_timeout_secs` and `verify_max_secs`, and can switch `verify_prefetch` off but never on.
 
 All auto-approval decisions are recorded in the audit log with an `auto_approval` action, including which conditions were evaluated and whether verification passed.
 

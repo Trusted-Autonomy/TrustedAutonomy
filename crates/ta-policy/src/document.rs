@@ -190,11 +190,31 @@ pub struct AutoApproveConditions {
     #[serde(default)]
     pub allowed_phases: Vec<String>,
 
-    /// Wall-clock limit, in seconds, for each verification command (default: 300).
-    /// The command's whole process group is killed at the limit and the draft goes
-    /// to human review.
-    #[serde(default = "default_verification_timeout")]
-    pub verification_timeout_secs: u64,
+    /// Idle limit, in seconds, for each verification command (default: 300). The
+    /// command's whole process group is killed only when it has shown no progress
+    /// (no output, no file activity in its scratch or build directory) for this long,
+    /// and the draft goes to human review. Replaces the former wall-clock
+    /// `verification_timeout_secs`, still accepted as a name for this field.
+    #[serde(
+        default = "default_verify_idle_timeout",
+        alias = "verification_timeout_secs"
+    )]
+    pub verify_idle_timeout_secs: u64,
+
+    /// Absolute ceiling, in seconds, for each verification command (default: 3600).
+    /// A backstop for a command that keeps producing output forever; the idle limit
+    /// is the primary control. The command is killed and the draft goes to human
+    /// review.
+    #[serde(default = "default_verify_max_secs")]
+    pub verify_max_secs: u64,
+
+    /// For a Rust project (`Cargo.toml` and `Cargo.lock` in the goal's staging
+    /// directory), vendor the locked dependencies before the sandboxed commands run
+    /// (default: true). `cargo vendor --locked` runs OUTSIDE the sandbox with your
+    /// normal environment (downloads only; no build script or test runs). When it
+    /// fails, verification is not run and auto-approve is declined.
+    #[serde(default = "default_verify_prefetch")]
+    pub verify_prefetch: bool,
 
     /// Let the sandboxed verification commands reach the network (default: false).
     /// Needed when the test or lint command downloads dependencies.
@@ -218,8 +238,16 @@ fn default_lint_command() -> String {
     "cargo clippy --workspace --all-targets -- -D warnings".to_string()
 }
 
-fn default_verification_timeout() -> u64 {
+fn default_verify_idle_timeout() -> u64 {
     300
+}
+
+fn default_verify_max_secs() -> u64 {
+    3600
+}
+
+fn default_verify_prefetch() -> bool {
+    true
 }
 
 impl Default for AutoApproveConditions {
@@ -234,7 +262,9 @@ impl Default for AutoApproveConditions {
             test_command: default_test_command(),
             lint_command: default_lint_command(),
             allowed_phases: Vec::new(),
-            verification_timeout_secs: default_verification_timeout(),
+            verify_idle_timeout_secs: default_verify_idle_timeout(),
+            verify_max_secs: default_verify_max_secs(),
+            verify_prefetch: default_verify_prefetch(),
             verify_allow_network: false,
             verify_unsandboxed: false,
         }

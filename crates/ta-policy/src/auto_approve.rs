@@ -507,9 +507,12 @@ fn merge_conditions(
                 shared
             }
         },
-        verification_timeout_secs: base
-            .verification_timeout_secs
-            .min(overlay.verification_timeout_secs),
+        verify_idle_timeout_secs: base
+            .verify_idle_timeout_secs
+            .min(overlay.verify_idle_timeout_secs),
+        verify_max_secs: base.verify_max_secs.min(overlay.verify_max_secs),
+        // An agent block can switch the trusted prefetch off, never on.
+        verify_prefetch: base.verify_prefetch && overlay.verify_prefetch,
     }
 }
 
@@ -933,5 +936,62 @@ mod tests {
                 .conditions
                 .verify_unsandboxed
         );
+    }
+
+    #[test]
+    fn verification_limits_default_and_accept_the_old_timeout_name() {
+        let defaults = AutoApproveConditions::default();
+        assert_eq!(defaults.verify_idle_timeout_secs, 300);
+        assert_eq!(defaults.verify_max_secs, 3600);
+        assert!(defaults.verify_prefetch);
+
+        let renamed: AutoApproveConditions =
+            serde_yaml::from_str("require_tests_pass: true\nverification_timeout_secs: 900\n")
+                .unwrap();
+        assert_eq!(renamed.verify_idle_timeout_secs, 900);
+        assert_eq!(renamed.verify_max_secs, 3600);
+
+        let current: AutoApproveConditions = serde_yaml::from_str(
+            "verify_idle_timeout_secs: 60\nverify_max_secs: 120\nverify_prefetch: false\n",
+        )
+        .unwrap();
+        assert_eq!(current.verify_idle_timeout_secs, 60);
+        assert_eq!(current.verify_max_secs, 120);
+        assert!(!current.verify_prefetch);
+    }
+
+    #[test]
+    fn agent_override_can_tighten_verification_limits_and_prefetch_but_not_loosen() {
+        let mut doc = make_doc(true);
+        doc.defaults
+            .auto_approve
+            .drafts
+            .conditions
+            .verify_idle_timeout_secs = 600;
+        doc.agents.insert(
+            "tight".to_string(),
+            agent_override_with(AutoApproveConditions {
+                verify_idle_timeout_secs: 100,
+                verify_max_secs: 900,
+                verify_prefetch: false,
+                ..Default::default()
+            }),
+        );
+        doc.agents.insert(
+            "loose".to_string(),
+            agent_override_with(AutoApproveConditions {
+                verify_idle_timeout_secs: 5000,
+                verify_max_secs: 99999,
+                ..Default::default()
+            }),
+        );
+        let tight = effective_draft_config(&doc, "tight");
+        assert_eq!(tight.conditions.verify_idle_timeout_secs, 100);
+        assert_eq!(tight.conditions.verify_max_secs, 900);
+        assert!(!tight.conditions.verify_prefetch);
+        let loose = effective_draft_config(&doc, "loose");
+        assert_eq!(loose.conditions.verify_idle_timeout_secs, 600);
+        assert_eq!(loose.conditions.verify_max_secs, 3600);
+        assert!(loose.conditions.verify_prefetch);
     }
 }

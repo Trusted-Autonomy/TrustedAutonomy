@@ -715,9 +715,23 @@ fn run_verification(
             user_home: plan.user_home.as_deref(),
             inherited_env: &plan.env,
             allow_network: c.verify_allow_network,
-            timeout: std::time::Duration::from_secs(c.verification_timeout_secs.max(1)),
+            limits: ta_runtime::verify_sandbox::VerifyLimits::new(
+                std::time::Duration::from_secs(c.verify_idle_timeout_secs.max(1)),
+                std::time::Duration::from_secs(c.verify_max_secs.max(1)),
+            ),
+            prefetch: c.verify_prefetch,
             goal_id: &plan.goal_id,
         };
+        tracing::info!(
+            command = command.as_str(),
+            step = label,
+            idle_timeout_secs = req.limits.idle_timeout.as_secs(),
+            max_secs = req.limits.max_duration.as_secs(),
+            sandboxed = !c.verify_unsandboxed,
+            goal_id = plan.goal_id.as_str(),
+            "auto-approve verification starting; the command is stopped only after the idle \
+             limit without progress (or the absolute ceiling)"
+        );
         let (outcome, mode) = if c.verify_unsandboxed {
             tracing::warn!(
                 command = command.as_str(),
@@ -1496,20 +1510,41 @@ mod tests {
     }
 
     #[test]
-    fn verification_timeout_declines_auto_approve_and_says_why() {
+    fn silent_verification_command_is_stopped_after_the_idle_limit_and_says_why() {
         let started = std::time::Instant::now();
         let response = submit_with_verification(
             |c| {
                 c.test_command = "touch started; sleep 30".to_string();
                 c.verify_unsandboxed = true;
-                c.verification_timeout_secs = 1;
+                c.verify_idle_timeout_secs = 1;
             },
             |_| {},
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(15));
         assert_ne!(response["status"], "auto_approved", "{response}");
         let blockers = response["auto_approve_blockers"].to_string();
-        assert!(blockers.contains("timed out after 1s"), "{blockers}");
+        assert!(blockers.contains("no progress for 1s"), "{blockers}");
+        assert!(blockers.contains("verify_idle_timeout_secs"), "{blockers}");
+    }
+
+    #[test]
+    fn verification_command_that_never_stops_printing_hits_the_ceiling() {
+        let started = std::time::Instant::now();
+        let response = submit_with_verification(
+            |c| {
+                c.test_command =
+                    "touch started; while true; do echo busy; sleep 0.1; done".to_string();
+                c.verify_unsandboxed = true;
+                c.verify_idle_timeout_secs = 60;
+                c.verify_max_secs = 1;
+            },
+            |_| {},
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        assert_ne!(response["status"], "auto_approved", "{response}");
+        let blockers = response["auto_approve_blockers"].to_string();
+        assert!(blockers.contains("verify_max_secs"), "{blockers}");
+        assert!(blockers.contains("busy"), "{blockers}");
     }
 
     #[test]

@@ -15,8 +15,17 @@
 //! - environment: an allowlist (`PATH`, locale, toolchain locations), then
 //!   [`scrub_env`] (no `TA_*`, no tokens, `HOME` and `TMPDIR` in the scratch dir);
 //! - network: denied unless the caller opts in;
-//! - the whole process group is killed at the timeout, and after the command exits
-//!   so no background process outlives it.
+//! - progress, not a flat clock, decides when a command is stuck: it is killed (the
+//!   whole process group) only after `idle_timeout` without progress (output on
+//!   stdout/stderr, or files growing or changing under the scratch and build
+//!   directories), with `max_duration` as a high backstop for a command that never
+//!   stops producing output; the process group is also killed after the command
+//!   exits, so no background process outlives it;
+//! - Rust projects: the sandbox cannot write Cargo's registry cache and has no
+//!   network, so before the command runs TA vendors the locked dependencies
+//!   OUTSIDE the sandbox (`cargo vendor --locked`: downloads only, no build script
+//!   or test runs) into the scratch directory and points the sandboxed `CARGO_HOME`
+//!   at a scratch config that replaces crates.io with that vendor directory.
 //!
 //! Fail closed: when the provider is `None` or the sandbox cannot be applied the
 //! command is NOT run ([`VerifyOutcome::Unavailable`]). [`run_unsandboxed`] is the
@@ -25,8 +34,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::adapter::{SpawnRequest, StdinMode, StdoutMode};
 use crate::sandbox::{SandboxPolicy, SandboxProvider};
@@ -62,10 +71,45 @@ pub struct VerifyRequest<'a> {
     pub inherited_env: &'a HashMap<String, String>,
     /// Allow outbound network (default callers pass `false`).
     pub allow_network: bool,
-    /// Wall-clock limit; the process group is killed when it passes.
-    pub timeout: Duration,
+    /// Idle and absolute limits (see [`VerifyLimits`]).
+    pub limits: VerifyLimits,
+    /// For a Rust project (`Cargo.toml` and `Cargo.lock` in staging) vendor the
+    /// locked dependencies outside the sandbox first. Ignored by
+    /// [`run_unsandboxed`], which has the real `CARGO_HOME` and the network.
+    pub prefetch: bool,
     /// Goal id, used to attribute sandbox denials in the unified log.
     pub goal_id: &'a str,
+}
+
+/// How long a verification command may run. Progress, not the clock, is the
+/// primary control: `idle_timeout` bounds the time WITHOUT progress, and
+/// `max_duration` is only a high backstop for a command that keeps producing output
+/// forever.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifyLimits {
+    /// Kill the command after this long with no output and no file activity in
+    /// the scratch or build directories.
+    pub idle_timeout: Duration,
+    /// Absolute ceiling, progress or not.
+    pub max_duration: Duration,
+    /// How often the watched directories are sampled for activity.
+    pub sample_interval: Duration,
+    /// How often a status line (elapsed, last-progress age) is logged.
+    pub status_interval: Duration,
+}
+
+impl VerifyLimits {
+    pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+    pub const DEFAULT_STATUS_INTERVAL: Duration = Duration::from_secs(30);
+
+    pub fn new(idle_timeout: Duration, max_duration: Duration) -> Self {
+        Self {
+            idle_timeout,
+            max_duration,
+            sample_interval: Self::DEFAULT_SAMPLE_INTERVAL,
+            status_interval: Self::DEFAULT_STATUS_INTERVAL,
+        }
+    }
 }
 
 /// How a verification command ended.
@@ -78,11 +122,20 @@ pub enum VerifyOutcome {
         exit: Option<i32>,
         output_tail: String,
     },
-    /// Still running at the limit; the process group was killed.
-    TimedOut {
-        timeout: Duration,
+    /// No progress (no output, no file activity) for the idle limit; the process
+    /// group was killed.
+    IdleTimeout {
+        idle_timeout: Duration,
         output_tail: String,
     },
+    /// Still running at the absolute ceiling, even though it kept showing
+    /// progress; the process group was killed.
+    MaxDurationReached {
+        max_duration: Duration,
+        output_tail: String,
+    },
+    /// The dependency prefetch (Rust projects) failed, so the command was not run.
+    PrefetchFailed { command: String, reason: String },
     /// The sandbox could not be established: the command was not run.
     Unavailable { reason: String },
     /// The command could not be started.
@@ -112,15 +165,39 @@ impl VerifyOutcome {
                     .unwrap_or_else(|| "signal".into()),
                 tail(output_tail)
             ),
-            VerifyOutcome::TimedOut {
-                timeout,
+            VerifyOutcome::IdleTimeout {
+                idle_timeout,
                 output_tail,
             } => format!(
-                "verification command '{command}' timed out after {}s and was killed; \
-                 raise `verification_timeout_secs` in the auto-approve conditions if it \
-                 needs longer.{}",
-                timeout.as_secs(),
-                tail(output_tail)
+                "verification command '{command}' made no progress for {n}s (no output and no \
+                 file activity in the scratch or build directory) and was killed \
+                 (`verify_idle_timeout_secs` = {n}); raise `verify_idle_timeout_secs` in the \
+                 auto-approve conditions if it can legitimately stay silent that long.{}",
+                tail(output_tail),
+                n = idle_timeout.as_secs(),
+            ),
+            VerifyOutcome::MaxDurationReached {
+                max_duration,
+                output_tail,
+            } => format!(
+                "verification command '{command}' was still running at the absolute limit of \
+                 {n}s (`verify_max_secs`, the backstop for a command that never stops producing \
+                 output) and was killed; raise `verify_max_secs` in the auto-approve conditions \
+                 if it needs longer.{}",
+                tail(output_tail),
+                n = max_duration.as_secs(),
+            ),
+            VerifyOutcome::PrefetchFailed {
+                command: prefetch_command,
+                reason,
+            } => format!(
+                "verification command '{command}' was not run: preparing the sandbox's Rust \
+                 dependencies failed: `{prefetch_command}` {reason} The sandbox has no network \
+                 and a read-only Cargo home, so TA vendors the locked dependencies first. Make \
+                 the crates reachable for the daemon user (network, registry credentials), or \
+                 vendor them into the project (`cargo vendor` plus a `.cargo/config.toml` \
+                 source replacement), or set `verify_prefetch: false` in the auto-approve \
+                 conditions."
             ),
             VerifyOutcome::Unavailable { reason } => format!(
                 "verification command '{command}' was not run: {reason} Running agent-written \
@@ -265,11 +342,23 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
         };
     }
 
+    let mut env = build_env(req, &home);
+    match prepare_rust_vendor(req, &scratch.dir, &home) {
+        Ok(Some(setup)) => env.extend(setup.env),
+        Ok(None) => {}
+        Err(failed) => {
+            return VerifyOutcome::PrefetchFailed {
+                command: failed.command,
+                reason: failed.reason,
+            }
+        }
+    }
+
     let policy = build_policy(req, provider, &home);
     let request = SpawnRequest {
         command: "/bin/sh".to_string(),
         args: vec!["-c".to_string(), req.command.to_string()],
-        env: build_env(req, &home),
+        env,
         working_dir: req.staging.to_path_buf(),
         stdin_mode: StdinMode::Null,
         stdout_mode: StdoutMode::Piped,
@@ -287,13 +376,14 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
         };
     }
     run_process(
+        req.command,
         &wrapped.command,
         &wrapped.args,
         &wrapped.env,
-        true,
         &wrapped.working_dir,
-        req.timeout,
+        req.limits,
         &scratch.dir,
+        &watch_dirs(req, &scratch.dir),
     )
 }
 
@@ -309,13 +399,14 @@ pub fn run_unsandboxed(req: &VerifyRequest<'_>) -> VerifyOutcome {
         }
     };
     run_process(
+        req.command,
         "/bin/sh",
         &["-c".to_string(), req.command.to_string()],
         req.inherited_env,
-        true,
         req.staging,
-        req.timeout,
+        req.limits,
         &scratch.dir,
+        &watch_dirs(req, &scratch.dir),
     )
 }
 
@@ -343,94 +434,427 @@ impl Drop for Scratch {
     }
 }
 
-fn run_process(
-    program: &str,
-    args: &[String],
-    env: &HashMap<String, String>,
-    clear_env: bool,
-    cwd: &Path,
-    timeout: Duration,
-    scratch: &Path,
-) -> VerifyOutcome {
-    let log_path = scratch.join("output.log");
-    let log = match std::fs::File::create(&log_path) {
-        Ok(f) => f,
-        Err(e) => {
-            return VerifyOutcome::SpawnFailed {
-                reason: format!("could not create {}: {e}", log_path.display()),
-            }
-        }
-    };
-    let log_err = match log.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            return VerifyOutcome::SpawnFailed {
-                reason: format!("could not duplicate the output file: {e}"),
-            }
-        }
-    };
+/// Where a silent verification command still shows life: its scratch directory
+/// (output log, `HOME`, `TMPDIR`) and the staging build directory (`target/`), where
+/// a compiling `cargo test` writes artifacts while rustc prints almost nothing.
+fn watch_dirs(req: &VerifyRequest<'_>, scratch: &Path) -> Vec<PathBuf> {
+    vec![scratch.to_path_buf(), req.staging.join("target")]
+}
 
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err));
-    if clear_env {
-        cmd.env_clear();
+/// A process to run under the idle and ceiling limits.
+struct Watched<'a> {
+    /// Shown in status lines.
+    label: &'a str,
+    program: &'a str,
+    args: &'a [String],
+    env: &'a HashMap<String, String>,
+    cwd: &'a Path,
+    stdout: &'a Path,
+    /// `None`: stderr shares the `stdout` file (combined output).
+    stderr: Option<&'a Path>,
+    /// Directories whose growth or mtime change counts as progress.
+    watch: &'a [PathBuf],
+    limits: VerifyLimits,
+}
+
+enum Ended {
+    Exited(ExitStatus),
+    Idle,
+    Ceiling,
+}
+
+/// Upper bound on the entries one activity sample visits, so sampling a huge
+/// `target/` stays cheap. Changes beyond the bound are not seen; output bytes and
+/// the entries within the bound still are.
+const MAX_SAMPLE_ENTRIES: u64 = 50_000;
+
+/// Cheap summary of the files under the watched directories. Any growth, new or
+/// removed entry, or mtime change alters it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Activity {
+    entries: u64,
+    bytes: u64,
+    newest_mtime_ns: u128,
+}
+
+fn sample_activity(roots: &[PathBuf]) -> Activity {
+    let mut a = Activity::default();
+    let mut stack: Vec<PathBuf> = roots.to_vec();
+    while let Some(path) = stack.pop() {
+        if a.entries >= MAX_SAMPLE_ENTRIES {
+            break;
+        }
+        let Ok(md) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        a.entries += 1;
+        if let Ok(modified) = md.modified() {
+            if let Ok(since) = modified.duration_since(UNIX_EPOCH) {
+                a.newest_mtime_ns = a.newest_mtime_ns.max(since.as_nanos());
+            }
+        }
+        if md.is_dir() {
+            if let Ok(children) = std::fs::read_dir(&path) {
+                stack.extend(children.flatten().map(|e| e.path()));
+            }
+        } else {
+            a.bytes += md.len();
+        }
     }
-    cmd.envs(env);
+    a
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Run the process, killing its whole process group when it makes no progress for
+/// `limits.idle_timeout` or runs past `limits.max_duration`. Progress is output
+/// bytes or a change in the watched directories. Logs a status line every
+/// `limits.status_interval`. `Err` carries a spawn or wait failure.
+fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
+    let out = std::fs::File::create(w.stdout)
+        .map_err(|e| format!("could not create {}: {e}", w.stdout.display()))?;
+    let err = match w.stderr {
+        Some(p) => std::fs::File::create(p)
+            .map_err(|e| format!("could not create {}: {e}", p.display()))?,
+        None => out
+            .try_clone()
+            .map_err(|e| format!("could not duplicate the output file: {e}"))?,
+    };
+    let mut cmd = Command::new(w.program);
+    cmd.args(w.args)
+        .current_dir(w.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err))
+        .env_clear()
+        .envs(w.env);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Own process group: the timeout kills the command and everything it started.
+        // Own process group: a kill reaches the command and everything it started.
         cmd.process_group(0);
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return VerifyOutcome::SpawnFailed {
-                reason: format!("could not start `{program}` in {}: {e}", cwd.display()),
-            }
-        }
-    };
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "could not start `{}` in {}: {e}",
+            w.program,
+            w.cwd.display()
+        )
+    })?;
     let pid = child.id();
+    let l = w.limits;
+    let output_len = || file_len(w.stdout) + w.stderr.map(file_len).unwrap_or(0);
 
-    let deadline = Instant::now() + timeout;
-    let status = loop {
+    let start = Instant::now();
+    let mut last_progress = start;
+    let mut last_len = output_len();
+    let mut last_activity = sample_activity(w.watch);
+    let mut next_sample = start + l.sample_interval;
+    let mut next_status = start + l.status_interval;
+    let ended = loop {
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
+            Ok(Some(s)) => break Ended::Exited(s),
             Ok(None) => {}
             Err(e) => {
                 kill_group(pid);
                 let _ = child.wait();
-                return VerifyOutcome::SpawnFailed {
-                    reason: format!("could not wait for the command: {e}"),
-                };
+                return Err(format!("could not wait for the command: {e}"));
             }
         }
-        if Instant::now() >= deadline {
-            break None;
+        let now = Instant::now();
+        let len = output_len();
+        if len != last_len {
+            last_len = len;
+            last_progress = now;
+        }
+        if now >= next_sample {
+            let a = sample_activity(w.watch);
+            if a != last_activity {
+                last_activity = a;
+                last_progress = now;
+            }
+            next_sample = now + l.sample_interval;
+        }
+        if now >= next_status {
+            tracing::info!(
+                command = w.label,
+                elapsed_secs = now.duration_since(start).as_secs(),
+                last_progress_age_secs = now.duration_since(last_progress).as_secs(),
+                idle_timeout_secs = l.idle_timeout.as_secs(),
+                max_secs = l.max_duration.as_secs(),
+                output_bytes = len,
+                "verification command still running"
+            );
+            next_status = now + l.status_interval;
+        }
+        if now.duration_since(start) >= l.max_duration {
+            break Ended::Ceiling;
+        }
+        if now.duration_since(last_progress) >= l.idle_timeout {
+            break Ended::Idle;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     // Whatever the command left running dies with it.
     kill_group(pid);
-    if status.is_none() {
+    if !matches!(ended, Ended::Exited(_)) {
         let _ = child.wait();
     }
+    Ok(ended)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_process(
+    label: &str,
+    program: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    cwd: &Path,
+    limits: VerifyLimits,
+    scratch: &Path,
+    watch: &[PathBuf],
+) -> VerifyOutcome {
+    let log_path = scratch.join("output.log");
+    let ended = run_watched(&Watched {
+        label,
+        program,
+        args,
+        env,
+        cwd,
+        stdout: &log_path,
+        stderr: None,
+        watch,
+        limits,
+    });
     let output_tail = read_tail(&log_path);
-    match status {
-        Some(s) if s.success() => VerifyOutcome::Passed { output_tail },
-        Some(s) => VerifyOutcome::Failed {
+    match ended {
+        Err(reason) => VerifyOutcome::SpawnFailed { reason },
+        Ok(Ended::Exited(s)) if s.success() => VerifyOutcome::Passed { output_tail },
+        Ok(Ended::Exited(s)) => VerifyOutcome::Failed {
             exit: s.code(),
             output_tail,
         },
-        None => VerifyOutcome::TimedOut {
-            timeout,
+        Ok(Ended::Idle) => VerifyOutcome::IdleTimeout {
+            idle_timeout: limits.idle_timeout,
+            output_tail,
+        },
+        Ok(Ended::Ceiling) => VerifyOutcome::MaxDurationReached {
+            max_duration: limits.max_duration,
             output_tail,
         },
     }
+}
+
+/// Why the trusted dependency prefetch did not produce a vendor directory.
+struct PrefetchFailure {
+    command: String,
+    reason: String,
+}
+
+/// What the sandboxed command needs to build against the vendored crates.
+struct VendorSetup {
+    env: Vec<(String, String)>,
+}
+
+/// Files that steer `cargo vendor` (and rustup) outside the sandbox. A staging copy
+/// that changed any of them is not given the trusted network step.
+const PREFETCH_STEERING_FILES: [&str; 4] = [
+    ".cargo/config.toml",
+    ".cargo/config",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+];
+
+fn is_rust_project(staging: &Path) -> bool {
+    staging.join("Cargo.toml").is_file() && staging.join("Cargo.lock").is_file()
+}
+
+/// Inherited variables the trusted prefetch keeps: the user's normal environment
+/// for reaching registries (home, proxy, certificates, Cargo and rustup settings,
+/// ssh agent for git sources), without unrelated secrets or `TA_*`.
+fn is_prefetch_env_allowed(key: &str) -> bool {
+    if key.starts_with("TA_") {
+        return false;
+    }
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "LANG"
+            | "TERM"
+            | "TMPDIR"
+            | "SSH_AUTH_SOCK"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+    ) || key.starts_with("LC_")
+        || key.starts_with("CARGO_")
+        || key.starts_with("RUSTUP_")
+        || key.starts_with("GIT_")
+        || matches!(
+            lower.as_str(),
+            "http_proxy" | "https_proxy" | "no_proxy" | "all_proxy"
+        )
+}
+
+/// The `config.toml` for the sandboxed `CARGO_HOME`: cargo's own source-replacement
+/// snippet (crates.io and any git sources) with every `directory` pointed at the
+/// absolute vendor directory.
+fn vendor_config(cargo_stdout: &str, vendor_dir: &Path) -> String {
+    let dir = toml::Value::String(vendor_dir.to_string_lossy().into_owned()).to_string();
+    let mut out = String::new();
+    if !cargo_stdout.contains("[source.crates-io]") {
+        out.push_str("[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n");
+    }
+    for line in cargo_stdout.lines() {
+        if line.trim_start().starts_with("directory") {
+            out.push_str(&format!("directory = {dir}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !cargo_stdout.contains("[source.vendored-sources]") {
+        out.push_str(&format!("\n[source.vendored-sources]\ndirectory = {dir}\n"));
+    }
+    out
+}
+
+/// For a Rust project, vendor the locked dependencies OUTSIDE the sandbox and
+/// return the environment that makes the sandboxed cargo use them offline.
+/// `Ok(None)`: not a Rust project, or prefetch is off.
+fn prepare_rust_vendor(
+    req: &VerifyRequest<'_>,
+    scratch: &Path,
+    home: &Path,
+) -> Result<Option<VendorSetup>, PrefetchFailure> {
+    if !req.prefetch || !is_rust_project(req.staging) {
+        return Ok(None);
+    }
+    let vendor_dir = home.join("vendor");
+    let cargo_home = home.join("cargo-home");
+    let command = format!("cargo vendor --locked {}", vendor_dir.display());
+    let fail = |reason: String| PrefetchFailure {
+        command: command.clone(),
+        reason,
+    };
+
+    for rel in PREFETCH_STEERING_FILES {
+        let staged = std::fs::read(req.staging.join(rel)).ok();
+        let original = std::fs::read(req.project_root.join(rel)).ok();
+        if staged != original {
+            return Err(fail(format!(
+                "was not run because the goal changed `{rel}`, which would steer a download \
+                 made outside the sandbox with your credentials."
+            )));
+        }
+    }
+
+    let env: HashMap<String, String> = req
+        .inherited_env
+        .iter()
+        .filter(|(k, _)| is_prefetch_env_allowed(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let path = env.get("PATH").cloned().unwrap_or_default();
+    let cargo = which::which_in("cargo", Some(&path), req.staging)
+        .map_err(|e| fail(format!("could not find `cargo` on PATH ({path}): {e}.")))?;
+
+    let out_path = scratch.join("prefetch.out");
+    let err_path = scratch.join("prefetch.err");
+    let args = vec![
+        "vendor".to_string(),
+        "--locked".to_string(),
+        vendor_dir.to_string_lossy().into_owned(),
+    ];
+    let mut watch = vec![vendor_dir.clone()];
+    for (var, dir) in toolchain_dirs(req) {
+        if var == "CARGO_HOME" {
+            watch.push(dir.join("registry"));
+            watch.push(dir.join("git"));
+        }
+    }
+    let started = Instant::now();
+    let ended = run_watched(&Watched {
+        label: &command,
+        program: &cargo.to_string_lossy(),
+        args: &args,
+        env: &env,
+        cwd: req.staging,
+        stdout: &out_path,
+        stderr: Some(&err_path),
+        watch: &watch,
+        limits: req.limits,
+    })
+    .map_err(&fail)?;
+    let stderr_tail = read_tail(&err_path);
+    let stderr_tail = stderr_tail.trim();
+    let detail = if stderr_tail.is_empty() {
+        String::new()
+    } else {
+        format!(" Last output: {stderr_tail}")
+    };
+    match ended {
+        Ended::Exited(s) if s.success() => {}
+        Ended::Exited(s) => {
+            return Err(fail(format!(
+                "failed (exit {}).{detail}",
+                s.code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into())
+            )))
+        }
+        Ended::Idle => {
+            return Err(fail(format!(
+                "made no progress for {}s and was killed (`verify_idle_timeout_secs`).{detail}",
+                req.limits.idle_timeout.as_secs()
+            )))
+        }
+        Ended::Ceiling => {
+            return Err(fail(format!(
+                "was still running at the absolute limit of {}s and was killed \
+                 (`verify_max_secs`).{detail}",
+                req.limits.max_duration.as_secs()
+            )))
+        }
+    }
+    let snippet = std::fs::read_to_string(&out_path).map_err(|e| {
+        fail(format!(
+            "succeeded but its source-replacement output could not be read: {e}"
+        ))
+    })?;
+    std::fs::create_dir_all(&cargo_home).map_err(|e| {
+        fail(format!(
+            "succeeded but {} could not be created: {e}",
+            cargo_home.display()
+        ))
+    })?;
+    let config_path = cargo_home.join("config.toml");
+    std::fs::write(&config_path, vendor_config(&snippet, &vendor_dir)).map_err(|e| {
+        fail(format!(
+            "succeeded but {} could not be written: {e}",
+            config_path.display()
+        ))
+    })?;
+    tracing::info!(
+        command = command.as_str(),
+        elapsed_secs = started.elapsed().as_secs(),
+        vendor_dir = %vendor_dir.display(),
+        "vendored the locked Rust dependencies for the sandboxed verification"
+    );
+    Ok(Some(VendorSetup {
+        env: vec![
+            (
+                "CARGO_HOME".to_string(),
+                cargo_home.to_string_lossy().into_owned(),
+            ),
+            ("CARGO_NET_OFFLINE".to_string(), "true".to_string()),
+        ],
+    }))
 }
 
 #[cfg(unix)]
@@ -508,7 +932,16 @@ mod tests {
         }
     }
 
-    fn request<'a>(w: &'a World, command: &'a str, secs: u64) -> VerifyRequest<'a> {
+    fn limits(idle_ms: u64, max_ms: u64) -> VerifyLimits {
+        VerifyLimits {
+            idle_timeout: Duration::from_millis(idle_ms),
+            max_duration: Duration::from_millis(max_ms),
+            sample_interval: Duration::from_millis(100),
+            status_interval: Duration::from_secs(3600),
+        }
+    }
+
+    fn request_with<'a>(w: &'a World, command: &'a str, limits: VerifyLimits) -> VerifyRequest<'a> {
         VerifyRequest {
             command,
             staging: &w.staging,
@@ -517,23 +950,87 @@ mod tests {
             user_home: Some(&w.home),
             inherited_env: &w.env,
             allow_network: false,
-            timeout: Duration::from_secs(secs),
+            limits,
+            prefetch: false,
             goal_id: "g1",
         }
     }
 
+    /// `secs` is the idle limit; the ceiling is far away.
+    fn request<'a>(w: &'a World, command: &'a str, secs: u64) -> VerifyRequest<'a> {
+        request_with(w, command, limits(secs * 1000, 600_000))
+    }
+
     #[test]
-    fn timeout_kills_a_sleeping_command_and_reports_it() {
+    fn idle_timeout_kills_a_silent_sleeping_command_and_reports_it() {
         let w = world();
         let req = request(&w, "sleep 30", 1);
         let started = Instant::now();
         let out = run_unsandboxed(&req);
-        assert!(matches!(out, VerifyOutcome::TimedOut { .. }), "{out:?}");
+        assert!(matches!(out, VerifyOutcome::IdleTimeout { .. }), "{out:?}");
         assert!(!out.passed());
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(out
-            .failure_reason("sleep 30")
-            .contains("timed out after 1s"));
+        let why = out.failure_reason("sleep 30");
+        assert!(why.contains("no progress for 1s"), "{why}");
+        assert!(why.contains("verify_idle_timeout_secs"), "{why}");
+    }
+
+    #[test]
+    fn a_command_printing_steadily_is_not_killed_past_the_idle_limit() {
+        let w = world();
+        // 12 lines, one every 0.2s: 2.4s of runtime against a 1s idle limit.
+        let cmd = "i=0; while [ $i -lt 12 ]; do echo tick-$i; sleep 0.2; i=$((i+1)); done";
+        let out = run_unsandboxed(&request(&w, cmd, 1));
+        match out {
+            VerifyOutcome::Passed { output_tail } => assert!(output_tail.contains("tick-11")),
+            other => panic!("a chatty command was killed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn silent_command_writing_build_artifacts_is_not_killed() {
+        let w = world();
+        // No output at all, but target/ keeps growing, as with a silent compile.
+        let cmd = "mkdir -p target; i=0; while [ $i -lt 12 ]; do echo x >> target/artifact; \
+                   sleep 0.2; i=$((i+1)); done";
+        let out = run_unsandboxed(&request(&w, cmd, 1));
+        assert!(
+            out.passed(),
+            "artifact growth must count as progress: {out:?}"
+        );
+    }
+
+    #[test]
+    fn max_duration_ends_a_command_that_prints_forever() {
+        let w = world();
+        let cmd = "while true; do echo spam; sleep 0.1; done";
+        let req = request_with(&w, cmd, limits(5_000, 1_000));
+        let started = Instant::now();
+        let out = run_unsandboxed(&req);
+        assert!(
+            matches!(out, VerifyOutcome::MaxDurationReached { .. }),
+            "{out:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let why = out.failure_reason(cmd);
+        assert!(why.contains("verify_max_secs"), "{why}");
+        assert!(
+            why.contains("spam"),
+            "the output tail is part of the reason: {why}"
+        );
+    }
+
+    #[test]
+    fn activity_sample_changes_with_file_growth_and_is_stable_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().to_path_buf(), dir.path().join("absent")];
+        let idle = sample_activity(&roots);
+        assert_eq!(idle, sample_activity(&roots));
+        std::fs::write(dir.path().join("f"), "a").unwrap();
+        let one = sample_activity(&roots);
+        assert_ne!(idle, one);
+        std::fs::write(dir.path().join("f"), "ab").unwrap();
+        assert_ne!(one, sample_activity(&roots));
     }
 
     #[test]
@@ -542,7 +1039,7 @@ mod tests {
         let pidfile = w.outside.join("bg.pid");
         let cmd = format!("sleep 30 & echo $! > {}; sleep 30", pidfile.display());
         let out = run_unsandboxed(&request(&w, &cmd, 1));
-        assert!(matches!(out, VerifyOutcome::TimedOut { .. }), "{out:?}");
+        assert!(matches!(out, VerifyOutcome::IdleTimeout { .. }), "{out:?}");
         let pid: i32 = std::fs::read_to_string(&pidfile)
             .unwrap()
             .trim()
@@ -614,6 +1111,283 @@ mod tests {
             assert!(!env.contains_key(k), "{k} leaked into the command");
         }
         assert_eq!(env["HOME"], scratch.to_string_lossy());
+    }
+
+    // ── Rust prefetch ───────────────────────────────────────────────────────
+
+    const VENDOR_SNIPPET: &str = "[source.crates-io]\\nreplace-with = \"vendored-sources\"\\n\\n\
+        [source.\"git+https://example.invalid/x\"]\\ngit = \"https://example.invalid/x\"\\n\
+        replace-with = \"vendored-sources\"\\n\\n[source.vendored-sources]\\n\
+        directory = \"vendor\"\\n";
+
+    /// A fake `cargo` that records how it was invoked, then runs `body`.
+    /// Returns the environment to hand the request and the recording directory.
+    #[cfg(unix)]
+    fn fake_cargo(w: &World, body: &str) -> (HashMap<String, String>, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = w.outside.join("bin");
+        let rec = w.outside.join("rec");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&rec).unwrap();
+        let script = format!(
+            "#!/bin/sh\nREC='{}'\necho \"$@\" > \"$REC/args\"\npwd > \"$REC/cwd\"\n\
+             /usr/bin/env > \"$REC/env\"\n{body}\n",
+            rec.display()
+        );
+        let path = bin.join("cargo");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = w.env.clone();
+        env.insert(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", bin.display()),
+        );
+        env.insert("HOME".to_string(), "/home/someone".to_string());
+        env.insert(
+            "HTTPS_PROXY".to_string(),
+            "http://proxy.invalid:3128".to_string(),
+        );
+        (env, rec)
+    }
+
+    fn make_rust_project(w: &World) {
+        std::fs::write(w.staging.join("Cargo.toml"), "[package]\nname = \"t\"\n").unwrap();
+        std::fs::write(w.staging.join("Cargo.lock"), "version = 3\n").unwrap();
+    }
+
+    fn scratch_dirs(w: &World) -> (PathBuf, PathBuf) {
+        let scratch = w.outside.join("scratch");
+        let home = scratch.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        (scratch, home)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefetch_vendors_outside_the_sandbox_and_writes_an_offline_cargo_config() {
+        let w = world();
+        make_rust_project(&w);
+        let body = format!("mkdir -p \"$3\"; printf '{VENDOR_SNIPPET}'");
+        let (env, rec) = fake_cargo(&w, &body);
+        let mut req = request(&w, "cargo test", 5);
+        req.inherited_env = &env;
+        req.prefetch = true;
+        let (scratch, home) = scratch_dirs(&w);
+
+        let setup = prepare_rust_vendor(&req, &scratch, &home)
+            .map_err(|e| e.reason)
+            .unwrap()
+            .expect("a Rust project is prefetched");
+
+        let vendor = home.join("vendor");
+        let args = std::fs::read_to_string(rec.join("args")).unwrap();
+        assert_eq!(args.trim(), format!("vendor --locked {}", vendor.display()));
+        assert_eq!(
+            std::fs::read_to_string(rec.join("cwd")).unwrap().trim(),
+            w.staging.to_string_lossy()
+        );
+        let seen_env = std::fs::read_to_string(rec.join("env")).unwrap();
+        assert!(seen_env.contains("HOME=/home/someone"), "{seen_env}");
+        assert!(seen_env.contains("HTTPS_PROXY="), "{seen_env}");
+        for leaked in ["sentinel-secret", "tok-sentinel", "aws-sentinel"] {
+            assert!(!seen_env.contains(leaked), "{leaked} reached the prefetch");
+        }
+
+        let env_of = |k: &str| {
+            setup
+                .env
+                .iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.clone())
+        };
+        let cargo_home = home.join("cargo-home");
+        assert_eq!(
+            env_of("CARGO_HOME"),
+            Some(cargo_home.to_string_lossy().into())
+        );
+        assert_eq!(env_of("CARGO_NET_OFFLINE"), Some("true".to_string()));
+
+        let config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(cargo_home.join("config.toml")).unwrap())
+                .unwrap();
+        let source = &config["source"];
+        assert_eq!(
+            source["crates-io"]["replace-with"].as_str(),
+            Some("vendored-sources")
+        );
+        assert_eq!(
+            source["vendored-sources"]["directory"].as_str(),
+            Some(vendor.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            source["git+https://example.invalid/x"]["replace-with"].as_str(),
+            Some("vendored-sources")
+        );
+    }
+
+    #[test]
+    fn vendor_config_names_the_absolute_vendor_dir_even_without_cargo_output() {
+        let vendor = Path::new("/scratch/home/vendor");
+        let config: toml::Value = toml::from_str(&vendor_config("", vendor)).unwrap();
+        assert_eq!(
+            config["source"]["crates-io"]["replace-with"].as_str(),
+            Some("vendored-sources")
+        );
+        assert_eq!(
+            config["source"]["vendored-sources"]["directory"].as_str(),
+            Some("/scratch/home/vendor")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefetch_failure_declines_without_running_the_command() {
+        let w = world();
+        make_rust_project(&w);
+        let (env, _rec) = fake_cargo(&w, "echo 'error: failed to download crate x' >&2; exit 101");
+        let marker = w.outside.join("ran");
+        let cmd = format!("touch {}", marker.display());
+        let mut req = request(&w, &cmd, 5);
+        req.inherited_env = &env;
+        req.prefetch = true;
+
+        // The prefetch fails before any provider is applied, so the provider is moot.
+        let out = run_sandboxed(&req, SandboxProvider::LinuxBwrap);
+        assert!(
+            !marker.exists(),
+            "the command ran although the prefetch failed"
+        );
+        match &out {
+            VerifyOutcome::PrefetchFailed { command, reason } => {
+                assert!(command.starts_with("cargo vendor --locked "), "{command}");
+                assert!(reason.contains("exit 101"), "{reason}");
+                assert!(reason.contains("failed to download crate x"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let why = out.failure_reason(&cmd);
+        assert!(why.contains("cargo vendor --locked"), "{why}");
+        assert!(why.contains("verify_prefetch: false"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_prefetch_is_killed_after_the_idle_limit() {
+        let w = world();
+        make_rust_project(&w);
+        let (env, _rec) = fake_cargo(&w, "sleep 30");
+        let mut req = request(&w, "cargo test", 1);
+        req.inherited_env = &env;
+        req.prefetch = true;
+        let (scratch, home) = scratch_dirs(&w);
+        let started = Instant::now();
+        let err = prepare_rust_vendor(&req, &scratch, &home).err().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(err.reason.contains("no progress for 1s"), "{}", err.reason);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefetch_is_skipped_when_off_or_for_a_non_rust_project() {
+        let w = world();
+        let (env, rec) = fake_cargo(&w, "mkdir -p \"$3\"");
+        let (scratch, home) = scratch_dirs(&w);
+
+        // Not a Rust project: no Cargo.lock in staging.
+        let mut req = request(&w, "make test", 5);
+        req.inherited_env = &env;
+        req.prefetch = true;
+        assert!(prepare_rust_vendor(&req, &scratch, &home)
+            .ok()
+            .unwrap()
+            .is_none());
+
+        // A Rust project, but prefetch switched off.
+        make_rust_project(&w);
+        req.prefetch = false;
+        assert!(prepare_rust_vendor(&req, &scratch, &home)
+            .ok()
+            .unwrap()
+            .is_none());
+        assert!(
+            !rec.join("args").exists(),
+            "cargo ran although nothing needed it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefetch_is_declined_when_the_goal_changed_cargo_config() {
+        let w = world();
+        make_rust_project(&w);
+        let (env, rec) = fake_cargo(&w, "mkdir -p \"$3\"");
+        std::fs::create_dir_all(w.staging.join(".cargo")).unwrap();
+        std::fs::write(
+            w.staging.join(".cargo/config.toml"),
+            "[net]\noffline = false\n",
+        )
+        .unwrap();
+        let mut req = request(&w, "cargo test", 5);
+        req.inherited_env = &env;
+        req.prefetch = true;
+        let (scratch, home) = scratch_dirs(&w);
+        let err = prepare_rust_vendor(&req, &scratch, &home).err().unwrap();
+        assert!(err.reason.contains(".cargo/config.toml"), "{}", err.reason);
+        assert!(
+            !rec.join("args").exists(),
+            "cargo ran with a goal-edited config"
+        );
+    }
+
+    /// End to end on a real sandbox: a dependency-free crate's `cargo test` runs
+    /// confined, with the trusted prefetch and the scratch `CARGO_HOME` in place.
+    /// Skips when the host cannot nest a sandbox or has no cargo.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cargo_test_runs_in_the_sandbox_after_the_prefetch() {
+        let w = world();
+        let provider = detect_provider();
+        if !run_sandboxed(&request(&w, "true", 20), provider.clone()).passed() {
+            eprintln!("SKIP: sandbox-exec cannot run here");
+            return;
+        }
+        let real_env: HashMap<String, String> = std::env::vars().collect();
+        let Some(path) = real_env.get("PATH") else {
+            return;
+        };
+        if which::which_in("cargo", Some(path), &w.staging).is_err() {
+            eprintln!("SKIP: no cargo on PATH");
+            return;
+        }
+        std::fs::create_dir_all(w.staging.join("src")).unwrap();
+        std::fs::write(
+            w.staging.join("Cargo.toml"),
+            "[package]\nname = \"vt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            w.staging.join("Cargo.lock"),
+            "# @generated\nversion = 3\n\n[[package]]\nname = \"vt\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            w.staging.join("src/lib.rs"),
+            "#[test]\nfn it_runs() { assert_eq!(1 + 1, 2); }\n",
+        )
+        .unwrap();
+        let home = dirs::home_dir();
+        let mut req = request_with(&w, "cargo test", limits(120_000, 600_000));
+        req.inherited_env = &real_env;
+        req.user_home = home.as_deref();
+        req.prefetch = true;
+        let out = run_sandboxed(&req, provider);
+        assert!(out.passed(), "{out:?}");
+        match out {
+            VerifyOutcome::Passed { output_tail } => {
+                assert!(output_tail.contains("1 passed"), "{output_tail}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Runs the probe command through the real provider. Skips (or fails when
