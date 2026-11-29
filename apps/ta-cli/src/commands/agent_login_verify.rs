@@ -212,6 +212,8 @@ mod tests {
     use std::io::{Read, Write};
     use ta_credentials::agent_login::Catalog;
 
+    const FAKE_API_KEY_FOR_TESTS: &str = "FAKE_API_KEY_FOR_TESTS";
+
     fn fw_with_url(url: &str) -> Framework {
         let mut fw = Catalog::shipped().get("openai").unwrap().clone();
         fw.verify.url = url.to_string();
@@ -225,7 +227,7 @@ mod tests {
             "http://192.0.2.1/v1/models",
             "ftp://api.example.com/x",
         ] {
-            let result = verify(&fw_with_url(url), &Secret::new("sk-test-not-real"));
+            let result = verify(&fw_with_url(url), &Secret::new(FAKE_API_KEY_FOR_TESTS));
             assert_eq!(result.state, State::Unknown, "{url}");
             assert!(
                 result.detail.contains("Nothing was sent"),
@@ -234,7 +236,7 @@ mod tests {
             );
             assert!(result.detail.contains("https"), "{}", result.detail);
             assert!(result.detail.contains("verify.url"), "{}", result.detail);
-            assert!(!result.detail.contains("sk-test-not-real"));
+            assert!(!result.detail.contains(FAKE_API_KEY_FOR_TESTS));
         }
     }
 
@@ -250,7 +252,7 @@ mod tests {
                 .unwrap();
         });
         let fw = fw_with_url(&format!("http://127.0.0.1:{port}/v1/models"));
-        let result = verify(&fw, &Secret::new("sk-test-not-real"));
+        let result = verify(&fw, &Secret::new(FAKE_API_KEY_FOR_TESTS));
         server.join().unwrap();
         assert_eq!(result.state, State::Ok, "{}", result.detail);
     }
