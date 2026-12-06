@@ -98,7 +98,7 @@ impl DaemonPidFile {
 
 /// Split `host:port`, accepting bracketed IPv6 (`[::1]:7700`). Returns the
 /// host without brackets.
-fn split_host_port(s: &str) -> Option<(String, u16)> {
+pub(crate) fn split_host_port(s: &str) -> Option<(String, u16)> {
     let (host, port) = s.rsplit_once(':')?;
     let port: u16 = port.parse().ok()?;
     let host = host.trim_start_matches('[').trim_end_matches(']');

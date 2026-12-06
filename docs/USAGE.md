@@ -11205,6 +11205,23 @@ Once the daemon has bound its port it writes `<project>/.ta/daemon.json`. This i
 
 **Verify before you send a credential.** Anything in `.ta/` is writable by an agent running in the project, so a poller or script that sends a token should connect only to a loopback host and check that the daemon that answers is the project it meant to reach, using the identity every response carries.
 
+#### Which hosts the whiteboard tools send a token to
+
+The agent whiteboard tools send a session token to the project's daemon, and the daemon's address comes from files under the project's `.ta/` that anything running in the project can write. So the tools decide where a token may go before they send anything:
+
+- **Loopback is always allowed**: `127.0.0.0/8`, `::1`, and a name that resolves only to loopback addresses (such as `localhost`).
+- **Anything else is refused**: a public or LAN address, `0.0.0.0`, and a name that resolves to any non-loopback address (every address is checked, so `127.0.0.1.evil.example` is refused). The tool call fails with the host, the file it came from, and how to opt in. Nothing is sent, not even the identity request.
+- **The connection goes to the addresses that were checked.** A name is resolved once, and the client connects to exactly those addresses. It does not follow redirects and does not use an HTTP proxy.
+
+To use a shared daemon that is not on this machine, list its exact `host:port` in your own per-user file, one entry per line (`#` starts a comment, IPv6 in brackets):
+
+```bash
+mkdir -p ~/.config/ta/human
+echo 'daemon.example.net:7700' >> ~/.config/ta/human/whiteboard-remote-hosts
+```
+
+The file lives in the per-user TA state directory (`$TA_USER_STATE_DIR`, default `~/.config/ta/human`), never in a project. A project cannot turn this on: a `whiteboard-remote-hosts` file or a key in `.ta/daemon.toml` or `.ta/daemon.json` has no effect, and a per-user directory that points inside the project is ignored. There is deliberately no environment variable, because a project's MCP configuration can set the environment of the tool process. A host is matched exactly (name and port); a wildcard address is never accepted, even if listed. The connection is plain HTTP, so list a host only on a network you trust.
+
 #### Which project answered: identity on every response and event
 
 Every daemon response names its project, so a client never has to assume that the daemon it reached is the one it meant:

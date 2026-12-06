@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Changed: the whiteboard tools send a session token only to a loopback daemon.** The daemon address comes from `.ta/daemon.json`, `daemon.pid` or `daemon.toml`, which a project can write. A host that is not loopback (`127.0.0.0/8`, `::1`, or a name that resolves only to those) is now refused before anything is sent, with the host, the file it came from and the fix. To use a shared daemon, list its exact `host:port` in your own `<user state dir>/whiteboard-remote-hosts` (default `~/.config/ta/human/`); a project file cannot enable it. Names are resolved once and the connection goes to the checked addresses; redirects and proxies are not used. See docs/USAGE.md.
 **Per-computer Chief of Staff read lists**
 
 - **New: a machine overlay for `[chat.read]`.** What the CoS may read on THIS computer is kept in `<TA state dir>/projects/<project-id>/chat-read.toml` (`allow` and `deny`, mode 0600), separate from the shared `.ta/workflow.toml`. The effective policy is the project file plus the overlay; deny beats allow across both, the built-in protected floor, the whole home folder and protected places stay refused. The agent cannot read the overlay (the state directory is protected). A deleted folder in the overlay is skipped with a warning instead of blocking a launch; a corrupt overlay stops it with the path and the fix.

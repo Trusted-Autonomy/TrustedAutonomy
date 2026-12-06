@@ -486,8 +486,8 @@ fn resolve_daemon_addr(project_root: &Path, port_override: Option<u16>) -> (Stri
 
 /// Resolve the daemon URL for `project_root`, with optional port override.
 /// See [`resolve_daemon_addr`] for the order. (Whiteboard tools, which send
-/// session tokens, go further and refuse outright: see
-/// `ta_mcp_gateway::daemon_pid::resolve_daemon_endpoint`.)
+/// session tokens, go further: they refuse outright and send only to loopback
+/// unless the user opted a host in; see `ta_mcp_gateway::daemon_host`.)
 pub fn resolve_daemon_url(project_root: &Path, port_override: Option<u16>) -> String {
     let (host, port) = resolve_daemon_addr(project_root, port_override);
     format!("http://{}:{}", host, port)
