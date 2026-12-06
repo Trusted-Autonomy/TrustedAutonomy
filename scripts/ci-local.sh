@@ -318,7 +318,7 @@ EOF
         run_step "linux docker image ($IMG)" build_image
         run_step "linux sync source into volume" sync_src
         run_step "linux fmt" lx cargo fmt --all -- --check
-        run_step "linux clippy ($(docker info --format '{{.Architecture}}' 2>/dev/null))" lx cargo clippy --workspace --all-targets -- -D warnings
+        run_step "linux clippy ($(docker info --format '{{.Architecture}}' 2>/dev/null))" lx env CARGO_BUILD_JOBS="$DJOBS" cargo clippy --workspace --all-targets -- -D warnings
         # GNU ld on the Docker VM (often ~8 GB shared with other containers) is OOM-killed linking the big test
         # binaries; these link flags only trade link speed for memory and do not change the compiled code.
         run_step "linux tests" lx env CARGO_BUILD_JOBS="$DJOBS" \
