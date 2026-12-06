@@ -1,0 +1,30 @@
+schema_version = 1
+
+[project]
+name = "Trusted Autonomy"
+
+[register]
+path = "docs/risk-register/risk_register.yaml"
+format = "legacy-v0"
+
+# Scores use 1 to 4 scales (maximum 16), so the default of 12 would gate almost nothing.
+[gate]
+min_score = 9
+
+[domains]
+SEC = "Security: authorization, secrets, review integrity, isolation"
+AUD = "Audit trail"
+PROC = "Process: what is claimed versus what is enforced"
+
+[draft]
+domains = ["SEC", "AUD", "OPS", "AVAIL", "PROC", "FIN"]
+
+# Test evidence is not mapped yet: Rust tests are inline `#[cfg(test)]` and no `cargo:` ids exist.
+# This placeholder layer lists no scenarios, so every row stays uncovered, which is the true state.
+[[layers]]
+name = "verification"
+prefix = "cargo:"
+kind = "manifest"
+command = ["sh", "-c", "true"]
+source = "Cargo.toml"
+description = "cargo tests (not mapped to rows yet)"

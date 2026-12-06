@@ -1,0 +1,15 @@
+# riskrated context brief for Trusted Autonomy (TA).
+# Drafted from docs/MISSION-AND-SCOPE.md and docs/TA-CONSTITUTION.md, not yet confirmed by a person.
+# `confirmed_by` stays empty until a maintainer has read and corrected it.
+
+purpose: "TA is a governance layer for AI agent work. An agent works in a staging copy of a project. TA builds a draft from the diff, holds it for human review, applies it only on approval, and records every significant action in an append-only, hash-chained audit log. It wraps any agent framework and does not run the work itself."
+
+users: "Developers and teams who delegate work to AI agents and review the results. People affected without using it: anyone whose code, data or credentials an agent can reach, and downstream users of what an approved change ships."
+
+assets: "The integrity of the project files an agent changes. Credentials and tokens the agent or its tools could reach. The audit trail as evidence of who approved what. The human approval step itself. Host and network isolation of the agent while it runs."
+
+regulated: "none known"
+
+bad_day: "An agent changes something it was not allowed to touch and it reaches the real project without a person having seen it, or it reads a credential and sends it out. A tampered or incomplete audit log then hides what happened. A person approves a draft that does not show what it really changes."
+
+confirmed_by: ""

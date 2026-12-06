@@ -1,0 +1,872 @@
+# Risk register for Trusted Autonomy (draft for maintainer review).
+# One row per risk. `score` is likelihood x impact on 1 to 4 scales, written by the reviewer, not the owner.
+#   impact 1 minor, 2 moderate, 3 serious (a control is weakened), 4 a core promise breaks
+#   likelihood 1 needs unusual conditions, 2 needs a specific setup, 3 common use reaches it, 4 certain
+# status is `open` everywhere: no row has a covering test mapped, and no claim here is evidence of safety.
+# Scope: 10 of 60 components (about 13 percent of lines) were read; see REVIEW.md. This file is not a
+# compliance, certification or legal statement.
+- id: SEC-01
+  domain: SEC
+  title: A human credential is readable by an agent running as the same user
+  architecture: ta-credentials
+  implementation:
+  - crates/ta-credentials/src/human.rs::load_secret
+  - crates/ta-credentials/src/human.rs::verify_secret
+  - crates/ta-credentials/src/human.rs::write_private
+  description: The human credential and its verification digest sit in the same per-user directory, so a same-user
+    agent can read or overwrite both. The code states this is a speed bump until the OS sandbox phases land.
+  likelihood: 3
+  impact: 4
+  score: 12
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 25, CONFIRMED, trigger: agent: human.rs:226-241 reads the 0600 secret, or TA_HUMAN_CREDENTIAL, and
+    verify_secret checks the digest in the same per-user directory (human.rs:250). A same-user agent can read or
+    overwrite both. The file header (human.rs:15-19) openly calls this a speed bump until the OS sandbox phases
+    land.'
+- id: SEC-02
+  domain: SEC
+  title: A model-based reviewer can be steered by text the agent wrote
+  architecture: ta-changeset, ta-mcp-gateway
+  implementation:
+  - crates/ta-mcp-gateway/src/tools/human_verify.rs::build_validator_context
+  - crates/ta-mcp-gateway/src/tools/human_verify.rs::build_opinion_context
+  - crates/ta-mcp-gateway/src/tools/human_verify.rs::extract_marker_json
+  - crates/ta-changeset/src/supervisor_review.rs::build_supervisor_prompt
+  - crates/ta-changeset/src/supervisor_review.rs::compute_confidence
+  - crates/ta-mcp-gateway/src/tools/human_verify.rs::handle_credential_scope_elevation
+  - crates/ta-changeset/src/draft_summary.rs::DraftSummary::render_markdown
+  description: The supervisor, the human-verify opinion and validator prompts, and the advisor all read agent-written
+    text with no untrusted-data marking, and their verdicts feed auto-approval or credential scope elevation. A
+    marker-line parser takes the first matching line in subprocess output, so echoed text can supply the verdict.
+    Auto-approval and elevation are opt-in and have other gates, which limits the impact.
+  likelihood: 3
+  impact: 3
+  score: 9
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 101, CONFIRMED, trigger: agent: human_verify.rs:330-332 and 358-368 paste the agent''s question and
+    context, and then the opinion answer and reasoning, into the opinion and validator prompts. There is no untrusted-data
+    marking or sanitization. A Commit gives `auto_confirmed` at l.840-886. It applies only when the tier is auto
+    and the thresholds allow it. For scope elevation the question is gateway-built, with only `target_uri` agent-influenced.'
+  - 'proposal 153, PARTIAL, trigger: agent: `extract_marker_json` takes the first matching line in stdout, then
+    stderr (human_verify.rs:484-485). The caller-supplied question and context go into the headless agent''s prompt,
+    so an injected agent can emit or echo a forged marker line. Whether the marker line reaches the output unfiltered
+    depends on LLM behaviour, which I did not trace.'
+  - 'proposal 165, CONFIRMED, trigger: agent: The supervisor reads files the agent wrote (supervisor_review.rs:~1027),
+    and `compute_confidence` gives Pass 0.95 (:100) with nothing guarding against injected text. That confidence
+    feeds `ta_decision` in the auto-approve gate (draft.rs:7745-7775). Auto-approval is opt-in and the risk score
+    also gates it.'
+  - 'proposal 24, PARTIAL, trigger: agent: human_verify.rs:1207-1258 mints a vault token on an auto-approvable verdict
+    without a human. Mitigations: the request comes from a verified broker grant (action.rs:760-870); `ScopeContainmentPipeline`
+    forces Block outside the parent scope (l.1034-1062); `security_tier != Auto` escalates (l.1095-1105); and the
+    TTL is short. `write_audit_entry` (l.645-669) swallows errors, so the grant can be unlogged. The remaining exposure
+    is the LLM verdict, which is the same weakness as 101.'
+  - 'proposal 56, CONFIRMED, trigger: agent: `render_markdown` (draft_summary.rs:77-88) writes agent-authored decision/rationale/path
+    text raw into the advisor''s CLAUDE.md (advisor_agent.rs:205). The advisor only advises and the human still
+    approves, so impact is limited.'
+- id: SEC-03
+  domain: SEC
+  title: Budget limits are controlled by the agent they are meant to limit
+  architecture: ta-mcp-gateway, ta-policy
+  implementation:
+  - crates/ta-policy/src/business_budget.rs::check_budget
+  - crates/ta-policy/src/business_budget.rs::record_ledger_spend
+  - crates/ta-mcp-gateway/src/tools/action.rs::dispatch_auto_action_with_pipeline
+  - crates/ta-policy/src/business_budget.rs::read_ledger_entries
+  - crates/ta-policy/src/business_budget.rs::ledger_running_total
+  - crates/ta-mcp-gateway/src/tools/human_verify.rs::handle_human_verify_with_pipeline
+  description: The spend cap, the amount and the ledger file are all supplied by the calling agent. A negative amount
+    passes the cap and lowers the running total, a new ledger path restarts the total at zero, an unreadable ledger
+    counts as zero, the ledger is updated without a lock, and spend is recorded only on auto-approved calls. A budgeted
+    action can therefore run past its intended limit.
+  likelihood: 3
+  impact: 3
+  score: 9
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 16, CONFIRMED, trigger: agent: check_budget uses only `>` and `>=` and never checks amount >= 0 (business_budget.rs:98,109).
+    action_amount is an agent-supplied f64 in BudgetActionParams (human_verify.rs:123, action.rs:490) with no validation.
+    A negative amount passes the cap, lowers the running total, and record_ledger_spend stores it (:182). NaN cannot
+    arrive via JSON, so only the negative case is reachable.'
+  - 'proposal 50, CONFIRMED, trigger: agent: action.rs:486-493 builds guardrails, `action_amount` and ledger from
+    agent-supplied `params.budget`, and the agent can also omit `budget`. The ledger write after execution only
+    warns (l.670-680). The state lock is dropped around dispatch (action.rs:~440), so check and record are non-atomic.
+    `validate_ledger_path` blocks traversal, but a fresh ledger inside the workspace is allowed.'
+  - 'proposal 133, CONFIRMED, trigger: agent: Malformed lines are skipped and an unreadable file counts as 0.0 (business_budget.rs:156-171).
+    record_ledger_spend does an unlocked read-then-append (:182-185) with a stored cumulative total and no chain.
+    The agent also supplies ledger_path and guardrails itself (human_verify.rs:112-125), so a new path starts the
+    total at 0. validate_ledger_path only keeps the path inside the workspace.'
+  - 'proposal 18, CONFIRMED, trigger: agent: human_verify.rs:840-853 records ledger spend only inside `is_auto_approvable()`,
+    and a write failure only warns. The `escalate_to_human` paths (l.877-889, l.965-976) never record spend, so
+    a human-approved budgeted action leaves the running total too low. The hard-limit gate (l.729-746) then fires
+    late on later calls. A person did approve the action, which limits the impact.'
+- id: PROC-01
+  domain: PROC
+  title: Components that look like controls have no production caller
+  architecture: ta-governed-paths, ta-mediation, ta-policy, ta-sandbox
+  implementation:
+  - crates/ta-sandbox/src/lib.rs::SandboxRunner::execute
+  - crates/ta-sandbox/src/lib.rs::SandboxRunner::validate_path
+  - crates/ta-sandbox/src/lib.rs::CommandPolicy
+  - crates/ta-sandbox/src/lib.rs::SandboxConfig::default
+  - crates/ta-sandbox/src/lib.rs::extract_network_targets
+  - crates/ta-sandbox/src/lib.rs::parse_host_port_from_dsn
+  - crates/ta-mediation/src/fs_mediator.rs::FsMediator::relative_path
+  - crates/ta-mediation/src/fs_mediator.rs::FsMediator::stage
+  - crates/ta-mediation/src/fs_mediator.rs::FsMediator::apply
+  - crates/ta-mediation/src/fs_mediator.rs::FsMediator::preview
+  - crates/ta-mediation/src/fs_mediator.rs::FsMediator::classify
+  - crates/ta-policy/src/access_filter.rs::AccessFilter::tighten
+  - crates/ta-policy/src/access_filter.rs::AccessFilter::permits
+  - crates/ta-governed-paths/src/journal.rs::UriJournal::last_snapshot
+  - crates/ta-governed-paths/src/manager.rs::GovernedPathManager::rollback_path
+  - crates/ta-governed-paths/src/config.rs::GovernedPathConfig::governs
+  - crates/ta-governed-paths/src/manager.rs::GovernedPathManager::capture_write
+  description: ta-sandbox, FsMediator, AccessFilter::tighten and the governed-path snapshot and rollback functions
+    are not used by any shipped code path, while design documents describe some as done controls (for example command
+    allowlisting). A reader who relies on them overstates what is enforced.
+  likelihood: 3
+  impact: 3
+  score: 9
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 42, NOT-CONFIRMED, trigger: none: The code behaves as described: args without ''/'' skip validate_path
+    (lib.rs:274), so `rg x ..` runs. But ta-sandbox has no dependents (no Cargo.toml dependency, no `ta_sandbox::`
+    use anywhere), so SandboxRunner is never run in production.'
+  - 'proposal 63, NOT-CONFIRMED, trigger: none: allowed_args and can_write are never read, and only forbidden_args
+    is checked (lib.rs:69,78,257-264). The runner has no production caller (see 42), so it is dead code.'
+  - 'proposal 131, NOT-CONFIRMED, trigger: none: The Command is built with no env_clear (lib.rs:301), but SandboxRunner
+    has no production caller (see 42).'
+  - 'proposal 183, NOT-CONFIRMED, trigger: none: The network check only parses host:port arguments (lib.rs:289,
+    653) and the comment admits it is not packet-level. SandboxRunner has no production caller (see 42).'
+  - 'proposal 97, NOT-CONFIRMED, trigger: none: relative_path does not reject `..` or a leading `/`, and the join
+    happens at fs_mediator.rs:43,66,127. But FsMediator has no instantiation anywhere outside the ta-mediation crate
+    (grep apps and crates), so it is unreachable.'
+  - 'proposal 129, NOT-CONFIRMED, trigger: none: The preview is as described (fs_mediator.rs:93,99,119). But FsMediator
+    is never instantiated outside its crate, so this preview is not what a reviewer sees.'
+  - 'proposal 175, NOT-CONFIRMED, trigger: none: stage() ignores the verb and defaults content to an empty string
+    (fs_mediator.rs:63), and apply() overwrites the real file non-atomically (:148). But FsMediator is never instantiated
+    outside its crate, so it is dead code.'
+  - 'proposal 74, NOT-CONFIRMED, trigger: none: The tighten intersection with exact equality is real (access_filter.rs:100-108),
+    and an empty allowed list means allow all. But `AccessFilter::tighten` has no production caller (the only `.tighten(`
+    hits are the unrelated posture type).'
+  - 'proposal 152, NOT-CONFIRMED, trigger: none: last_snapshot ignores goal_id (journal.rs:178), and rollback_path
+    takes goal_id only to record it (manager.rs:160-176). But rollback_path and snapshot_path have no callers outside
+    the crate.'
+  - 'proposal 83, NOT-CONFIRMED, trigger: none: The raw starts_with in governs (config.rs:57) and the optional config
+    in capture_write (manager.rs:79) are as described. But capture_write, snapshot_path and governs have no callers
+    outside ta-governed-paths. The CLI only calls apply_path, deny_write and gc (draft.rs:10729-10780, 14117).'
+- id: SEC-04
+  domain: SEC
+  title: A first-matching rule in a constitution layer can hide a later, stricter rule
+  architecture: ta-policy
+  implementation:
+  - crates/ta-policy/src/constitution_v2.rs::layer_vote
+  - crates/ta-policy/src/constitution_v2.rs::decide
+  description: Only the first match in a layer decides, and shadowing is validated only for v1 rules, so an earlier
+    approve rule can hide a later block or review rule.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 1, PARTIAL, trigger: malicious project file: layer_vote returns the first matching rule of the layer
+    (constitution_v2.rs:1457-1491) and decide() compares only one vote per layer (:1634-1667). The design doc says
+    first match wins within a file, and nothing warns on v2 shadowing, because validate_approval_rules covers only
+    v1 rules (apps/ta-cli/src/commands/constitution.rs:1563). An approve vote still goes through approve_demotion
+    (supervisor/confidence gate, :1639).'
+- id: SEC-05
+  domain: SEC
+  title: Agent identity and goal attribution are taken from the caller
+  architecture: ta-mcp-gateway
+  implementation:
+  - crates/ta-mcp-gateway/src/tools/human_verify.rs::resolve_workload_context
+  - crates/ta-mcp-gateway/src/tools/wayfinder_task.rs::capture
+  - crates/ta-mcp-gateway/src/tools/wayfinder_task.rs::parse_goal_id
+  - crates/ta-mcp-gateway/src/tools/action.rs::handle_external_action
+  - crates/ta-mcp-gateway/src/tools/action.rs::resolve_connector_authorization
+  description: The security tier comes from the latest routing decision in the workspace rather than the calling
+    goal, proposals can be attached to any goal id that parses as a UUID, and omitting the goal id skips the broker-token
+    binding and the rate limit.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 38, CONFIRMED, trigger: none: human_verify.rs:600-607 takes the last parseable line of the workspace-wide
+    `.ta/routing-decisions.jsonl`, with no goal filter. action.rs:557 uses it for the auto-commit tier too, and
+    the credential-elevation path (human_verify.rs:1095) uses it for its tier gate. With concurrent goals, another
+    goal''s `auto` tier decides this caller''s tier. The code comment calls it a heuristic. Failure falls back to
+    Suggest, which is safe.'
+  - 'proposal 120, PARTIAL, trigger: agent: wayfinder_task.rs:645-646 and 679-700 only parse a UUID and push to
+    `pending_actions` with no cap, so memory growth and writes under any goal id are real. The goal id is the agent''s
+    own argument and is not bound to the session (server.rs:2283-2292 audits it but does not check it). Exploiting
+    it needs another goal''s random run UUID, and a human still reviews the draft.'
+  - 'proposal 134, PARTIAL, trigger: agent: The code does what is claimed: `agent_for_goal(...).ok()` gives None
+    (action.rs:336), the grant-owner check is skipped (action.rs:854), and the rate limit returns Unlimited without
+    a goal id (action.rs:249). But `goal_run_id` is agent-supplied, so the binding is weak anyway, and exploiting
+    it needs a stolen or borrowed session token.'
+- id: SEC-06
+  domain: SEC
+  title: An unreadable key or secret file is replaced by a new key
+  architecture: ta-credentials
+  implementation:
+  - crates/ta-credentials/src/state.rs::read_trimmed
+  - crates/ta-credentials/src/state.rs::load_or_create_secret
+  - crates/ta-credentials/src/keychain.rs::direct
+  - crates/ta-credentials/src/encryption.rs::load_identity
+  - crates/ta-credentials/src/encryption.rs::keyring_load_or_create
+  description: Any read error or empty file is treated as absent and a replacement secret is minted and stored.
+    A timed-out keychain write can later shadow a freshly generated file key.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 168, CONFIRMED, trigger: local user: read_trimmed (state.rs:590-595) maps any read error or empty
+    file to None. load_secret then returns Ok(None) (state.rs:~700), and load_or_create_secret regenerates and overwrites
+    the secret (state.rs:775-784). The keychain path is guarded against this (state.rs:~660), but the file path
+    is not. A permission error or a truncated file can silently replace the audit, root or vault key. The state
+    dir is outside the agent''s reach.'
+  - 'proposal 68, CONFIRMED, trigger: none: In direct mode, a timed-out keychain::set leaves its thread running
+    (keychain.rs:299-336). encryption.rs:175-185 then falls back to state_dir_identity with use_keychain false (encryption.rs:226),
+    which generates a file key. A late keychain write then shadows that key on later loads. The stall marker does
+    not prevent this. Request mode is guarded (encryption.rs:177-182). It only hits first-time key creation, so
+    little data is at risk.'
+- id: SEC-07
+  domain: SEC
+  title: Auto-approve conditions can be defeated
+  architecture: ta-changeset, ta-mcp-gateway, ta-policy
+  implementation:
+  - crates/ta-mcp-gateway/src/constitution_gate.rs::run_gate
+  - crates/ta-mcp-gateway/src/tools/draft.rs::handle_draft_submit
+  - crates/ta-changeset/src/draft_package.rs::assess_risk
+  - crates/ta-changeset/src/draft_package.rs::SENSITIVE_INFRA_HINTS
+  - crates/ta-policy/src/auto_approve.rs::should_auto_approve_with_rules
+  - crates/ta-policy/src/auto_approve.rs::should_auto_approve_with_constitution
+  description: The lines-changed limit is always checked as 0, so it never fires. The policy's test and lint commands
+    run inside the agent-controlled staging copy, so the agent can author a passing check. Auto-apply copies live
+    staging files, not the reviewed package, so files can change between check and copy. The risk score reads file
+    paths only. A constitution 'approve' result skips the size and path checks of the baseline policy. Each is opt-in
+    (auto-approval is off by default), but together they weaken the one gate that removes a human.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 124, CONFIRMED, trigger: none: `lines_changed` is hard-coded to 0 in both the v2 gate (constitution_gate.rs:467)
+    and the legacy path (draft.rs:507). `max_lines_changed` is a real policy condition (auto_approve.rs:313) that
+    therefore never fires. It defaults to None (document.rs:216), so it only matters when a project sets a limit.'
+  - 'proposal 157, CONFIRMED, trigger: agent: `test_command` and `lint_command` come from the real `.ta/policy.yaml`
+    but run via `sh -c` with cwd set to the agent''s staging copy (draft.rs:532-536). The agent''s own build scripts
+    and tests execute on the host and a zero exit lets the draft skip human review. It only applies when auto-approve
+    with `require_tests_pass` or `require_clean_clippy` is enabled.'
+  - 'proposal 39, PARTIAL, trigger: agent: draft.rs:645-685 copies from live `goal.workspace_path` to the real root
+    after auto-approve, not from the evaluated package. It does not compare content, and `exists()` and `copy` follow
+    symlinks. The traversal claim is weak: the URIs are artifact paths produced from staging, not agent-supplied
+    strings. It needs `auto_apply` enabled in `.ta/policy.yaml`. The TOCTOU between tests and copy while the agent
+    still runs is real.'
+  - 'proposal 14, PARTIAL, trigger: agent: `assess_risk` (draft_package.rs:372-403) matches paths only, and the
+    infra match is case-sensitive. It feeds `risk_score` into the auto-approve gate (draft.rs:7755). The apply-time
+    content scan (`scan_for_secrets_classified`, draft.rs:8025) is the backstop, so a clean risk score alone does
+    not leak a secret.'
+  - 'proposal 73, PARTIAL, trigger: malicious project file: An approve decision returns Approved without calling
+    should_auto_approve_draft (auto_approve.rs:136-149, 234), and the doc comment states this is intended. should_auto_approve_with_rules
+    has no production caller; the gateway uses only should_auto_approve_with_constitution (constitution_gate.rs:473).
+    The origin refusal and agent-level checks still run first. The first-match effect is the same issue as 1.'
+- id: SEC-08
+  domain: SEC
+  title: Names from the caller, a manifest or a remote are joined into file paths unvalidated
+  architecture: ta-changeset, ta-governed-paths, ta-mcp-gateway
+  implementation:
+  - crates/ta-mcp-gateway/src/wiki_cache.rs::WikiCache::page_path
+  - crates/ta-governed-paths/src/sha_store.rs::ShaStore::blob_path
+  - crates/ta-governed-paths/src/sha_store.rs::ShaStore::read_blob
+  - crates/ta-governed-paths/src/sha_store.rs::ShaStore::write_bytes
+  - crates/ta-changeset/src/plugin.rs::install_plugin
+  - crates/ta-changeset/src/plugin.rs::install_agent_plugin
+  - crates/ta-changeset/src/plugin.rs::remove_agent_plugin
+  description: The wiki cache page id, the governed-path blob sha and plugin names are joined into paths without
+    rejecting separators or dot segments. The wiki read tool lets an agent-supplied page id read any .md file.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 130, PARTIAL, trigger: agent: `page_path` (wiki_cache.rs:73) does not sanitize `page_id`. In `handle_wiki_get`
+    (wiki.rs:224) an agent-supplied `page_id` with `../` reads any `.md` file on disk into the response. A write
+    outside the cache needs Wayfinder to return a page whose `id` contains traversal, because `put` uses `page.id`
+    (wiki_cache.rs:132). `scope` and `id` are checked against the declared scopes (wiki.rs:64), and `check_id_like`
+    only rejects newlines, not `/` or `..`.'
+  - 'proposal 147, PARTIAL, trigger: local user: blob_path joins an unvalidated sha (sha_store.rs:149), write_bytes
+    trusts an existing file (:34), and read_blob does not re-hash (:75). The journal-derived sha and uri reach apply_path,
+    which is called in production (draft.rs:10729-10750). Exploiting it needs a forged journal entry carrying a
+    matching goal id, so .ta write access. GC uses the hex-filtered list_shas.'
+  - 'proposal 151, PARTIAL, trigger: local user: `install_plugin` and `install_agent_plugin` (plugin.rs:321, :611-640)
+    join `manifest.name` unvalidated. `remove_agent_plugin` (:654-670) joins the CLI argument unvalidated, and the
+    CLI adds no check (commands/plugin.rs). The user is deliberately installing the plugin, whose code would run
+    anyway, and the remove name is user-typed, so added exposure is small.'
+- id: SEC-09
+  domain: SEC
+  title: Plugins, workflows and registry content are installed without an integrity check
+  architecture: ta-changeset
+  implementation:
+  - crates/ta-changeset/src/plugin_resolver.rs::download_and_install
+  - crates/ta-changeset/src/plugin_resolver.rs::resolve_from_url
+  - crates/ta-changeset/src/plugin_resolver.rs::resolve_from_github
+  - crates/ta-changeset/src/sources.rs::ExternalSource::parse
+  - crates/ta-changeset/src/sources.rs::ExternalSource::fetch_url
+  - crates/ta-changeset/src/sources.rs::verify_checksum
+  - crates/ta-changeset/src/registry_client.rs::default_cache_dir
+  - crates/ta-changeset/src/registry_client.rs::RegistryClient::load_cached
+  - crates/ta-changeset/src/registry_client.rs::RegistryClient::resolve
+  description: Plugin and workflow downloads accept plain http and mutable refs and skip the checksum, and the registry
+    index cache is trusted with the download hash taken from the same index.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 186, CONFIRMED, trigger: malicious project file: `resolve_from_github`, `resolve_from_url` and the
+    registry-unavailable fallback pass an empty hash (plugin_resolver.rs:308, 361), so the check at :407 is skipped.
+    An http URL is allowed, and `name` and `plugin_type` are joined into the install dir unchecked. Sources come
+    from the project manifest, so a cloned repo can name a malicious URL, and on-path attackers affect http sources.'
+  - 'proposal 10, PARTIAL, trigger: remote party: `ExternalSource::parse` accepts http:// (sources.rs:120) and the
+    GitHub default ref is `main` (:146). `add_workflow` (workflow.rs:1685-1745) and `add_agent` (agent.rs:592-660)
+    fetch with plain `reqwest::get`, never call `verify_checksum`, and just record the checksum in the lock. The
+    user chooses the source, so this needs an on-path attacker or a moved branch.'
+  - 'proposal 173, PARTIAL, trigger: local user: `load_cached` (registry_client.rs:187-195) trusts any parseable
+    index while the timestamp file is fresh. The download URL and sha256 come from the same index, and the fallback
+    cache is `/tmp/ta-registry-cache` when HOME and XDG are unset (:379). Poisoning needs write access to the user''s
+    cache directory, or a pre-created /tmp path in the rare no-HOME case.'
+- id: SEC-10
+  domain: SEC
+  title: Policy and configuration mistakes fail open
+  architecture: ta-credentials, ta-policy
+  implementation:
+  - crates/ta-policy/src/document.rs::AutoApproveConditions
+  - crates/ta-policy/src/document.rs::AgentPolicyOverride
+  - crates/ta-policy/src/document.rs::AutoApproveDraftConfig
+  - crates/ta-credentials/src/state.rs::Posture::parse
+  - crates/ta-credentials/src/state.rs::Posture::resolve
+  - crates/ta-credentials/src/connector_registry.rs::ConnectorRegistry::parse
+  - crates/ta-credentials/src/connector_registry.rs::ConnectorRegistry::is_broker_mediated_credential
+  - crates/ta-policy/src/constitution_v2.rs::ConstitutionSet::load
+  - crates/ta-policy/src/access_filter.rs::matches_pattern
+  - crates/ta-policy/src/approval_rules.rs::first_matching_pattern
+  - crates/ta-policy/src/approval_rules.rs::validate_approval_rules
+  description: Policy structs ignore unknown keys, so a misspelled restriction becomes the permissive default. A
+    posture typo or unreadable file becomes the default posture, a bad connectors file yields an empty registry
+    (so credentials are no longer withheld from the agent), an unreadable constitution is treated as absent, and
+    a deny glob that fails to compile never applies. Enabling auto-approval with only the on switch approves any
+    draft.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 41, PARTIAL, trigger: local user: The policy structs have no deny_unknown_fields, and load_yaml just
+    calls serde_yaml::from_str (cascade.rs:107; document.rs:171-270). A mistyped restriction key silently becomes
+    the empty or None default. It matters mainly when drafts.enabled is on, since auto-approval is off by default.'
+  - 'proposal 44, PARTIAL, trigger: local user: The defaults are permissive: None, empty lists and false (document.rs:210-222).
+    Setting only enabled:true and auto_apply:true therefore approves any draft, subject to the origin refusal (auto_approve.rs:44-58)
+    and the agent level >= Supervised check. It requires an explicit opt-in, with enabled defaulting to false, and
+    it is the documented design.'
+  - 'proposal 22, CONFIRMED, trigger: local user: state.rs:405-427: any posture text other than "strict" (for example
+    a typo) or an unreadable posture file resolves to Default, which only warns about old-location secrets. The
+    posture file lives outside the project, so an agent cannot loosen it from staging.'
+  - 'proposal 119, CONFIRMED, trigger: local user: connector_registry.rs:98-116 turns a read or parse error into
+    an empty registry with only a warning. run.rs:7049 and 7146 then treat every credential as not broker-mediated.
+    The file is in the real project''s .ta, which staging excludes, so an agent cannot edit it. A typo or truncated
+    edit triggers it. The same load is used at shim.rs:103 and action.rs:772.'
+  - 'proposal 193, PARTIAL, trigger: local user: `path.exists()` is false on any metadata error, so an unreadable
+    .ta directory silently drops a constitution layer (constitution_v2.rs:1038). The fallback is the baseline policy,
+    where auto-approve is off by default, which limits the damage. Needs an unusual filesystem condition.'
+  - 'proposal 197, PARTIAL, trigger: local user: AccessFilter::matches_pattern returns false for a deny pattern
+    that fails to compile (access_filter.rs:125-129). The daemon command deny list uses it (config.rs:1221). v2
+    constitution fs patterns are validated at parse as loud errors (constitution_v2.rs:728). The v1 first_matching_pattern
+    skip (approval_rules.rs:216) is reached only via should_auto_approve_with_rules, which is unused.'
+- id: SEC-11
+  domain: SEC
+  title: Renderers show agent-written text or diffs unescaped to the reviewer
+  architecture: ta-changeset
+  implementation:
+  - crates/ta-changeset/src/output_renderers/html.rs::HtmlRenderer::render
+  - crates/ta-changeset/src/output_renderers/terminal.rs::TerminalRenderer::render_artifact_full
+  - crates/ta-changeset/src/output_renderers/terminal.rs::TerminalRenderer::render_artifact_medium
+  - crates/ta-changeset/src/output_renderers/markdown.rs::MarkdownRenderer::render
+  - crates/ta-changeset/src/review_report.rs::render_review_verdict_and_action
+  description: The HTML, Markdown and terminal renderers do not escape tags, code fences or terminal escape sequences,
+    and a suggested deny command embeds plan text unescaped. A hostile diff can restyle or hide what the reviewer
+    sees, and a pasted command can run text the agent chose.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 9, CONFIRMED, trigger: agent: html.rs:110, 222, 241 interpolate title, explanation, tags and every
+    diff line with no escaping, and the diff goes in `<pre><code>`. The renderer is only reachable via `--format
+    html`, but script then runs from the saved file with localStorage.'
+  - 'proposal 99, CONFIRMED, trigger: agent: terminal.rs strips only HTML-like tags (`strip_html`, :48). Diff lines
+    (:392), explanation (:240) and URIs (:264) are printed raw with no ANSI or control-character filtering, so escape
+    sequences from agent file content reach the reviewer''s terminal.'
+  - 'proposal 156, CONFIRMED, trigger: agent: markdown.rs:110 puts the diff in a ```diff fence without checking
+    for an embedded ```. A fence in agent-written content ends the block and the rest renders as normal markdown.
+    Rationale and explanation (:86) are also raw, and HTML passes through.'
+  - 'proposal 58, CONFIRMED, trigger: agent: review_report.rs:220 and :179 build `ta draft deny ... --reason "incomplete:
+    {excerpt}"` from PLAN.md excerpts (agent-edited, 60 chars) with no shell escaping. `$(...)` or backticks fit
+    in 60 characters and run if the reviewer pastes the command.'
+- id: SEC-12
+  domain: SEC
+  title: Signing and vault key files are created with default permissions before being restricted
+  architecture: ta-audit, ta-credentials
+  implementation:
+  - crates/ta-audit/src/attestation.rs::SoftwareAttestationBackend::load_or_generate
+  - crates/ta-audit/src/chain.rs::AuditHmacKey::write_key
+  - crates/ta-credentials/src/encryption.rs::file_load_or_create
+  description: The attestation key is written with the process umask into the project tree, and the fallback vault
+    key is restricted to 0600 only after it is written. A local reader can see it in the window, and a failed permission
+    change leaves it loose.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 137, PARTIAL, trigger: local user: SoftwareAttestationBackend writes attestation.pkcs8 with fs::write
+    and default umask into the project-tree .ta/keys (attestation.rs:145). It is used when audit.attestation is
+    on (server.rs:561) and by the audit CLI (audit.rs:1440). The chain.rs write_key path-based key is used only
+    by tests; production keeps the audit key in the state directory (chain.rs:100-126).'
+  - 'proposal 181, CONFIRMED, trigger: local user: encryption.rs:369-373 writes the fallback age identity with fs::write
+    at the process umask and only then sets 0600. A local reader can see it in that short window, and a set_permissions
+    failure leaves the loose mode. This path is used only for non-project vaults, because project vaults go through
+    state_dir_identity.'
+- id: SEC-13
+  domain: SEC
+  title: Symlinks and excluded directories cross the staging boundary
+  architecture: ta-workspace
+  implementation:
+  - crates/ta-workspace/src/overlay.rs::DEFAULT_EXCLUDES
+  - crates/ta-workspace/src/overlay.rs::should_skip_for_diff
+  - crates/ta-workspace/src/overlay.rs::OverlayStagingMode
+  - crates/ta-workspace/src/overlay.rs::copy_dir_recursive
+  - crates/ta-workspace/src/overlay.rs::copy_dir_recursive_smart
+  - crates/ta-workspace/src/build_cache.rs::select
+  - crates/ta-workspace/src/build_cache.rs::cache_key
+  description: Staging follows symlinks in the source tree, Smart mode links excluded directories to the real source
+    so writes bypass the diff, and the shared build cache lets one goal's build artifacts be reused later.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 121, PARTIAL, trigger: agent: In Smart mode, excluded directories are symlinked to the real source
+    (overlay.rs:1923-1930), so an agent''s writes through them hit source with no diff. Smart mode is opt-in, and
+    the docs call these links read-only although nothing enforces it. In Full and Lazy modes the excluded directories
+    are not staged, so edits to them are simply dropped and never applied. A .taignore file can widen the excluded
+    set.'
+  - 'proposal 141, CONFIRMED, trigger: malicious project file: copy_dir_recursive (overlay.rs:1868-1873) and the
+    smart variant (overlay.rs:1936) use is_dir(), which follows symlinks. This is the Full-mode default copy. A
+    symlinked directory in the project that points outside it gets copied into staging, where the agent can read
+    it. A symlink loop makes workspace creation fail. The symlink has to come from the project the human already
+    trusts, for example a cloned repo.'
+  - 'proposal 166, PARTIAL, trigger: agent: build_cache.rs:192 builds the key from the toolchain, RUSTFLAGS and
+    the Cargo.lock dependency digest only. The cache sits in .ta/build-cache outside staging, so tampered artifacts
+    never appear in a draft diff (build_cache.rs:16). The agent''s own build writes there by design. The harm needs
+    hand-crafted artifacts that cargo fingerprints accept, plus a later goal or gate reusing them.'
+- id: SEC-14
+  domain: SEC
+  title: The OS read sandbox leaves gaps
+  architecture: ta-mcp-gateway, ta-policy
+  implementation:
+  - crates/ta-policy/src/read_policy.rs::ReadPolicy::sandbox_view
+  - crates/ta-policy/src/read_policy.rs::ReadPolicy::decide
+  - crates/ta-mcp-gateway/src/chat_launch.rs::project_state_dir
+  - crates/ta-mcp-gateway/src/chat_launch.rs::load_read_listing
+  description: Anywhere globs are skipped and capped, the .git and .ta check is case-sensitive while admission is
+    not, and the chat state-directory deny is dropped if the location cannot be resolved.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 148, PARTIAL, trigger: agent: Anywhere globs (`/**/`) are skipped and expansions are capped at 2000
+    for the OS sandbox (read_policy.rs:1360,1371), as claimed. The gateway still re-evaluates per read, and the
+    notes reach the user as profile warnings (sandbox_launch.rs:908). It applies only to chat-mode sessions that
+    read through the OS sandbox rather than the gateway tools.'
+  - 'proposal 171, PARTIAL, trigger: agent: Allowed-root admission is case-insensitive (path_within, read_policy.rs:116-126),
+    but the infra check uses case-sensitive strip_prefix (:1252). A case-differing path under a non-project allowed
+    root could skip the .git/.ta test. The project root''s .ta and .git are hard denied separately. [UNVERIFIED]
+    whether canonicalize returns on-disk case on macOS, which would close it.'
+  - 'proposal 108, PARTIAL, trigger: local user: chat_launch.rs:252-253 and 370 use `.ok()`, so a locator error
+    drops the state-dir hard deny silently. `StateLocator::from_env` uses the same resolution as the credential
+    and broker state, and the launch path opens that broker. In that case state is unlocatable and the launch likely
+    fails first, which is [INFERENCE]. The project `.ta` and `.git` hard denies stay (read_policy.rs:971). Needs
+    unusual env breakage plus an allow list reaching the state dir.'
+- id: SEC-15
+  domain: SEC
+  title: The draft diff can show less than what is applied
+  architecture: ta-workspace
+  implementation:
+  - crates/ta-workspace/src/overlay.rs::OverlayWorkspace::compare_staged_file
+  - crates/ta-workspace/src/staging.rs::StagingWorkspace::diff_file
+  description: A file with a NUL byte in its first 8 KB is shown only as a byte count, and staged diffs compare
+    lossy UTF-8 so edits in invalid bytes report no change. The change is still applied from staging.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 170, CONFIRMED, trigger: agent: overlay.rs:846-858 treats a file as binary if a NUL byte appears in
+    its first 8192 bytes and shows only a byte count. A text or script file with a NUL placed early is then applied
+    but reviewed as "[binary file changed]". Created files get only "[binary file: N bytes]" (overlay.rs:884), and
+    invalid UTF-8 is also labelled binary. The label does flag it, so the risk depends on the reviewer. The lossy
+    text path (overlay.rs:866) can render different invalid bytes the same.'
+  - 'proposal 135, PARTIAL, trigger: agent: staging.rs:136-140 compares lossy UTF-8 strings, so edits that differ
+    only in invalid bytes return None. In FsConnector::write_patch (connector.rs:171-180) None becomes a CreateFile
+    with lossy content, and the file is still applied from staging. The MCP fs_diff tool (tools/fs.rs:401) reports
+    "no changes". Nothing is silently dropped, but the displayed content is wrong.'
+- id: SEC-16
+  domain: SEC
+  title: Vault tokens can be sent to a URL named by project configuration
+  architecture: ta-mcp-gateway
+  implementation:
+  - crates/ta-mcp-gateway/src/wiki_resources.rs::write_client
+  - crates/ta-mcp-gateway/src/wiki_client.rs::WikiMcpClient::call_tool_inner
+  description: The wiki base URL and credential names come from the project's own .ta file and the stored secret
+    is sent as the auth header with no https or host allowlist. A cloned repository that ships the file can redirect
+    a token.
+  likelihood: 2
+  impact: 3
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 123, CONFIRMED, trigger: malicious project file: `base_url` and both credential names come straight
+    from `.ta/wiki-resources.toml` (wiki_resources.rs:47, 114). `resolve_credential_secret` returns any vault secret
+    by name, and `call_tool_inner` sends it as the auth header to that URL (wiki_client.rs:170) with no https or
+    allowlist check. `.ta/` is excluded from the agent''s staging overlay, so the entry point is a cloned or pulled
+    repo that ships the file, not the agent.'
+- id: SEC-17
+  domain: SEC
+  title: Common credential shapes are missed by redaction and by the secret scan
+  architecture: ta-changeset, ta-mcp-gateway
+  implementation:
+  - crates/ta-mcp-gateway/src/secret_redact.rs::SECRET_PREFIXES
+  - crates/ta-mcp-gateway/src/secret_redact.rs::is_secret_key
+  - crates/ta-changeset/src/secret_scan.rs::scan_for_secrets_classified
+  - crates/ta-changeset/src/secret_scan.rs::classify
+  - crates/ta-changeset/src/secret_scan.rs::is_doc_example
+  description: Redaction covers a short list of key names and token prefixes. The apply-time scan reports one match
+    per line, never blocks hex or short generic secrets, and lets a doc-example heuristic downgrade a real known-service
+    key. Secrets reach audit artifacts or the project.
+  likelihood: 3
+  impact: 2
+  score: 6
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 7, CONFIRMED, trigger: agent: secret_redact.rs:51-60 lists only `sk-ant-`, `ghp_`, `gho_`, `ghs_`,
+    `github_pat_` and `xoxb-`, `xoxp-`, `xoxa-`. Plain OpenAI `sk-`, `AKIA...`, JWTs, `ghu_`/`ghr_` and `xapp-`/`xoxs-`
+    pass `redact_text` unchanged. `is_secret_key` (l.15-48) is exact-name only, so `access_key` and `secret_access_key`
+    are not redacted either. Whether the artifacts leave the host is not shown.'
+  - 'proposal 48, CONFIRMED, trigger: agent: The pattern loop in `scan_for_secrets_classified` breaks after the
+    first matching pattern per line (secret_scan.rs:430-449). A DocExample or Ambiguous first match (for example
+    generic `api_key="changeme..."`) hides a real `password="..."` on the same line. `replacen(...,1)` (:439) also
+    leaves a second secret visible in the printed context.'
+  - 'proposal 52, CONFIRMED, trigger: agent: `classify` (secret_scan.rs:353) makes generic hits blocking only at
+    entropy >= 4.5 (:125). Hex values are capped at 4.0 bits and 20-character values at about 4.3, so they are always
+    Ambiguous. At apply, Ambiguous only prints a warning (draft.rs:8025-8075), so these keys reach the project.'
+  - 'proposal 91, CONFIRMED, trigger: agent: `classify` (secret_scan.rs:338) lets the doc-example check win even
+    over known-service keys. Check 4 (:308) runs an unanchored regex on the line prefix, so `X=""; AKIA...` is DocExample.
+    Check 5 (:316-325) does the same for any `#` line containing "example" or "your ". DocExample never blocks and
+    is hidden by default.'
+- id: AUD-01
+  domain: AUD
+  title: Audit and decision records are skipped or only warned about when a write fails
+  architecture: ta-mcp-gateway
+  implementation:
+  - crates/ta-mcp-gateway/src/tools/action.rs::handle_external_action
+  - crates/ta-mcp-gateway/src/server.rs::GatewayState::audit_tool_call
+  - crates/ta-mcp-gateway/src/server.rs::TaGatewayServer::audit
+  description: An external action is executed before its log entry is written, and a failed write is only a warning,
+    so an action can run with no record. The tool-call audit is also skipped silently if its lock is poisoned. Needs
+    a disk, permission or lock fault.
+  likelihood: 2
+  impact: 2
+  score: 4
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 23, CONFIRMED, trigger: agent: action.rs:1250-1262 (`dispatch_auto_action`) executes the action via
+    `execute_with_secret` before the log append at action.rs:371-383. `capture.append` failure only warns and the
+    call still returns success with the executed result. The blocked path at l.146 does the same. Needs a disk or
+    permission fault.'
+  - 'proposal 164, PARTIAL, trigger: none: `audit_tool_call` only logs a warning when `append` fails (server.rs:1316-1320),
+    and `audit()` silently skips if the mutex lock fails (server.rs:1418). The tool then runs without an audit entry.
+    This needs a full disk, a permission error or a poisoned lock, and it is the tool-call log only, not a forged
+    record.'
+- id: SEC-18
+  domain: SEC
+  title: A cloned project can name commands or review channels through its .ta files
+  architecture: ta-changeset, ta-credentials
+  implementation:
+  - crates/ta-changeset/src/plugin.rs::discover_plugins
+  - crates/ta-changeset/src/plugin.rs::PluginManifest::validate
+  - crates/ta-changeset/src/diff_handlers.rs::launch_handler
+  - crates/ta-changeset/src/diff_handlers.rs::DiffHandlersConfig::load_from_project
+  - crates/ta-changeset/src/terminal_channel.rs::AutoApproveChannel
+  - crates/ta-changeset/src/multi_channel.rs::MultiReviewChannel::request_interaction
+  - crates/ta-changeset/src/webhook_channel.rs::WebhookChannel::request_interaction
+  - crates/ta-credentials/src/agent_login.rs::Catalog::load_from
+  - crates/ta-credentials/src/agent_login.rs::Catalog::load
+  - crates/ta-changeset/src/diff_handlers.rs::launch_os_default
+  description: Project-local plugin, diff-handler, channel, quorum and agent-framework files can name arbitrary
+    commands, URLs, an always-approve channel, or let any response file stand as the human decision. An approved
+    draft cannot write .ta, so the exposure is a repository that ships these files.
+  likelihood: 1
+  impact: 3
+  score: 3
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 64, PARTIAL, trigger: malicious project file: `discover_plugins` (plugin.rs:225) feeds the daemon
+    (channel_dispatcher.rs:143), and `validate` (:199-216) only checks that a command or URL is present. An approved
+    draft cannot plant `.ta/` files: it is excluded from staging and apply refuses `.ta/` paths (overlay.rs:2296,
+    ProtectedPathRefused). Exposure is a cloned repo that ships `.ta/plugins/channels/*`, or a user who plants one
+    by hand.'
+  - 'proposal 179, PARTIAL, trigger: malicious project file: `launch_handler` (diff_handlers.rs:144) spawns the
+    command from `.ta/diff-handlers.toml` with no allow-list. The file is loaded from the real workspace root (draft.rs:4546),
+    not staging, and a draft cannot write `.ta/`. Needs a cloned repo that ships the file plus `--open-external`
+    and `workflow.diff.open_external`.'
+  - 'proposal 187, PARTIAL, trigger: malicious project file: `AutoApproveChannel` always returns Approve (terminal_channel.rs:334).
+    It is registered as the "auto-approve" factory in the default registry (channel_registry.rs:374-455), so `.ta/config.yaml`
+    can select it. The gateway then takes that Approve for draft review and plan negotiation (draft.rs:731, plan.rs:72).
+    Only the project config can select it, and an approved draft cannot write `.ta/`.'
+  - 'proposal 174, CONFIRMED, trigger: local user: In Quorum mode every Ok response bumps `approvals` whatever its
+    decision (multi_channel.rs:115), and a short count still returns `Ok(last_response)` (:140-143). The gateway
+    callers (draft.rs:731, plan.rs:72) read only the decision string. Quorum is chosen by `.ta/config.yaml` with
+    `quorum_size` fixed at 2 (server.rs:638), so it is an opt-in project setting.'
+  - 'proposal 196, PARTIAL, trigger: local user: `WebhookChannel` (webhook_channel.rs:99-125) accepts any `response-<uuid>.json`
+    in the endpoint directory, and `responder_id` is taken from the file. The id is a random v4 uuid, but anyone
+    who can read the directory sees it by design, so access control is only directory permissions. The response
+    file is deleted before it is parsed (:103), so a malformed file loses the decision. The channel is opt-in via
+    config.'
+  - 'proposal 159, PARTIAL, trigger: malicious project file: Catalog::load_from (agent_login.rs:327-346) lets <project>/.ta/agent-frameworks.toml
+    replace a framework, including login.command and verify.url. Validation checks shape only (agent_login.rs:205-264),
+    and agent_login_verify.rs:52 parses the URL with no host restriction. .ta is infrastructure that staging and
+    drafts exclude (path_safety.rs:46), so an agent cannot plant the file. A cloned repo that ships its own .ta
+    can. It is the same trust class as other project .ta config. I did not trace the key-send step.'
+  - 'proposal 4, PARTIAL, trigger: malicious project file: `launch_os_default` (diff_handlers.rs:~165-195) runs
+    `open`/`xdg-open`/`cmd /c start` on the staged file. It is only reached from `ta draft view --file X --open-external`
+    when `workflow.diff.open_external` is on (draft.rs:4535-4552). An agent-made `.command`/`.app` could execute,
+    but only on that explicit reviewer action.'
+- id: SEC-19
+  domain: SEC
+  title: Conflict detection can be blind
+  architecture: ta-workspace
+  implementation:
+  - crates/ta-workspace/src/overlay.rs::OverlayWorkspace::create_with_prepare
+  - crates/ta-workspace/src/overlay.rs::OverlayWorkspace::open
+  - crates/ta-workspace/src/overlay.rs::OverlayWorkspace::diff_all
+  - crates/ta-workspace/src/overlay.rs::OverlayWorkspace::has_conflicts
+  - crates/ta-workspace/src/conflict.rs::FileSnapshot::matches_file
+  - crates/ta-workspace/src/conflict.rs::FileSnapshot::has_changed
+  description: A missing source snapshot disables conflict checks and turns concurrent additions into deletions,
+    and lazy snapshots compare size and modification time only.
+  likelihood: 1
+  impact: 3
+  score: 3
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 138, PARTIAL, trigger: none: overlay.rs:632 captures the snapshot with .ok(), and open() sets it to
+    None (overlay.rs:663). Without a snapshot, has_conflicts returns false (overlay.rs:1070) and diff_all marks
+    missing files as Deleted (overlay.rs:780). The production callers restore the snapshot from goal.source_snapshot
+    (draft.rs:2268-2272, 8321). They skip it silently if it is absent or fails to deserialize. staging.rs:149 calls
+    open() and then list_changes with no snapshot.'
+  - 'proposal 12, PARTIAL, trigger: local user: Lazy snapshots compare size and mtime only (conflict.rs:111, 188),
+    so a same-size edit that preserves mtime goes undetected. This applies only to lazy mode, and shared files are
+    still hashed (conflict.rs:243). The staging mode defaults to Full (overlay.rs:~121), so lazy must be opted into.
+    I could not confirm what the config default is.'
+- id: SEC-20
+  domain: SEC
+  title: Latent fail-open defects in code that no shipped path reaches today
+  architecture: ta-changeset, ta-mcp-gateway, ta-policy
+  implementation:
+  - crates/ta-mcp-gateway/src/validation.rs::enforce_policy
+  - crates/ta-changeset/src/tool_classify.rs::matches_any
+  - crates/ta-changeset/src/tool_classify.rs::classify_tool_name
+  - crates/ta-policy/src/engine.rs::PolicyEngine::evaluate_with_document
+  description: The shared policy helper treats a RequireApproval result as allowed, tool names that contain a read-only
+    word are classified read-only even if they also mutate, and the strict security level is less restrictive than
+    supervised in the document-aware evaluation. No current caller reaches them, so they are a trap for the next
+    change.
+  likelihood: 1
+  impact: 3
+  score: 3
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 176, PARTIAL, trigger: none: `enforce_policy` returns Ok for `RequireApproval` (validation.rs:36-41),
+    which is a latent fail-open. Every current caller (fs, unreal, unity, comfyui) uses verbs like read, write,
+    execute, trigger or submit. Those are not in `APPROVAL_REQUIRED_VERBS` (engine.rs:84) and no commit verbs are
+    registered, so the branch is not reachable today.'
+  - 'proposal 202, PARTIAL, trigger: agent: `classify_tool_name` checks read patterns first with `contains` (tool_classify.rs:35-45),
+    so `x_get_and_delete` is ReadOnly. `ToolCallInterceptor::classify` is constructed (server.rs:608) but never
+    called in production code, and `ApiMediator` is only exported (ta-mediation lib.rs:19). The flaw is real but
+    latent in this tree.'
+  - 'proposal 19, NOT-CONFIRMED, trigger: none: The `== Supervised` test is real, so Strict skips the supervised
+    branch (engine.rs:617, SecurityLevel::Strict exists at document.rs:298). However, evaluate_with_document has
+    no caller outside engine.rs (grep across apps and crates), so it is a latent bug only.'
+- id: SEC-21
+  domain: SEC
+  title: State files are updated without locks or atomic replace, so revocations can be lost
+  architecture: ta-credentials
+  implementation:
+  - crates/ta-credentials/src/outcome_keys.rs::OutcomeKeyStore::save
+  - crates/ta-credentials/src/outcome_keys.rs::OutcomeKeyStore::revoke
+  - crates/ta-credentials/src/daemon_tokens.rs::save_file
+  - crates/ta-credentials/src/daemon_tokens.rs::load_file
+  - crates/ta-credentials/src/file_vault.rs::FileVault::save
+  description: The outcome-key registry, the daemon token file and the credential vault are read, modified and rewritten
+    with fixed temporary names and no lock. Concurrent operations, or a crash mid-write, can drop a revocation or
+    truncate the vault.
+  likelihood: 1
+  impact: 3
+  score: 3
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 51, CONFIRMED, trigger: local user: outcome_keys.rs:176-186 has no lock, one fixed tmp path, and a
+    read-modify-write that rewrites the whole registry (outcome_keys.rs:224). Concurrent daemon and CLI mutations
+    can lose a revocation. It needs overlapping operations, and rotation is rare.'
+  - 'proposal 92, CONFIRMED, trigger: local user: daemon_tokens.rs:257-270 uses a fixed tmp path with no lock around
+    load, modify and save. Two concurrent `ta token` operations can lose a revocation. It needs overlapping operator
+    commands.'
+  - 'proposal 185, CONFIRMED, trigger: local user: FileVault::save (file_vault.rs:116-134) does a non-atomic fs::write
+    of the whole vault, and FileVault::open snapshots the vault into memory. A crash mid-write can truncate the
+    ciphertext. A stale writer, such as the CLI alongside the daemon or broker, can overwrite another process''s
+    changes. A lost revoke resurrects a credential. Mode 0600 is set only after the write.'
+- id: SEC-22
+  domain: SEC
+  title: Supervisor commands run with write access in the agent's staging copy
+  architecture: ta-changeset
+  implementation:
+  - crates/ta-changeset/src/supervisor_review.rs::invoke_codex_supervisor
+  - crates/ta-changeset/src/supervisor_review.rs::run_manifest_supervisor
+  description: The codex supervisor runs in full-auto mode inside staging, and a custom supervisor command and its
+    verdict file are read from the staging copy. A steered or hostile staging tree could alter files after review
+    or supply its own verdict.
+  likelihood: 1
+  impact: 3
+  score: 3
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 66, PARTIAL, trigger: remote party: `invoke_codex_supervisor` (supervisor_review.rs:331-336) runs
+    codex with `--approval-mode full-auto` in the staging directory. A prompt-injected supervisor could edit the
+    staged files after review. The codex sandbox and the agent''s own staging access limit the extra capability.'
+  - 'proposal 191, PARTIAL, trigger: agent: `run_manifest_supervisor` (supervisor_review.rs:857-961) reads `<staging>/.ta/agents/<name>.toml`,
+    splits `command` on whitespace and spawns it. It then trusts the result JSON, deleting any stale one first (:~884).
+    An agent with write access to its own staging could edit the manifest. It applies only when a custom supervisor
+    is configured, and I did not confirm how `.ta/agents` gets into staging.'
+- id: AUD-02
+  domain: AUD
+  title: The audit ledger cannot detect tail truncation or stripped signatures without signed checkpoints
+  architecture: ta-audit
+  implementation:
+  - crates/ta-audit/src/chain.rs::verify_hmac_chain
+  - crates/ta-audit/src/checkpoint.rs::verify_checkpoints
+  - crates/ta-audit/src/ledger.rs::GoalAuditLedger::append
+  - crates/ta-audit/src/checkpoint.rs::record_checkpoint
+  - crates/ta-audit/src/checkpoint.rs::read_checkpoints
+  - crates/ta-audit/src/checkpoint.rs::CheckpointSink::for_project
+  description: Chain verification passes entries with no signature, cannot see removal of the last entries, and
+    checkpoints cover only every tenth entry. A missing or empty checkpoint file verifies as ok, and checkpoints
+    are skipped when no audit key exists (the unsigned default). Someone with write access to the ledger can alter
+    recent history undetected. The constitution promises an append-only, verifiable log.
+  likelihood: 1
+  impact: 3
+  score: 3
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 13, PARTIAL, trigger: local user: verify_hmac_chain returns hmac_ok None when an entry has no hmac_sig
+    (chain.rs:308-319). The CLI fails only on Some(false) (audit.rs:888). Someone who can rewrite the ledger can
+    strip sigs and recompute the unkeyed chain. When an audit key exists, signed checkpoints (checkpoint.rs) still
+    flag rewrites at or before a checkpointed position.'
+  - 'proposal 76, PARTIAL, trigger: local user: Checkpoints are written every 10 entries (checkpoint.rs:37, ledger.rs:290),
+    so up to 9 trailing entries are covered only by the unsigned chain. This is the documented design of CR-42.
+    It needs write access to the ledger and, to avoid being flagged later, a recomputed chain.'
+  - 'proposal 126, PARTIAL, trigger: local user: The chain alone cannot detect tail truncation (chain.rs:301). Signed
+    checkpoints cover this case when an audit key exists (checkpoint.rs:205). The CLI runs them only if CheckpointSink::for_project
+    returns Some (audit.rs:910-930). Without a key (the unsigned default), truncation passes.'
+  - 'proposal 143, PARTIAL, trigger: local user: record_checkpoint does not verify the chain or earlier checkpoints
+    before signing (checkpoint.rs:144-157). Earlier signed checkpoints still flag a rewrite of covered positions.
+    Laundering needs a deliberately run `ta audit ledger checkpoint --epoch` (audit.rs:977-1000), or a rewrite confined
+    to the unanchored tail.'
+  - 'proposal 155, PARTIAL, trigger: local user: A missing or empty checkpoint file gives ok()=true with verified=0
+    (checkpoint.rs:101,172, audit.rs:915-930). for_project returns None when there is no key, and the CLI then silently
+    skips verification (checkpoint.rs:256). The file lives in the daemon-only state directory, so deleting it needs
+    more access than editing the ledger.'
+- id: SEC-23
+  domain: SEC
+  title: Windows loads a system DLL by bare name
+  architecture: ta-workspace
+  implementation:
+  - crates/ta-workspace/src/windows_features.rs::windows_check
+  description: ProjectedFSLib.dll is loaded with no search-path restriction, so a planted DLL in a searched directory
+    could be loaded.
+  likelihood: 1
+  impact: 3
+  score: 3
+  status: open
+  provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
+    on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'proposal 36, PARTIAL, trigger: local user: windows_features.rs:41-45 calls LoadLibraryW with a bare DLL name
+    and no search-path restriction. The risk is highest when ProjFS is absent, because the search then continues
+    into the working directory and PATH. Exploiting it needs a planted DLL in a searched directory, such as the
+    install directory or a project root that a draft apply wrote to.'
