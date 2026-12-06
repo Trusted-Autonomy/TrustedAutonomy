@@ -16,16 +16,36 @@
 //!   [`scrub_env`] (no `TA_*`, no tokens, `HOME` and `TMPDIR` in the scratch dir);
 //! - network: denied unless the caller opts in;
 //! - progress, not a flat clock, decides when a command is stuck: it is killed (the
-//!   whole process group) only after `idle_timeout` without progress (output on
-//!   stdout/stderr, or files growing or changing under the scratch and build
-//!   directories), with `max_duration` as a high backstop for a command that never
-//!   stops producing output; the process group is also killed after the command
-//!   exits, so no background process outlives it;
+//!   whole process group, on Windows the whole Job Object) only after
+//!   `idle_timeout` without progress (output on stdout/stderr, or files growing or
+//!   changing under the scratch and build directories), with `max_duration` as a
+//!   high backstop for a command that never stops producing output; the process
+//!   tree is also killed after the command exits, so no background process
+//!   outlives it;
 //! - Rust projects: the sandbox cannot write Cargo's registry cache and has no
 //!   network, so before the command runs TA vendors the locked dependencies
 //!   OUTSIDE the sandbox (`cargo vendor --locked`: downloads only, no build script
 //!   or test runs) into the scratch directory and points the sandboxed `CARGO_HOME`
 //!   at a scratch config that replaces crates.io with that vendor directory.
+//!
+//! # Windows
+//!
+//! The provider is an AppContainer plus a Job Object, launched through the same
+//! `CreateProcessW` path as an agent (`sandbox_windows::VerifyContainer`). The
+//! container gets write access to staging and the scratch directory, read access
+//! to the toolchain (`CARGO_HOME\{bin,registry,git}`, `RUSTUP_HOME`, per-user
+//! Python and npm directories) and, by default, to what `ALL APPLICATION PACKAGES`
+//! may read (`Windows`, `Program Files`). It gets no grant on the user's
+//! credential stores, the TA state directory or the real project tree, and no
+//! network capability unless `allow_network`. The command line runs through
+//! `cmd.exe /D /S /C "<command>"`, so `test_command` is a cmd.exe command: one
+//! line, steps joined with `&&`. The environment block is exactly the scrubbed
+//! environment (nothing is inherited from TA). Every ACL grant is revoked when the
+//! run ends, on every path, and the Job Object kills the whole process tree on
+//! idle timeout, on the ceiling and on completion. Any step of that setup that
+//! fails is [`VerifyOutcome::Unavailable`]; the command never runs unconfined.
+//! The Job Object provider alone (no container) cannot confine files or the
+//! network and is therefore not used for verification.
 //!
 //! Fail closed: when the provider is `None` or the sandbox cannot be applied the
 //! command is NOT run ([`VerifyOutcome::Unavailable`]). [`run_unsandboxed`] is the
@@ -40,23 +60,111 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use crate::adapter::{SpawnRequest, StdinMode, StdoutMode};
 use crate::sandbox::{SandboxPolicy, SandboxProvider};
 use crate::sandbox_launch::{chat_read_confinement, scrub_env, EnvScrub, HOME_PROTECTED};
+use crate::sandbox_windows::{ContainedProcess, VerifyContainer};
+use crate::windows_policy::{
+    cmd_exe_path, cmd_shell_command_line, plain_windows_path, plan_verify_container,
+    VerifyContainerInput,
+};
 
 /// How much of the command's combined output is kept for the reason text.
 pub const OUTPUT_TAIL_BYTES: u64 = 4096;
 
+/// Names a Windows verification command keeps from the caller's environment.
+/// Windows variable names are case-insensitive (`Path`, `PATH`), but `scrub_env`
+/// and the lookups here match exactly, so [`normalize_windows_env`] first rewrites
+/// every name below to this spelling.
+const WINDOWS_ENV_KEPT: &[&str] = &[
+    "PATH",
+    "LANG",
+    "TERM",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "COMSPEC",
+    "PATHEXT",
+];
+
+/// Non-secret machine settings a Windows build needs (MSVC and SDK discovery,
+/// program directories). Added after [`scrub_env`], like the toolchain homes.
+const WINDOWS_ENV_MACHINE: &[&str] = &[
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "ProgramData",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "VCINSTALLDIR",
+    "VSINSTALLDIR",
+    "VCToolsInstallDir",
+    "WindowsSdkDir",
+    "WindowsSDKVersion",
+    "UniversalCRTSdkDir",
+    "UCRTVersion",
+    "INCLUDE",
+    "LIB",
+    "LIBPATH",
+];
+
+/// Per-user names the trusted dependency prefetch (which runs as the user, outside
+/// the sandbox) keeps on Windows, and the container-grant planner reads.
+const WINDOWS_ENV_USER: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERDOMAIN",
+];
+
+/// Rewrite every variable that Windows treats case-insensitively to the canonical
+/// spelling in the lists above; other names are left alone.
+pub(crate) fn normalize_windows_env(env: &HashMap<String, String>) -> HashMap<String, String> {
+    env.iter()
+        .map(|(k, v)| {
+            let name = WINDOWS_ENV_KEPT
+                .iter()
+                .chain(WINDOWS_ENV_MACHINE)
+                .chain(WINDOWS_ENV_USER)
+                .find(|n| n.eq_ignore_ascii_case(k))
+                .map_or_else(|| k.clone(), |n| (*n).to_string());
+            (name, v.clone())
+        })
+        .collect()
+}
+
 /// Inherited variables a verification command may keep. Everything else is dropped
 /// before [`scrub_env`] runs (no model keys, no cloud credentials, no tokens).
-fn is_verify_env_allowed(key: &str) -> bool {
+/// `windows`: names are matched in the canonical spelling of
+/// [`normalize_windows_env`], and the variables Windows needs to start processes
+/// are kept.
+fn is_verify_env_allowed(key: &str, windows: bool) -> bool {
     matches!(
         key,
         "PATH" | "LANG" | "TERM" | "CARGO_HOME" | "RUSTUP_HOME" | "RUSTUP_TOOLCHAIN"
     ) || key.starts_with("LC_")
+        || (windows
+            && matches!(
+                key,
+                "SystemRoot" | "SystemDrive" | "windir" | "COMSPEC" | "PATHEXT"
+            ))
 }
 
 /// What to run and where.
 #[derive(Debug, Clone)]
 pub struct VerifyRequest<'a> {
-    /// Shell command line, run as `sh -c`.
+    /// Shell command line: run as `sh -c` on Unix, as `cmd.exe /D /S /C "<command>"`
+    /// on Windows (one line; join steps with `&&`).
     pub command: &'a str,
     /// The goal's staging directory: the working directory and the only project
     /// location the command may write.
@@ -216,16 +324,40 @@ pub fn detect_provider() -> SandboxProvider {
     SandboxPolicy::detect_provider()
 }
 
+/// Paths a verification command must never reach: the real project tree, the TA
+/// state directory, the credential stores under the user's home (and TA's whole
+/// per-user config directory, not only the human credential). Shared by the Unix
+/// policy (deny rules) and the Windows container plan (no grant may expose them).
+fn protected_paths(req: &VerifyRequest<'_>) -> Vec<PathBuf> {
+    let mut paths = vec![req.project_root.to_path_buf()];
+    if let Some(state) = req.state_dir {
+        paths.push(state.to_path_buf());
+    }
+    if let Some(home) = req.user_home {
+        for rel in HOME_PROTECTED {
+            paths.push(home.join(rel));
+        }
+        paths.push(home.join(".config/ta"));
+    }
+    paths
+}
+
 /// Toolchain locations the command needs to read: `CARGO_HOME` and `RUSTUP_HOME`
 /// (from the caller's environment, else the home defaults), when they exist.
 fn toolchain_dirs(req: &VerifyRequest<'_>) -> Vec<(String, PathBuf)> {
+    toolchain_dirs_in(req.inherited_env, req.user_home)
+}
+
+fn toolchain_dirs_in(
+    env: &HashMap<String, String>,
+    user_home: Option<&Path>,
+) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for (var, default) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
-        let dir = req
-            .inherited_env
+        let dir = env
             .get(var)
             .map(PathBuf::from)
-            .or_else(|| req.user_home.map(|h| h.join(default)));
+            .or_else(|| user_home.map(|h| h.join(default)));
         if let Some(dir) = dir.filter(|d| d.is_dir()) {
             out.push((var.to_string(), dir));
         }
@@ -240,17 +372,7 @@ pub(crate) fn build_policy(
     provider: SandboxProvider,
     scratch_home: &Path,
 ) -> SandboxPolicy {
-    let mut deny = vec![req.project_root.to_path_buf()];
-    if let Some(state) = req.state_dir {
-        deny.push(state.to_path_buf());
-    }
-    if let Some(home) = req.user_home {
-        for rel in HOME_PROTECTED {
-            deny.push(home.join(rel));
-        }
-        // TA's whole per-user config directory, not only the human credential.
-        deny.push(home.join(".config/ta"));
-    }
+    let deny = protected_paths(req);
     let toolchains: Vec<PathBuf> = toolchain_dirs(req).into_iter().map(|(_, p)| p).collect();
     let (roots, mut allow) = chat_read_confinement(req.user_home);
     allow.extend(toolchains.iter().cloned());
@@ -281,10 +403,26 @@ pub(crate) fn build_policy(
 
 /// The scrubbed environment of the command.
 pub(crate) fn build_env(req: &VerifyRequest<'_>, scratch_home: &Path) -> HashMap<String, String> {
-    let inherited: HashMap<String, String> = req
-        .inherited_env
+    build_env_for(req, scratch_home, cfg!(windows))
+}
+
+/// [`build_env`] for a given platform family, so the Windows rules (case-insensitive
+/// names, the variables Windows needs to start processes) are testable anywhere.
+pub(crate) fn build_env_for(
+    req: &VerifyRequest<'_>,
+    scratch_home: &Path,
+    windows: bool,
+) -> HashMap<String, String> {
+    let normalized;
+    let source: &HashMap<String, String> = if windows {
+        normalized = normalize_windows_env(req.inherited_env);
+        &normalized
+    } else {
+        req.inherited_env
+    };
+    let inherited: HashMap<String, String> = source
         .iter()
-        .filter(|(k, _)| is_verify_env_allowed(k))
+        .filter(|(k, _)| is_verify_env_allowed(k, windows))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut protected = vec![req.project_root.to_path_buf()];
@@ -298,13 +436,31 @@ pub(crate) fn build_env(req: &VerifyRequest<'_>, scratch_home: &Path) -> HashMap
         connection_token: None,
     };
     let mut env = scrub_env(&inherited, &HashMap::new(), &scrub).env;
+    if windows {
+        // Machine settings (no secrets) that MSVC and SDK discovery read, and the
+        // per-user roots of tools that do not honour HOME, all inside the scratch dir.
+        for name in WINDOWS_ENV_MACHINE {
+            if let Some(v) = source.get(*name) {
+                env.insert((*name).to_string(), v.clone());
+            }
+        }
+        for (name, rel) in [
+            ("APPDATA", r"AppData\Roaming"),
+            ("LOCALAPPDATA", r"AppData\Local"),
+        ] {
+            env.insert(
+                name.to_string(),
+                scratch_home.join(rel).to_string_lossy().into_owned(),
+            );
+        }
+    }
     // HOME moves to the scratch dir, so rustup/cargo would find no toolchains and no
     // default there. The scrub's own allowlist drops these, so they are added after it:
     // the homes by path (read-only in the policy) and the toolchain name.
-    for (var, dir) in toolchain_dirs(req) {
+    for (var, dir) in toolchain_dirs_in(source, req.user_home) {
         env.insert(var, dir.to_string_lossy().into_owned());
     }
-    if let Some(toolchain) = req.inherited_env.get("RUSTUP_TOOLCHAIN") {
+    if let Some(toolchain) = source.get("RUSTUP_TOOLCHAIN") {
         env.insert("RUSTUP_TOOLCHAIN".to_string(), toolchain.clone());
     }
     env
@@ -322,10 +478,12 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
         SandboxProvider::MacosSandboxExec
         | SandboxProvider::LinuxBwrap
         | SandboxProvider::LinuxLandlock => {}
-        SandboxProvider::WindowsJobObject | SandboxProvider::WindowsAppContainer => {
+        SandboxProvider::WindowsAppContainer => return run_sandboxed_windows(req),
+        SandboxProvider::WindowsJobObject => {
             return VerifyOutcome::Unavailable {
-                reason: "verification commands are not yet confined by the Windows sandbox \
-                         providers."
+                reason: "only the Windows AppContainer provider can confine a verification \
+                         command, and this host offers only the Job Object provider, which \
+                         limits and kills processes but cannot confine files or the network."
                     .to_string(),
             }
         }
@@ -381,13 +539,166 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
     }
     run_process(
         req.command,
-        &wrapped.command,
-        &wrapped.args,
+        Launch::Exec {
+            program: &wrapped.command,
+            args: &wrapped.args,
+        },
         &wrapped.env,
         &wrapped.working_dir,
         req.limits,
         &scratch.dir,
         &watch_dirs(req, &scratch.dir),
+    )
+}
+
+/// `fs::canonicalize` without the `\\?\` prefix Windows adds, so the path compares
+/// and prints like the paths in the grant plan. Identity on other platforms.
+fn plain_canonical(p: &Path) -> std::io::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(p)?;
+    Ok(PathBuf::from(plain_windows_path(
+        &canonical.to_string_lossy(),
+    )))
+}
+
+/// Windows: run `req.command` through `cmd.exe /D /S /C` inside an AppContainer
+/// (write access to staging and the scratch directory only, scrubbed environment,
+/// no network unless asked) under a Job Object. Every setup step that fails is
+/// `Unavailable` and happens before the dependency prefetch and before the command
+/// could start; the command is never run unconfined.
+fn run_sandboxed_windows(req: &VerifyRequest<'_>) -> VerifyOutcome {
+    if !cfg!(windows) {
+        return VerifyOutcome::Unavailable {
+            reason: "the Windows AppContainer provider was requested on a host that is not \
+                     Windows, where it cannot be applied."
+                .to_string(),
+        };
+    }
+    let cmd_exe = cmd_exe_path(std::env::var("SystemRoot").ok().as_deref());
+    let command_line = match cmd_shell_command_line(&cmd_exe, req.command) {
+        Ok(line) => line,
+        Err(reason) => return VerifyOutcome::SpawnFailed { reason },
+    };
+
+    let canon = |p: &Path| plain_canonical(p).unwrap_or_else(|_| p.to_path_buf());
+    let staging = match plain_canonical(req.staging) {
+        Ok(p) => p,
+        Err(e) => {
+            return VerifyOutcome::Unavailable {
+                reason: format!(
+                    "the staging directory {} cannot be resolved ({e}), so the sandbox cannot \
+                     be given access to it.",
+                    req.staging.display()
+                ),
+            }
+        }
+    };
+    let project_root = canon(req.project_root);
+    let state_dir = req.state_dir.map(canon);
+    let user_home = req.user_home.map(canon);
+    let inherited = normalize_windows_env(req.inherited_env);
+    let wreq = VerifyRequest {
+        staging: &staging,
+        project_root: &project_root,
+        state_dir: state_dir.as_deref(),
+        user_home: user_home.as_deref(),
+        inherited_env: &inherited,
+        ..req.clone()
+    };
+
+    let scratch = match Scratch::create() {
+        Ok(s) => s,
+        Err(e) => {
+            return VerifyOutcome::SpawnFailed {
+                reason: format!("could not create the scratch directory: {e}"),
+            }
+        }
+    };
+    let home_raw = scratch.dir.join("home");
+    for rel in ["tmp", r"AppData\Roaming", r"AppData\Local"] {
+        if let Err(e) = std::fs::create_dir_all(home_raw.join(rel)) {
+            return VerifyOutcome::SpawnFailed {
+                reason: format!("could not create {}: {e}", home_raw.join(rel).display()),
+            };
+        }
+    }
+    let home = match plain_canonical(&home_raw) {
+        Ok(p) => p,
+        Err(e) => {
+            return VerifyOutcome::SpawnFailed {
+                reason: format!("could not resolve {}: {e}", home_raw.display()),
+            }
+        }
+    };
+
+    let protected = protected_paths(&wreq);
+    let toolchain_homes: Vec<(String, PathBuf)> = toolchain_dirs(&wreq)
+        .into_iter()
+        .map(|(var, dir)| (var, canon(&dir)))
+        .collect();
+    let plan = match plan_verify_container(
+        &VerifyContainerInput {
+            staging: &staging,
+            scratch_home: &home,
+            protected: &protected,
+            toolchain_homes: &toolchain_homes,
+            allow_network: req.allow_network,
+        },
+        &|k| {
+            inherited
+                .get(k)
+                .map(|v| canon(Path::new(v)).to_string_lossy().into_owned())
+        },
+        &|p| p.is_dir(),
+    ) {
+        Ok(plan) => plan,
+        Err(why) => {
+            return VerifyOutcome::Unavailable {
+                reason: format!("the sandbox's file access could not be planned: {why}."),
+            }
+        }
+    };
+    // Declared after `scratch`, so it drops first: the access grants are revoked
+    // before the scratch directory is deleted, on every path out of this function.
+    let container = match VerifyContainer::create(req.goal_id, &plan, state_dir.as_deref()) {
+        Ok(c) => c,
+        Err(why) => {
+            return VerifyOutcome::Unavailable {
+                reason: format!(
+                    "the Windows AppContainer could not be set up ({why}). Run `ta doctor` to \
+                     check the sandbox and to clear stale access entries."
+                ),
+            }
+        }
+    };
+    for note in container.notes() {
+        tracing::warn!(container = container.name(), %note, "verification container note");
+    }
+
+    let mut env = build_env_for(&wreq, &home, true);
+    match prepare_rust_vendor(&wreq, &scratch.dir, &home) {
+        Ok(Some(setup)) => env.extend(setup.env),
+        Ok(None) => {}
+        Err(failed) => {
+            return VerifyOutcome::PrefetchFailed {
+                command: failed.command,
+                reason: failed.reason,
+            }
+        }
+    }
+
+    // `container` was declared after `scratch`, so it is dropped first once this
+    // returns: its access grants are revoked, then the scratch directory is removed.
+    run_process(
+        req.command,
+        Launch::Contained {
+            container: &container,
+            command_line: &command_line,
+        },
+        &env,
+        &staging,
+        req.limits,
+        &scratch.dir,
+        &watch_dirs(&wreq, &scratch.dir),
     )
 }
 
@@ -402,10 +713,20 @@ pub fn run_unsandboxed(req: &VerifyRequest<'_>) -> VerifyOutcome {
             }
         }
     };
+    #[cfg(not(windows))]
+    let sh_args = ["-c".to_string(), req.command.to_string()];
+    #[cfg(not(windows))]
+    let launch = Launch::Exec {
+        program: "/bin/sh",
+        args: &sh_args,
+    };
+    #[cfg(windows)]
+    let launch = Launch::CmdShell {
+        command: req.command,
+    };
     run_process(
         req.command,
-        "/bin/sh",
-        &["-c".to_string(), req.command.to_string()],
+        launch,
         req.inherited_env,
         req.staging,
         req.limits,
@@ -445,16 +766,106 @@ fn watch_dirs(req: &VerifyRequest<'_>, scratch: &Path) -> Vec<PathBuf> {
     vec![scratch.to_path_buf(), req.staging.join("target")]
 }
 
+/// How a watched process is started.
+enum Launch<'a> {
+    /// Run `program args` directly.
+    Exec {
+        program: &'a str,
+        args: &'a [String],
+    },
+    /// Windows, unconfined: `cmd.exe /D /S /C "<command>"`.
+    #[cfg(windows)]
+    CmdShell { command: &'a str },
+    /// Windows: inside the verification container, this full command line.
+    Contained {
+        container: &'a VerifyContainer,
+        command_line: &'a str,
+    },
+}
+
+impl Launch<'_> {
+    /// What to call the program in an error message.
+    fn program_name(&self) -> String {
+        match self {
+            Launch::Exec { program, .. } => (*program).to_string(),
+            #[cfg(windows)]
+            Launch::CmdShell { .. } => "cmd.exe".to_string(),
+            Launch::Contained { container, .. } => {
+                format!("cmd.exe in the sandbox {}", container.name())
+            }
+        }
+    }
+}
+
+/// A started process and the means to end its whole tree.
+enum Spawned<'c> {
+    Std {
+        child: std::process::Child,
+        /// Windows: the Job Object the child was put into after it started (a
+        /// process it starts in the instant before that is not in the job). `None`
+        /// when the job could not be set up; the child alone is then killed.
+        #[cfg(windows)]
+        job: Option<crate::sandbox_windows::WindowsJobObjectGuard>,
+    },
+    Contained(ContainedProcess<'c>),
+}
+
+impl Spawned<'_> {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        match self {
+            Spawned::Std { child, .. } => child.try_wait(),
+            Spawned::Contained(p) => p.try_wait(),
+        }
+    }
+
+    /// End the process and everything it started: the process group on Unix, the
+    /// Job Object on Windows.
+    fn kill_tree(&mut self) {
+        match self {
+            Spawned::Std {
+                child,
+                #[cfg(windows)]
+                job,
+            } => {
+                #[cfg(unix)]
+                kill_group(child.id());
+                #[cfg(windows)]
+                match job {
+                    Some(job) => {
+                        if let Err(e) = job.terminate() {
+                            tracing::warn!(error = %e, "could not terminate the Job Object; killing the process only");
+                            let _ = child.kill();
+                        }
+                    }
+                    None => {
+                        let _ = child.kill();
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
+                let _ = child.kill();
+            }
+            Spawned::Contained(p) => p.kill_tree(),
+        }
+    }
+
+    /// Collect the exit of a process that was killed (no zombie left behind).
+    fn reap(&mut self) {
+        if let Spawned::Std { child, .. } = self {
+            let _ = child.wait();
+        }
+    }
+}
+
 /// A process to run under the idle and ceiling limits.
 struct Watched<'a> {
     /// Shown in status lines.
     label: &'a str,
-    program: &'a str,
-    args: &'a [String],
+    launch: Launch<'a>,
     env: &'a HashMap<String, String>,
     cwd: &'a Path,
     stdout: &'a Path,
-    /// `None`: stderr shares the `stdout` file (combined output).
+    /// `None`: stderr shares the `stdout` file (combined output). Always `None`
+    /// for a contained launch.
     stderr: Option<&'a Path>,
     /// Directories whose growth or mtime change counts as progress.
     watch: &'a [PathBuf],
@@ -512,23 +923,33 @@ fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-/// Run the process, killing its whole process group when it makes no progress for
-/// `limits.idle_timeout` or runs past `limits.max_duration`. Progress is output
-/// bytes or a change in the watched directories. Logs a status line every
-/// `limits.status_interval`. `Err` carries a spawn or wait failure.
-fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
-    let out = std::fs::File::create(w.stdout)
-        .map_err(|e| format!("could not create {}: {e}", w.stdout.display()))?;
-    let err = match w.stderr {
-        Some(p) => std::fs::File::create(p)
-            .map_err(|e| format!("could not create {}: {e}", p.display()))?,
-        None => out
-            .try_clone()
-            .map_err(|e| format!("could not duplicate the output file: {e}"))?,
+/// Start `w` outside any container: its own process group on Unix, a Job Object on
+/// Windows (so a kill reaches everything the command started).
+fn spawn_std(
+    w: &Watched<'_>,
+    out: std::fs::File,
+    err: std::fs::File,
+) -> Result<Spawned<'static>, String> {
+    let mut cmd = match &w.launch {
+        Launch::Exec { program, args } => {
+            let mut c = Command::new(program);
+            c.args(*args);
+            c
+        }
+        #[cfg(windows)]
+        Launch::CmdShell { command } => {
+            use std::os::windows::process::CommandExt;
+            let raw = crate::windows_policy::cmd_shell_raw_args(command)?;
+            let mut c = Command::new(cmd_exe_path(std::env::var("SystemRoot").ok().as_deref()));
+            // cmd.exe parses its own command line: quoting it the usual way would break it.
+            c.raw_arg(raw);
+            c
+        }
+        Launch::Contained { .. } => {
+            return Err("internal error: a contained launch reached the unconfined spawner".into())
+        }
     };
-    let mut cmd = Command::new(w.program);
-    cmd.args(w.args)
-        .current_dir(w.cwd)
+    cmd.current_dir(w.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
@@ -540,14 +961,76 @@ fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
         // Own process group: a kill reaches the command and everything it started.
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| {
+    let child = cmd.spawn().map_err(|e| {
         format!(
             "could not start `{}` in {}: {e}",
-            w.program,
+            w.launch.program_name(),
             w.cwd.display()
         )
     })?;
-    let pid = child.id();
+    #[cfg(windows)]
+    {
+        let job = crate::sandbox_windows::WindowsJobObjectGuard::new().and_then(|job| {
+            job.assign_process(child.id())?;
+            Ok(job)
+        });
+        let job = match job {
+            Ok(job) => Some(job),
+            Err(e) => {
+                tracing::warn!(
+                    command = w.label,
+                    error = %e,
+                    "could not put the command in a Job Object; a timeout will end the process but not necessarily everything it started"
+                );
+                None
+            }
+        };
+        Ok(Spawned::Std { child, job })
+    }
+    #[cfg(not(windows))]
+    Ok(Spawned::Std { child })
+}
+
+/// Run the process, killing its whole process tree when it makes no progress for
+/// `limits.idle_timeout` or runs past `limits.max_duration`. Progress is output
+/// bytes or a change in the watched directories. Logs a status line every
+/// `limits.status_interval`. `Err` carries a spawn or wait failure.
+fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
+    let out = std::fs::File::create(w.stdout)
+        .map_err(|e| format!("could not create {}: {e}", w.stdout.display()))?;
+    let mut spawned = match &w.launch {
+        Launch::Contained {
+            container,
+            command_line,
+        } => {
+            if w.stderr.is_some() {
+                return Err(
+                    "internal error: a contained launch has one combined output file".to_string(),
+                );
+            }
+            Spawned::Contained(
+                container
+                    .spawn(command_line, w.env, w.cwd, &out)
+                    .map_err(|e| {
+                        format!(
+                            "could not start `{}` in {}: {e}",
+                            w.launch.program_name(),
+                            w.cwd.display()
+                        )
+                    })?,
+            )
+        }
+        _ => {
+            let err = match w.stderr {
+                Some(p) => std::fs::File::create(p)
+                    .map_err(|e| format!("could not create {}: {e}", p.display()))?,
+                None => out
+                    .try_clone()
+                    .map_err(|e| format!("could not duplicate the output file: {e}"))?,
+            };
+            spawn_std(w, out, err)?
+        }
+    };
     let l = w.limits;
     let output_len = || file_len(w.stdout) + w.stderr.map(file_len).unwrap_or(0);
 
@@ -558,12 +1041,12 @@ fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
     let mut next_sample = start + l.sample_interval;
     let mut next_status = start + l.status_interval;
     let ended = loop {
-        match child.try_wait() {
+        match spawned.try_wait() {
             Ok(Some(s)) => break Ended::Exited(s),
             Ok(None) => {}
             Err(e) => {
-                kill_group(pid);
-                let _ = child.wait();
+                spawned.kill_tree();
+                spawned.reap();
                 return Err(format!("could not wait for the command: {e}"));
             }
         }
@@ -602,18 +1085,16 @@ fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
         std::thread::sleep(Duration::from_millis(20));
     };
     // Whatever the command left running dies with it.
-    kill_group(pid);
+    spawned.kill_tree();
     if !matches!(ended, Ended::Exited(_)) {
-        let _ = child.wait();
+        spawned.reap();
     }
     Ok(ended)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_process(
     label: &str,
-    program: &str,
-    args: &[String],
+    launch: Launch<'_>,
     env: &HashMap<String, String>,
     cwd: &Path,
     limits: VerifyLimits,
@@ -623,8 +1104,7 @@ fn run_process(
     let log_path = scratch.join("output.log");
     let ended = run_watched(&Watched {
         label,
-        program,
-        args,
+        launch,
         env,
         cwd,
         stdout: &log_path,
@@ -677,8 +1157,11 @@ fn is_rust_project(staging: &Path) -> bool {
 
 /// Inherited variables the trusted prefetch keeps: the user's normal environment
 /// for reaching registries (home, proxy, certificates, Cargo and rustup settings,
-/// ssh agent for git sources), without unrelated secrets or `TA_*`.
-fn is_prefetch_env_allowed(key: &str) -> bool {
+/// ssh agent for git sources), without unrelated secrets or `TA_*`. `windows`: the
+/// names are in the canonical spelling of [`normalize_windows_env`], and the
+/// per-user and system variables a Windows process needs to start and find its
+/// profile are kept.
+fn is_prefetch_env_allowed(key: &str, windows: bool) -> bool {
     if key.starts_with("TA_") {
         return false;
     }
@@ -703,6 +1186,20 @@ fn is_prefetch_env_allowed(key: &str) -> bool {
             lower.as_str(),
             "http_proxy" | "https_proxy" | "no_proxy" | "all_proxy"
         )
+        || (windows
+            && (WINDOWS_ENV_USER.contains(&key)
+                || matches!(
+                    key,
+                    "SystemRoot"
+                        | "SystemDrive"
+                        | "windir"
+                        | "COMSPEC"
+                        | "PATHEXT"
+                        | "ProgramData"
+                        | "ProgramFiles"
+                        | "ProgramFiles(x86)"
+                        | "ProgramW6432"
+                )))
 }
 
 /// The `config.toml` for the sandboxed `CARGO_HOME`: cargo's own source-replacement
@@ -761,7 +1258,7 @@ fn prepare_rust_vendor(
     let env: HashMap<String, String> = req
         .inherited_env
         .iter()
-        .filter(|(k, _)| is_prefetch_env_allowed(k))
+        .filter(|(k, _)| is_prefetch_env_allowed(k, cfg!(windows)))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let path = env.get("PATH").cloned().unwrap_or_default();
@@ -785,8 +1282,10 @@ fn prepare_rust_vendor(
     let started = Instant::now();
     let ended = run_watched(&Watched {
         label: &command,
-        program: &cargo.to_string_lossy(),
-        args: &args,
+        launch: Launch::Exec {
+            program: &cargo.to_string_lossy(),
+            args: &args,
+        },
         env: &env,
         cwd: req.staging,
         stdout: &out_path,
@@ -868,9 +1367,6 @@ fn kill_group(pid: u32) {
         libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
     }
 }
-
-#[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
 
 fn read_tail(path: &Path) -> String {
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -1525,6 +2021,171 @@ mod tests {
         assert!(
             matches!(out, VerifyOutcome::Failed { .. }),
             "loopback must be unreachable from the sandbox: {out:?}"
+        );
+    }
+
+    // ── Windows rules, testable on any host ─────────────────────────────────
+
+    #[test]
+    fn windows_env_names_fold_to_one_spelling_and_secrets_stay_out() {
+        let w = world();
+        let cargo_home = w.outside.join("cargo");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        let mut inherited = HashMap::new();
+        for (k, v) in [
+            ("Path", "/usr/bin:/bin"),
+            ("SYSTEMROOT", r"C:\Windows"),
+            ("comspec", r"C:\Windows\System32\cmd.exe"),
+            ("PathExt", ".COM;.EXE"),
+            ("programfiles", r"C:\Program Files"),
+            ("Number_Of_Processors", "8"),
+            ("Cargo_Home", cargo_home.to_str().unwrap()),
+            ("TA_TEST_SECRET", "sentinel-secret"),
+            ("ANTHROPIC_API_KEY", "key-sentinel"),
+            ("GITHUB_TOKEN", "tok-sentinel"),
+            ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+        ] {
+            inherited.insert(k.to_string(), v.to_string());
+        }
+        let mut req = request(&w, "cargo test", 5);
+        req.inherited_env = &inherited;
+        let scratch = w.outside.join("scratch");
+        let env = build_env_for(&req, &scratch, true);
+
+        for k in [
+            "PATH",
+            "SystemRoot",
+            "COMSPEC",
+            "PATHEXT",
+            "ProgramFiles",
+            "NUMBER_OF_PROCESSORS",
+            "CARGO_HOME",
+        ] {
+            assert!(env.contains_key(k), "{k} missing: {env:?}");
+        }
+        for k in [
+            "Path",
+            "SYSTEMROOT",
+            "comspec",
+            "TA_TEST_SECRET",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+        ] {
+            assert!(!env.contains_key(k), "{k} must not reach the command");
+        }
+        // The per-user roots point into the scratch dir, never at the real profile.
+        let scratch_s = scratch.to_string_lossy();
+        for k in [
+            "HOME",
+            "USERPROFILE",
+            "TEMP",
+            "TMP",
+            "APPDATA",
+            "LOCALAPPDATA",
+        ] {
+            assert!(env[k].starts_with(scratch_s.as_ref()), "{k} = {}", env[k]);
+        }
+        assert!(env["APPDATA"].ends_with(r"AppData\Roaming"));
+        assert_eq!(env["CARGO_HOME"], cargo_home.to_string_lossy());
+    }
+
+    #[test]
+    fn unix_env_keeps_exact_names_and_drops_windows_variables() {
+        let w = world();
+        let mut inherited = w.env.clone();
+        inherited.insert("SystemRoot".into(), r"C:\Windows".into());
+        inherited.insert("Path".into(), "/elsewhere".into());
+        let mut req = request(&w, "true", 5);
+        req.inherited_env = &inherited;
+        let env = build_env_for(&req, &w.outside.join("scratch"), false);
+        assert!(!env.contains_key("SystemRoot"));
+        assert!(!env.contains_key("Path"));
+        assert!(!env.contains_key("APPDATA"));
+        assert_eq!(env["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin");
+    }
+
+    #[test]
+    fn prefetch_env_allows_the_user_profile_only_on_windows() {
+        for k in ["USERPROFILE", "APPDATA", "SystemRoot", "COMSPEC", "TEMP"] {
+            assert!(is_prefetch_env_allowed(k, true), "{k}");
+            assert!(!is_prefetch_env_allowed(k, false), "{k}");
+        }
+        for k in [
+            "ANTHROPIC_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "TA_GOAL_ID",
+        ] {
+            assert!(!is_prefetch_env_allowed(k, true), "{k}");
+            assert!(!is_prefetch_env_allowed(k, false), "{k}");
+        }
+        assert!(is_prefetch_env_allowed("CARGO_REGISTRIES_X_TOKEN", true));
+    }
+
+    #[test]
+    fn protected_paths_cover_project_state_and_credential_stores() {
+        let w = world();
+        let mut req = request(&w, "true", 5);
+        req.state_dir = Some(&w.outside);
+        let p = protected_paths(&req);
+        assert!(p.contains(&w.project));
+        assert!(p.contains(&w.outside));
+        assert!(p.contains(&w.home.join(".ssh")));
+        assert!(p.contains(&w.home.join(".config/ta")));
+    }
+
+    #[test]
+    fn job_object_provider_alone_declines_without_running_the_command() {
+        let w = world();
+        let marker = w.outside.join("ran");
+        let cmd = format!("touch {}", marker.display());
+        let out = run_sandboxed(&request(&w, &cmd, 5), SandboxProvider::WindowsJobObject);
+        match &out {
+            VerifyOutcome::Unavailable { reason } => {
+                assert!(reason.contains("Job Object"), "{reason}");
+                assert!(reason.contains("cannot confine"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!marker.exists(), "the command ran unconfined");
+        assert!(out.failure_reason(&cmd).contains("verify_unsandboxed"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn windows_container_provider_declines_on_a_host_that_is_not_windows() {
+        let w = world();
+        let marker = w.outside.join("ran");
+        let cmd = format!("touch {}", marker.display());
+        let out = run_sandboxed(&request(&w, &cmd, 5), SandboxProvider::WindowsAppContainer);
+        match &out {
+            VerifyOutcome::Unavailable { reason } => {
+                assert!(reason.contains("not Windows"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!marker.exists(), "the command ran unconfined");
+    }
+
+    #[test]
+    fn vendor_config_with_a_windows_path_is_valid_toml_with_the_same_path() {
+        let dir = r"C:\Users\me\AppData\Local\Temp\ta-verify-1\home\vendor";
+        let config = vendor_config("", Path::new(dir));
+        let parsed: toml::Value = toml::from_str(&config).expect("valid TOML");
+        assert_eq!(
+            parsed["source"]["vendored-sources"]["directory"].as_str(),
+            Some(dir)
+        );
+        // Cargo's own output, with its relative directory, is rewritten the same way.
+        let from_cargo = vendor_config(
+            "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
+             [source.vendored-sources]\ndirectory = \"vendor\"\n",
+            Path::new(dir),
+        );
+        let parsed: toml::Value = toml::from_str(&from_cargo).expect("valid TOML");
+        assert_eq!(
+            parsed["source"]["vendored-sources"]["directory"].as_str(),
+            Some(dir)
         );
     }
 }

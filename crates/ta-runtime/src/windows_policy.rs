@@ -705,6 +705,240 @@ pub struct WindowsLaunch {
     pub extra_read_dirs: Vec<PathBuf>,
 }
 
+// ── Verification container (auto-approve test and lint commands) ───────────
+//
+// The verification sandbox (`verify_sandbox.rs`) confines `test_command` and
+// `lint_command` with the same AppContainer and Job Object as an agent launch.
+// Everything that can be decided without Win32 is decided here, so it runs (and
+// is tested) on every platform: the container name, which directories the
+// container may write and read, how the `cmd.exe` command line and the
+// environment block are built.
+
+/// A drive path without the `\\?\` verbatim prefix (`fs::canonicalize` returns
+/// one on Windows, and the grant rules refuse it). `\\?\UNC\srv\share` becomes
+/// `\\srv\share`, which the grant rules then refuse as UNC. Anything else is
+/// returned unchanged.
+pub fn plain_windows_path(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = p.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    p.to_string()
+}
+
+/// AppContainer name for one verification run: unique per run (a goal is
+/// verified once per command, and a crashed run can leave its profile behind),
+/// letters, digits and dashes only, well under the 64-character limit.
+pub fn verify_container_name(goal_id: &str, nonce: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect()
+    };
+    let goal = clean(goal_id);
+    let nonce = clean(nonce);
+    format!(
+        "ta-verify-{}-{}",
+        if goal.is_empty() { "goal" } else { &goal },
+        if nonce.is_empty() { "run" } else { &nonce }
+    )
+}
+
+/// Inputs to [`plan_verify_container`].
+#[derive(Debug, Clone)]
+pub struct VerifyContainerInput<'a> {
+    /// The goal's staging directory (read-write).
+    pub staging: &'a Path,
+    /// The command's private home and temp directory (read-write).
+    pub scratch_home: &'a Path,
+    /// Paths the container must never reach: the real project root, the TA
+    /// state directory, the user's credential stores. No grant may be, or
+    /// contain, one of them.
+    pub protected: &'a [PathBuf],
+    /// Toolchain homes the command runs from, as `(variable, directory)`:
+    /// `CARGO_HOME` and `RUSTUP_HOME`.
+    pub toolchain_homes: &'a [(String, PathBuf)],
+    /// Outbound network (`internetClient`) for the container.
+    pub allow_network: bool,
+}
+
+/// What the verification container is granted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyContainerPlan {
+    /// Directories granted read, write and execute: staging and the scratch home.
+    pub read_write: Vec<ToolchainGrant>,
+    /// Directories granted read and execute (toolchains), plus the ones skipped.
+    pub read_only: GrantPlan,
+    pub allow_network: bool,
+    /// Job Object limits (worker class: builds fan out widely).
+    pub job: JobLimits,
+}
+
+/// Validate a directory that becomes a read-write grant. Unlike a toolchain
+/// grant it MAY lie inside a protected tree (staging sits inside the real
+/// project's `.ta/`), but it may not be, or contain, a protected path: an
+/// inheritable ACE on a parent exposes the protected child.
+fn validate_goal_grant(path: &Path, what: &str, protected: &[PathBuf]) -> Result<PathBuf, String> {
+    let text = plain_windows_path(&path.to_string_lossy());
+    validate_grant_path(&text, &[])
+        .map_err(|issue| format!("the {what} {text} cannot be granted to the sandbox: {issue}"))?;
+    let grant = fold_path(&text);
+    for p in protected {
+        let prot = fold_path(&p.to_string_lossy());
+        if !prot.is_empty() && is_ancestor_or_equal(&grant, &prot) {
+            return Err(format!(
+                "the {what} {text} is, or contains, {} which must stay out of the sandbox's \
+                 reach, so it was not granted",
+                p.display()
+            ));
+        }
+    }
+    Ok(PathBuf::from(text))
+}
+
+/// Join a Windows path and a relative component with a backslash, whatever the
+/// host (the planner runs in tests on every platform).
+fn win_join(base: &Path, rel: &str) -> PathBuf {
+    let base = base.to_string_lossy();
+    PathBuf::from(format!("{}\\{rel}", base.trim_end_matches(['\\', '/'])))
+}
+
+/// Decide what the verification container may touch.
+///
+/// - read-write: staging and the scratch home, both validated;
+/// - read-only: the toolchain. For `CARGO_HOME` only `bin`, `registry` and `git`
+///   (never the directory itself: `credentials.toml` and `config.toml` live
+///   there), for `RUSTUP_HOME` the whole directory, plus the per-user defaults of
+///   [`plan_toolchain_grants`]. Every one is validated against `protected`.
+///
+/// An invalid read-write grant is an error (the command must not run without
+/// them); an invalid or missing toolchain directory is only skipped and reported.
+pub fn plan_verify_container(
+    input: &VerifyContainerInput<'_>,
+    env: &dyn Fn(&str) -> Option<String>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Result<VerifyContainerPlan, String> {
+    let staging = validate_goal_grant(input.staging, "staging directory", input.protected)?;
+    let scratch = validate_goal_grant(input.scratch_home, "scratch directory", input.protected)?;
+    if fold_path(&staging.to_string_lossy()) == fold_path(&scratch.to_string_lossy()) {
+        return Err(format!(
+            "the staging directory and the scratch directory are the same path ({})",
+            staging.display()
+        ));
+    }
+
+    let mut extras = Vec::new();
+    for (var, dir) in input.toolchain_homes {
+        if var == "CARGO_HOME" {
+            for sub in ["bin", "registry", "git"] {
+                extras.push(ToolchainGrant {
+                    path: win_join(dir, sub),
+                    reason: format!("Rust toolchain ({var}\\{sub}, read-only)"),
+                });
+            }
+        } else {
+            extras.push(ToolchainGrant {
+                path: dir.clone(),
+                reason: format!("Rust toolchain ({var}, read-only)"),
+            });
+        }
+    }
+    let read_only = plan_toolchain_grants(env, &extras, &[], input.protected, exists);
+
+    Ok(VerifyContainerPlan {
+        read_write: vec![
+            ToolchainGrant {
+                path: staging,
+                reason: "the goal's staging directory".to_string(),
+            },
+            ToolchainGrant {
+                path: scratch,
+                reason: "the command's private home and temp directory".to_string(),
+            },
+        ],
+        read_only,
+        allow_network: input.allow_network,
+        job: JobLimits::for_role(RoleClass::Worker),
+    })
+}
+
+/// Absolute path of `cmd.exe`, from the `SystemRoot` of TA's OWN environment
+/// (never the command's), `C:\Windows` when it is not set.
+pub fn cmd_exe_path(system_root: Option<&str>) -> String {
+    let root = system_root
+        .map(|r| r.trim_end_matches(['\\', '/']))
+        .filter(|r| !r.is_empty())
+        .unwrap_or(r"C:\Windows");
+    format!(r"{root}\System32\cmd.exe")
+}
+
+/// The arguments that make `cmd.exe` run `command` verbatim: `/D` skips the
+/// registry AutoRun commands, `/S /C "..."` strips exactly the outer quotes and
+/// nothing else, so quotes inside the command keep their meaning. These are RAW
+/// arguments: they must not go through `CommandLineToArgvW`-style quoting
+/// (backslash-escaped quotes mean nothing to `cmd.exe`).
+///
+/// A command with a line break is refused: `cmd.exe` stops reading at the first
+/// one, so the rest would silently not run and a verification could pass without
+/// running its tests.
+pub fn cmd_shell_raw_args(command: &str) -> Result<String, String> {
+    if command.trim().is_empty() {
+        return Err("the verification command is empty".to_string());
+    }
+    if command.contains('\0') {
+        return Err("the verification command contains a NUL character".to_string());
+    }
+    if command.contains(['\r', '\n']) {
+        return Err(
+            "the verification command has more than one line, and cmd.exe runs only the first \
+             line of a command. Join the steps with `&&` or put them in a .cmd script"
+                .to_string(),
+        );
+    }
+    Ok(format!("/D /S /C \"{command}\""))
+}
+
+/// The full `CreateProcessW` command line that runs `command` through `cmd_exe`.
+pub fn cmd_shell_command_line(cmd_exe: &str, command: &str) -> Result<String, String> {
+    Ok(format!("\"{cmd_exe}\" {}", cmd_shell_raw_args(command)?))
+}
+
+/// The `NAME=value` entries of a Windows environment block: exactly the given
+/// variables (nothing inherited), sorted case-insensitively by name as
+/// `CreateProcessW` expects. Refuses a name that is empty or has `=`, a NUL
+/// anywhere, and two names that differ only by case (Windows variables are
+/// case-insensitive, so which one wins would be undefined).
+pub fn env_block_entries(
+    env: &std::collections::HashMap<String, String>,
+) -> Result<Vec<String>, String> {
+    let mut sorted: std::collections::BTreeMap<String, (&String, &String)> =
+        std::collections::BTreeMap::new();
+    for (k, v) in env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            return Err(format!(
+                "environment variable {k:?} cannot be passed to a Windows process (empty or \
+                 containing '=' or NUL)"
+            ));
+        }
+        if let Some((other, _)) = sorted.insert(k.to_lowercase(), (k, v)) {
+            return Err(format!(
+                "environment variables {other:?} and {k:?} differ only by case, which Windows \
+                 treats as the same variable"
+            ));
+        }
+    }
+    Ok(sorted
+        .into_values()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect())
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1141,5 +1375,304 @@ mod tests {
         assert!(JobLimits::for_role(RoleClass::Worker)
             .describe()
             .contains("unlimited"));
+    }
+
+    // ── Verification container ─────────────────────────────────────────────
+
+    #[test]
+    fn verbatim_prefixes_are_stripped_only_for_drive_paths() {
+        assert_eq!(plain_windows_path(r"\\?\C:\Users\me\x"), r"C:\Users\me\x");
+        assert_eq!(plain_windows_path(r"C:\Users\me\x"), r"C:\Users\me\x");
+        // UNC stays refusable: it becomes a plain UNC path, which the grant rules reject.
+        assert_eq!(plain_windows_path(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
+        assert!(validate_grant_path(&plain_windows_path(r"\\?\UNC\srv\share\x"), &[]).is_err());
+        // A verbatim path that is not a drive path is left for the grant rules to refuse.
+        assert_eq!(
+            plain_windows_path(r"\\?\Volume{1234}\x"),
+            r"\\?\Volume{1234}\x"
+        );
+    }
+
+    #[test]
+    fn verify_container_names_are_unique_per_run_and_valid() {
+        let a = verify_container_name("9c4ee279-489e-4ba5-b2cb-2694e91cdcd3", "0a1b2c3d4e5f");
+        let b = verify_container_name("9c4ee279-489e-4ba5-b2cb-2694e91cdcd3", "ffffffff");
+        assert_eq!(a, "ta-verify-9c4ee279-0a1b2c3d");
+        assert_ne!(a, b);
+        // Distinct from the agent container of the same goal.
+        assert_ne!(a, container_name("9c4ee279-489e-4ba5-b2cb-2694e91cdcd3"));
+        let hostile = verify_container_name("../..\\evil name", "x y");
+        assert!(
+            hostile
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "{hostile}"
+        );
+        assert!(hostile.len() <= 64);
+        assert_eq!(verify_container_name("", ""), "ta-verify-goal-run");
+    }
+
+    fn plan_input<'a>(
+        staging: &'a Path,
+        scratch: &'a Path,
+        protected: &'a [PathBuf],
+        homes: &'a [(String, PathBuf)],
+    ) -> VerifyContainerInput<'a> {
+        VerifyContainerInput {
+            staging,
+            scratch_home: scratch,
+            protected,
+            toolchain_homes: homes,
+            allow_network: false,
+        }
+    }
+
+    fn win_protected() -> Vec<PathBuf> {
+        [
+            r"C:\work\proj",
+            r"C:\Users\me\AppData\Local\TrustedAutonomy",
+            r"C:\Users\me\.ssh",
+            r"C:\Users\me\.cargo\credentials.toml",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+
+    #[test]
+    fn staging_inside_the_protected_project_is_granted_but_the_project_is_not() {
+        let protected = win_protected();
+        let staging = PathBuf::from(r"C:\work\proj\.ta\staging\g1");
+        let scratch = PathBuf::from(r"C:\Users\me\AppData\Local\Temp\ta-verify-1\home");
+        let env = env_of(&[("USERPROFILE", r"C:\Users\me")]);
+        let plan = plan_verify_container(
+            &plan_input(&staging, &scratch, &protected, &[]),
+            &env,
+            &|_| true,
+        )
+        .expect("a staging copy inside the project's .ta is the normal layout");
+        let rw: Vec<_> = plan.read_write.iter().map(|g| g.path.clone()).collect();
+        assert_eq!(rw, vec![staging.clone(), scratch.clone()]);
+        assert!(!plan.allow_network);
+        assert_eq!(plan.job.active_process_limit, Some(1024));
+
+        // The real project root, or a parent of it, is never a read-write grant.
+        for bad in [r"C:\work\proj", r"C:\work", r"C:\Users\me"] {
+            let bad = PathBuf::from(bad);
+            let err =
+                plan_verify_container(&plan_input(&bad, &scratch, &protected, &[]), &env, &|_| {
+                    true
+                })
+                .unwrap_err();
+            assert!(err.contains("staging directory"), "{err}");
+            assert!(
+                err.contains("must stay out of the sandbox's reach"),
+                "{err}"
+            );
+        }
+        // A scratch directory that contains the state dir is refused too.
+        let err = plan_verify_container(
+            &plan_input(
+                &staging,
+                Path::new(r"C:\Users\me\AppData\Local"),
+                &protected,
+                &[],
+            ),
+            &env,
+            &|_| true,
+        )
+        .unwrap_err();
+        assert!(err.contains("scratch directory"), "{err}");
+    }
+
+    #[test]
+    fn read_write_grants_refuse_windows_path_tricks_and_aliasing() {
+        let protected = win_protected();
+        let env = env_of(&[]);
+        let ok_scratch = PathBuf::from(r"C:\Temp\ta-verify-1\home");
+        for bad in [
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\x",
+            r"\\srv\share\x",
+            r"relative\staging",
+            r"C:\work\..\work\proj2",
+            r"C:\work\proj2\con",
+            r"C:\",
+        ] {
+            let bad = PathBuf::from(bad);
+            assert!(
+                plan_verify_container(
+                    &plan_input(&bad, &ok_scratch, &protected, &[]),
+                    &env,
+                    &|_| true
+                )
+                .is_err(),
+                "{} must be refused",
+                bad.display()
+            );
+        }
+        // Same directory twice.
+        let same = PathBuf::from(r"C:\Temp\x");
+        assert!(
+            plan_verify_container(&plan_input(&same, &same, &protected, &[]), &env, &|_| true)
+                .is_err()
+        );
+        // The canonical (verbatim) form is accepted after the prefix is dropped.
+        let verbatim = PathBuf::from(r"\\?\C:\work\proj\.ta\staging\g2");
+        let plan = plan_verify_container(
+            &plan_input(&verbatim, &ok_scratch, &protected, &[]),
+            &env,
+            &|_| true,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.read_write[0].path,
+            PathBuf::from(r"C:\work\proj\.ta\staging\g2")
+        );
+    }
+
+    #[test]
+    fn toolchain_grants_never_cover_the_cargo_home_root_or_a_protected_parent() {
+        let protected = win_protected();
+        let staging = PathBuf::from(r"C:\work\proj\.ta\staging\g1");
+        let scratch = PathBuf::from(r"C:\Temp\ta-verify-1\home");
+        let env = env_of(&[("USERPROFILE", r"C:\Users\me")]);
+        let homes = vec![
+            (
+                "CARGO_HOME".to_string(),
+                PathBuf::from(r"C:\Users\me\.cargo"),
+            ),
+            (
+                "RUSTUP_HOME".to_string(),
+                PathBuf::from(r"C:\Users\me\.rustup"),
+            ),
+        ];
+        let plan = plan_verify_container(
+            &plan_input(&staging, &scratch, &protected, &homes),
+            &env,
+            &|_| true,
+        )
+        .unwrap();
+        let granted: Vec<String> = plan
+            .read_only
+            .grants
+            .iter()
+            .map(|g| g.path.to_string_lossy().to_string())
+            .collect();
+        for want in [
+            r"C:\Users\me\.cargo\bin",
+            r"C:\Users\me\.cargo\registry",
+            r"C:\Users\me\.cargo\git",
+            r"C:\Users\me\.rustup",
+        ] {
+            assert!(granted.iter().any(|g| g == want), "{want} in {granted:?}");
+        }
+        // credentials.toml and config.toml live in the CARGO_HOME root: it is never granted.
+        assert!(
+            !granted.iter().any(|g| g == r"C:\Users\me\.cargo"),
+            "{granted:?}"
+        );
+
+        // A toolchain home that would expose a credential store is skipped and reported.
+        let homes = vec![("RUSTUP_HOME".to_string(), PathBuf::from(r"C:\Users\me"))];
+        let plan = plan_verify_container(
+            &plan_input(&staging, &scratch, &protected, &homes),
+            &env_of(&[]),
+            &|_| true,
+        )
+        .unwrap();
+        assert!(plan.read_only.grants.is_empty(), "{:?}", plan.read_only);
+        assert!(
+            plan.read_only
+                .skipped
+                .iter()
+                .any(|(p, _)| p == Path::new(r"C:\Users\me")),
+            "{:?}",
+            plan.read_only.skipped
+        );
+    }
+
+    #[test]
+    fn network_is_only_granted_when_asked() {
+        let protected = win_protected();
+        let staging = PathBuf::from(r"C:\work\proj\.ta\staging\g1");
+        let scratch = PathBuf::from(r"C:\Temp\ta-verify-1\home");
+        let mut input = plan_input(&staging, &scratch, &protected, &[]);
+        input.allow_network = true;
+        let plan = plan_verify_container(&input, &env_of(&[]), &|_| true).unwrap();
+        assert!(plan.allow_network);
+    }
+
+    #[test]
+    fn cmd_shell_runs_the_command_verbatim_under_s_c() {
+        assert_eq!(
+            cmd_shell_raw_args("cargo test --workspace").unwrap(),
+            r#"/D /S /C "cargo test --workspace""#
+        );
+        // Inner quotes are not escaped: /S strips only the outer pair.
+        assert_eq!(
+            cmd_shell_raw_args(r#"cargo test -- "a b" && echo "done""#).unwrap(),
+            r#"/D /S /C "cargo test -- "a b" && echo "done"""#
+        );
+        assert_eq!(
+            cmd_shell_command_line(r"C:\Windows\System32\cmd.exe", "echo hi").unwrap(),
+            r#""C:\Windows\System32\cmd.exe" /D /S /C "echo hi""#
+        );
+    }
+
+    #[test]
+    fn cmd_shell_refuses_commands_it_would_only_partly_run() {
+        for bad in ["", "   ", "echo a\necho b", "echo a\r\necho b", "echo a\0b"] {
+            assert!(cmd_shell_raw_args(bad).is_err(), "{bad:?}");
+        }
+        let why = cmd_shell_raw_args("a\nb").unwrap_err();
+        assert!(
+            why.contains("only the first line") && why.contains("&&"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn cmd_exe_comes_from_system_root_with_a_fallback() {
+        assert_eq!(
+            cmd_exe_path(Some(r"D:\Windows\")),
+            r"D:\Windows\System32\cmd.exe"
+        );
+        assert_eq!(cmd_exe_path(None), r"C:\Windows\System32\cmd.exe");
+        assert_eq!(cmd_exe_path(Some("")), r"C:\Windows\System32\cmd.exe");
+    }
+
+    #[test]
+    fn env_block_has_exactly_the_given_variables_sorted_by_name() {
+        let mut env = std::collections::HashMap::new();
+        env.insert("Path".to_string(), r"C:\Windows\System32".to_string());
+        env.insert("HOME".to_string(), r"C:\scratch".to_string());
+        env.insert("alpha".to_string(), "1".to_string());
+        let entries = env_block_entries(&env).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                "alpha=1".to_string(),
+                r"HOME=C:\scratch".to_string(),
+                r"Path=C:\Windows\System32".to_string()
+            ]
+        );
+        assert!(env_block_entries(&Default::default()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn env_block_refuses_what_windows_would_misread() {
+        let one = |k: &str, v: &str| {
+            let mut m = std::collections::HashMap::new();
+            m.insert(k.to_string(), v.to_string());
+            env_block_entries(&m)
+        };
+        assert!(one("A=B", "x").is_err());
+        assert!(one("", "x").is_err());
+        assert!(one("A", "x\0y").is_err());
+        let mut dup = std::collections::HashMap::new();
+        dup.insert("PATH".to_string(), "a".to_string());
+        dup.insert("Path".to_string(), "b".to_string());
+        let err = env_block_entries(&dup).unwrap_err();
+        assert!(err.contains("differ only by case"), "{err}");
     }
 }

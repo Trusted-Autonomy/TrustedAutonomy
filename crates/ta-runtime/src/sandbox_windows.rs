@@ -34,7 +34,7 @@
 // // When guard drops, the agent process tree is killed.
 // ```
 
-use crate::windows_policy::{GrantLedger, GrantPlan, JobLimits, SweepReport};
+use crate::windows_policy::{GrantLedger, GrantPlan, JobLimits, SweepReport, VerifyContainerPlan};
 
 /// A guard wrapping a Windows Job Object handle.
 ///
@@ -108,6 +108,21 @@ mod win32 {
     pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     // JOBOBJECTINFOCLASS::JobObjectBasicUIRestrictions = 4
     pub const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: i32 = 4;
+    // JOBOBJECTINFOCLASS::JobObjectBasicAccountingInformation = 1
+    pub const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: i32 = 1;
+
+    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (48 bytes on 64-bit Windows).
+    #[repr(C)]
+    pub struct JobObjectBasicAccountingInfo {
+        pub total_user_time: i64,
+        pub total_kernel_time: i64,
+        pub this_period_total_user_time: i64,
+        pub this_period_total_kernel_time: i64,
+        pub total_page_fault_count: u32,
+        pub total_processes: u32,
+        pub active_processes: u32,
+        pub total_terminated_processes: u32,
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -117,6 +132,16 @@ mod win32 {
         ) -> isize;
 
         pub fn AssignProcessToJobObject(h_job: isize, h_process: isize) -> i32;
+
+        pub fn TerminateJobObject(h_job: isize, u_exit_code: u32) -> i32;
+
+        pub fn QueryInformationJobObject(
+            h_job: isize,
+            job_object_info_class: i32,
+            lp_job_object_info: *mut std::ffi::c_void,
+            cb_job_object_info_length: u32,
+            lp_return_length: *mut u32,
+        ) -> i32;
 
         pub fn SetInformationJobObject(
             h_job: isize,
@@ -256,6 +281,58 @@ impl WindowsJobObjectGuard {
         }
 
         Ok(())
+    }
+
+    /// Assign a process by an already-open handle (the verification container's
+    /// suspended child), so no pid reuse or `OpenProcess` access question arises.
+    /// The handle needs `PROCESS_SET_QUOTA | PROCESS_TERMINATE` (a `CreateProcessW`
+    /// handle has full access).
+    pub(crate) fn assign_process_handle(&self, process: isize) -> Result<(), String> {
+        use win32::*;
+        if unsafe { AssignProcessToJobObject(self.handle, process) } == FALSE {
+            return Err(format!(
+                "AssignProcessToJobObject failed (Win32 error {}). The process was not put \
+                 under the Job Object that kills its tree on timeout.",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(())
+    }
+
+    /// Kill every process in the job now (the process tree of a verification
+    /// command). The handle stays open; see [`Self::active_processes`] to wait for
+    /// the members to be gone.
+    pub(crate) fn terminate(&self) -> Result<(), String> {
+        use win32::*;
+        if unsafe { TerminateJobObject(self.handle, 1) } == FALSE {
+            return Err(format!(
+                "TerminateJobObject failed (Win32 error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(())
+    }
+
+    /// Number of processes still alive in the job.
+    pub(crate) fn active_processes(&self) -> Result<u32, String> {
+        use win32::*;
+        let mut info: JobObjectBasicAccountingInfo = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<JobObjectBasicAccountingInfo>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == FALSE {
+            return Err(format!(
+                "QueryInformationJobObject failed (Win32 error {})",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(info.active_processes)
     }
 
     /// Return the raw Win32 HANDLE (for diagnostics / tests only).
@@ -435,6 +512,8 @@ pub(crate) mod appcontainer_win32 {
     pub const FILE_GENERIC_READ: u32 = 0x0012_0089;
     pub const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
     pub const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
+    pub const DELETE: u32 = 0x0001_0000;
+    pub const FILE_DELETE_CHILD: u32 = 0x0000_0040;
     pub const HANDLE_FLAG_INHERIT: u32 = 0x1;
     pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10i32 as u32
     pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
@@ -452,6 +531,11 @@ pub(crate) mod appcontainer_win32 {
     pub const SECURITY_APP_PACKAGE_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 15];
     pub const SECURITY_CAPABILITY_BASE_RID: u32 = 3;
     pub const SECURITY_CAPABILITY_INTERNET_CLIENT: u32 = 1;
+    pub const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    pub const WAIT_OBJECT_0: u32 = 0;
+    pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
     // ── Kernel32 ──────────────────────────────────────────────────────────────
 
@@ -494,6 +578,8 @@ pub(crate) mod appcontainer_win32 {
         pub fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
 
         pub fn TerminateProcess(h_process: isize, u_exit_code: u32) -> i32;
+
+        pub fn ResumeThread(h_thread: isize) -> u32;
 
         pub fn CreatePipe(
             h_read_pipe: *mut isize,
@@ -752,15 +838,16 @@ pub struct WindowsAppContainerGuard {
     extra_sids: Vec<*mut std::ffi::c_void>,
     /// Container name as given to `new` (the ledger and the revoke path key on it).
     name: String,
-    /// Toolchain read grants applied by `grant_toolchain_reads`, revoked on drop.
-    granted_reads: Vec<crate::windows_policy::GrantRecord>,
+    /// Grants applied by `grant_paths`/`grant_toolchain_reads`, revoked on drop.
+    granted: Vec<crate::windows_policy::GrantRecord>,
     /// Ledger the grants were recorded in.
     ledger: Option<GrantLedger>,
 }
 
 #[cfg(target_os = "windows")]
 impl WindowsAppContainerGuard {
-    /// Create an AppContainer profile for an agent goal.
+    /// Create an AppContainer profile for an agent goal and grant it read+write
+    /// on `staging_path`.
     ///
     /// - `container_name`: unique name for this goal (e.g., `"ta-<first-8-chars-of-goal-id>"`).
     ///   Max 64 chars; valid chars are letters, digits, dots, and dashes.
@@ -772,6 +859,16 @@ impl WindowsAppContainerGuard {
         staging_path: &std::path::Path,
         allow_network: bool,
     ) -> Result<Self, String> {
+        let guard = Self::create(container_name, allow_network)?;
+        // Grant the AppContainer SID read+write access on the staging workspace.
+        // On failure the guard drops here and deletes the profile again.
+        grant_staging_path_access(staging_path, guard.container_sid)?;
+        Ok(guard)
+    }
+
+    /// Create the AppContainer profile only: no path is granted. The verification
+    /// sandbox uses this and grants its own paths with [`Self::grant_paths`].
+    pub(crate) fn create(container_name: &str, allow_network: bool) -> Result<Self, String> {
         use appcontainer_win32::*;
         use std::ptr::null_mut;
 
@@ -871,15 +968,6 @@ impl WindowsAppContainerGuard {
         }
         let _ = profile_created;
 
-        // Grant the AppContainer SID read+write access on the staging workspace.
-        if let Err(e) = grant_staging_path_access(staging_path, container_sid) {
-            unsafe { FreeSid(container_sid) };
-            for sid in extra_sids {
-                unsafe { FreeSid(sid) };
-            }
-            return Err(e);
-        }
-
         // Move capabilities into stable Box storage.
         let capabilities_storage: Box<[SidAndAttributes]> = cap_entries.into_boxed_slice();
 
@@ -889,7 +977,7 @@ impl WindowsAppContainerGuard {
             capabilities_storage,
             extra_sids,
             name: container_name.to_string(),
-            granted_reads: Vec::new(),
+            granted: Vec::new(),
             ledger: None,
         })
     }
@@ -912,29 +1000,68 @@ impl WindowsAppContainerGuard {
         plan: &GrantPlan,
         ledger: &GrantLedger,
     ) -> (usize, Vec<String>) {
+        let grants: Vec<(&std::path::Path, &str)> = plan
+            .grants
+            .iter()
+            .map(|g| (g.path.as_path(), g.reason.as_str()))
+            .collect();
+        self.grant_paths(goal_id, &grants, PathAccess::ReadExecute, Some(ledger))
+    }
+
+    /// Apply an inheritable ACE of `access` for this container on each path and
+    /// return how many were applied, plus one message per grant that failed.
+    ///
+    /// With a `ledger`, each grant is recorded BEFORE its ACE is applied (a crash
+    /// between the two leaves a record `ta doctor --fix` can sweep). Every grant
+    /// that was applied is revoked when the guard drops; a grant whose application
+    /// FAILED is revoked at once, because `SetNamedSecurityInfoW` may have written
+    /// the ACE to part of a tree before it failed.
+    pub(crate) fn grant_paths(
+        &mut self,
+        goal_id: &str,
+        grants: &[(&std::path::Path, &str)],
+        access: PathAccess,
+        ledger: Option<&GrantLedger>,
+    ) -> (usize, Vec<String>) {
         let mut errors = Vec::new();
         let mut applied = 0;
-        self.ledger = Some(ledger.clone());
-        for g in &plan.grants {
+        if let Some(l) = ledger {
+            self.ledger = Some(l.clone());
+        }
+        for (path, reason) in grants {
             let rec = crate::windows_policy::GrantRecord {
                 goal_id: goal_id.to_string(),
                 container_name: self.name.clone(),
-                path: g.path.display().to_string(),
+                path: path.display().to_string(),
                 granted_at: crate::windows_policy::now_rfc3339(),
                 owner_pid: std::process::id(),
             };
-            if let Err(e) = ledger.record(&rec) {
-                errors.push(format!("{}: {e}", g.path.display()));
-                continue;
+            if let Some(l) = ledger {
+                if let Err(e) = l.record(&rec) {
+                    errors.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
             }
-            match grant_read_execute(&self.name, &g.path) {
+            match grant_access(&self.name, path, access) {
                 Ok(()) => {
                     applied += 1;
-                    self.granted_reads.push(rec);
+                    self.granted.push(rec);
                 }
                 Err(e) => {
-                    let _ = ledger.forget(&rec);
-                    errors.push(format!("{} ({}): {e}", g.path.display(), g.reason));
+                    let cleanup = revoke_container_access(&self.name, path);
+                    match (&cleanup, ledger) {
+                        (Ok(()), Some(l)) => {
+                            let _ = l.forget(&rec);
+                        }
+                        (Err(re), _) => tracing::warn!(
+                            path = %path.display(),
+                            container = %self.name,
+                            error = %re,
+                            "a failed ACL grant could not be rolled back; `ta doctor --fix` sweeps it"
+                        ),
+                        _ => {}
+                    }
+                    errors.push(format!("{} ({reason}): {e}", path.display()));
                 }
             }
         }
@@ -963,7 +1090,7 @@ impl WindowsAppContainerGuard {
 impl Drop for WindowsAppContainerGuard {
     fn drop(&mut self) {
         // Remove the toolchain read grants first, while the SID still derives.
-        for rec in std::mem::take(&mut self.granted_reads) {
+        for rec in std::mem::take(&mut self.granted) {
             match revoke_container_access(&rec.container_name, std::path::Path::new(&rec.path)) {
                 Ok(()) => {
                     if let Some(l) = &self.ledger {
@@ -974,7 +1101,7 @@ impl Drop for WindowsAppContainerGuard {
                     path = %rec.path,
                     container = %rec.container_name,
                     error = %e,
-                    "could not remove a toolchain ACL grant; run `ta doctor --fix` to sweep it"
+                    "could not remove an ACL grant; run `ta doctor --fix` to sweep it"
                 ),
             }
         }
@@ -1202,17 +1329,38 @@ pub fn revoke_container_access(
     Ok(())
 }
 
+/// What an inheritable ACE for a container allows.
 #[cfg(target_os = "windows")]
-fn grant_read_execute(container_name: &str, path: &std::path::Path) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathAccess {
+    /// Read and execute (toolchains).
+    ReadExecute,
+    /// Read, write, execute AND delete: build tools replace and remove files
+    /// (`FILE_GENERIC_WRITE` alone does not allow either), so a test run in the
+    /// staging copy could not rebuild without it.
+    ReadWriteDeleteExecute,
+}
+
+#[cfg(target_os = "windows")]
+fn grant_access(
+    container_name: &str,
+    path: &std::path::Path,
+    access: PathAccess,
+) -> Result<(), String> {
     use appcontainer_win32::*;
     let sid = derive_container_sid(container_name)?;
-    let r = change_path_access(
-        path,
-        sid,
-        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-        SET_ACCESS,
-        "toolchain path",
-    );
+    let (permissions, what) = match access {
+        PathAccess::ReadExecute => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, "read-only path"),
+        PathAccess::ReadWriteDeleteExecute => (
+            FILE_GENERIC_READ
+                | FILE_GENERIC_WRITE
+                | FILE_GENERIC_EXECUTE
+                | DELETE
+                | FILE_DELETE_CHILD,
+            "read-write path",
+        ),
+    };
+    let r = change_path_access(path, sid, permissions, SET_ACCESS, what);
     unsafe { FreeSid(sid) };
     r
 }
@@ -1325,6 +1473,157 @@ fn open_nul_for_read() -> Result<isize, String> {
     }
 }
 
+/// Everything `CreateProcessW` needs to start one process in a container.
+#[cfg(target_os = "windows")]
+struct ContainerProcessSpec<'a> {
+    /// Full command line (already quoted the way the target program parses it).
+    command_line: &'a str,
+    /// UTF-16 environment block, double-NUL terminated.
+    env_block: Vec<u16>,
+    working_dir: &'a std::path::Path,
+    /// stdin, stdout and stderr handles; `None` leaves the standard handles unset.
+    /// Handles must already be inheritable.
+    stdio: Option<(isize, isize, isize)>,
+    /// When non-empty, EXACTLY these handles are inherited
+    /// (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`); otherwise every inheritable handle is
+    /// (the agent launch's long-standing behaviour).
+    handle_list: Vec<isize>,
+    /// Creation flags added to `EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT`.
+    extra_flags: u32,
+}
+
+/// `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` for `guard`'s
+/// container. The one place a process enters an AppContainer: the agent launch and
+/// the verification sandbox both go through it. The caller owns (and must close)
+/// the returned process and thread handles.
+#[cfg(target_os = "windows")]
+fn create_process_in_container(
+    guard: &WindowsAppContainerGuard,
+    spec: ContainerProcessSpec<'_>,
+) -> Result<appcontainer_win32::ProcessInformation, String> {
+    use appcontainer_win32::*;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+
+    let mut cmd_line_wide = str_to_wide(spec.command_line);
+    let mut env_block = spec.env_block;
+    let working_dir_wide = path_to_wide(spec.working_dir);
+
+    // ── Assemble SECURITY_CAPABILITIES ───────────────────────────────────────
+
+    let sec_caps = guard.security_capabilities();
+
+    // ── Initialize PROC_THREAD_ATTRIBUTE_LIST ─────────────────────────────────
+
+    let attr_count: u32 = if spec.handle_list.is_empty() { 1 } else { 2 };
+    let mut attr_list_size: usize = 0;
+    // First call: determine required buffer size.
+    unsafe {
+        InitializeProcThreadAttributeList(null_mut(), attr_count, 0, &mut attr_list_size);
+    }
+    let mut attr_list_buf = vec![0u8; attr_list_size];
+    let ok = unsafe {
+        InitializeProcThreadAttributeList(
+            attr_list_buf.as_mut_ptr() as _,
+            attr_count,
+            0,
+            &mut attr_list_size,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "InitializeProcThreadAttributeList failed (Win32 error {})",
+            unsafe { win32::GetLastError() }
+        ));
+    }
+
+    let ok = unsafe {
+        UpdateProcThreadAttribute(
+            attr_list_buf.as_mut_ptr() as _,
+            0,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            &sec_caps as *const SecurityCapabilities as *const _,
+            size_of::<SecurityCapabilities>(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        unsafe { DeleteProcThreadAttributeList(attr_list_buf.as_mut_ptr() as _) };
+        return Err(format!(
+            "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed (Win32 error {})",
+            unsafe { win32::GetLastError() }
+        ));
+    }
+
+    if !spec.handle_list.is_empty() {
+        // The array is read by CreateProcessW below, so it must outlive that call:
+        // it lives in `spec`, which is alive until this function returns.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list_buf.as_mut_ptr() as _,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                spec.handle_list.as_ptr() as *const _,
+                spec.handle_list.len() * size_of::<isize>(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            unsafe { DeleteProcThreadAttributeList(attr_list_buf.as_mut_ptr() as _) };
+            return Err(format!(
+                "UpdateProcThreadAttribute(HANDLE_LIST) failed (Win32 error {})",
+                unsafe { win32::GetLastError() }
+            ));
+        }
+    }
+
+    // ── Build STARTUPINFOEXW with stdio ───────────────────────────────────────
+
+    let mut sxew: StartupInfoExW = unsafe { zeroed() };
+    sxew.startup_info.cb = size_of::<StartupInfoExW>() as u32;
+    sxew.lp_attribute_list = attr_list_buf.as_mut_ptr() as _;
+    if let Some((stdin, stdout, stderr)) = spec.stdio {
+        sxew.startup_info.dw_flags |= STARTF_USESTDHANDLES;
+        sxew.startup_info.h_std_input = stdin;
+        sxew.startup_info.h_std_output = stdout;
+        sxew.startup_info.h_std_error = stderr;
+    }
+
+    // ── CreateProcessW ────────────────────────────────────────────────────────
+
+    let mut pi: ProcessInformation = unsafe { zeroed() };
+    let creation_flags =
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | spec.extra_flags;
+
+    let ok = unsafe {
+        CreateProcessW(
+            null(),
+            cmd_line_wide.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            if spec.stdio.is_some() { 1 } else { 0 },
+            creation_flags,
+            env_block.as_mut_ptr() as _,
+            working_dir_wide.as_ptr(),
+            &mut sxew as *mut StartupInfoExW as *mut _,
+            &mut pi,
+        )
+    };
+    let last_error = unsafe { win32::GetLastError() };
+
+    // Clean up attribute list (must happen after CreateProcessW regardless of outcome).
+    unsafe { DeleteProcThreadAttributeList(attr_list_buf.as_mut_ptr() as _) };
+
+    if ok == 0 {
+        return Err(format!(
+            "CreateProcessW in AppContainer failed (Win32 error {last_error})"
+        ));
+    }
+    Ok(pi)
+}
+
 /// Spawn the agent process inside the AppContainer described by `guard`.
 ///
 /// Uses `CreateProcessW` with `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
@@ -1342,67 +1641,15 @@ pub(crate) fn spawn_in_appcontainer(
 ) -> crate::adapter::Result<Box<dyn crate::adapter::AgentHandle>> {
     use crate::adapter::{RuntimeError, StdinMode, StdoutMode};
     use appcontainer_win32::*;
-    use std::mem::{size_of, zeroed};
-    use std::ptr::{null, null_mut};
+    use std::mem::size_of;
+    use std::ptr::null_mut;
 
     // ── Build CreateProcessW parameters ──────────────────────────────────────
 
     let cmd_line_str = build_command_line(&request.command, &request.args);
-    let mut cmd_line_wide = str_to_wide(&cmd_line_str);
-    let mut env_block = build_env_block(&request.env);
-    let working_dir_wide = path_to_wide(&request.working_dir);
+    let env_block = build_env_block(&request.env);
 
-    // ── Assemble SECURITY_CAPABILITIES ───────────────────────────────────────
-
-    let sec_caps = guard.security_capabilities();
-
-    // ── Initialize PROC_THREAD_ATTRIBUTE_LIST ─────────────────────────────────
-
-    let mut attr_list_size: usize = 0;
-    // First call: determine required buffer size.
-    unsafe {
-        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_list_size);
-    }
-    let mut attr_list_buf = vec![0u8; attr_list_size];
-    let ok = unsafe {
-        InitializeProcThreadAttributeList(
-            attr_list_buf.as_mut_ptr() as _,
-            1,
-            0,
-            &mut attr_list_size,
-        )
-    };
-    if ok == 0 {
-        return Err(RuntimeError::SpawnFailed(format!(
-            "InitializeProcThreadAttributeList failed (Win32 error {})",
-            unsafe { win32::GetLastError() }
-        )));
-    }
-
-    let ok = unsafe {
-        UpdateProcThreadAttribute(
-            attr_list_buf.as_mut_ptr() as _,
-            0,
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-            &sec_caps as *const SecurityCapabilities as *const _,
-            size_of::<SecurityCapabilities>(),
-            null_mut(),
-            null_mut(),
-        )
-    };
-    if ok == 0 {
-        unsafe { DeleteProcThreadAttributeList(attr_list_buf.as_mut_ptr() as _) };
-        return Err(RuntimeError::SpawnFailed(format!(
-            "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed (Win32 error {})",
-            unsafe { win32::GetLastError() }
-        )));
-    }
-
-    // ── Build STARTUPINFOEXW with stdio ───────────────────────────────────────
-
-    let mut sxew: StartupInfoExW = unsafe { zeroed() };
-    sxew.startup_info.cb = size_of::<StartupInfoExW>() as u32;
-    sxew.lp_attribute_list = attr_list_buf.as_mut_ptr() as _;
+    // ── Stdio ─────────────────────────────────────────────────────────────────
 
     let needs_explicit_stdio = matches!(request.stdin_mode, StdinMode::Null)
         || matches!(request.stdout_mode, StdoutMode::Piped);
@@ -1410,29 +1657,23 @@ pub(crate) fn spawn_in_appcontainer(
     let mut nul_stdin_handle: isize = 0;
     let mut stdout_read_handle: isize = 0;
     let mut stdout_write_handle: isize = 0;
+    let mut stdio: Option<(isize, isize, isize)> = None;
 
     if needs_explicit_stdio {
-        sxew.startup_info.dw_flags |= STARTF_USESTDHANDLES;
+        let h_stdin;
 
         // stdin
         match request.stdin_mode {
             StdinMode::Null => {
-                nul_stdin_handle = match open_nul_for_read() {
-                    Ok(h) => h,
-                    Err(e) => {
-                        unsafe { DeleteProcThreadAttributeList(attr_list_buf.as_mut_ptr() as _) };
-                        return Err(RuntimeError::SpawnFailed(e));
-                    }
-                };
-                sxew.startup_info.h_std_input = nul_stdin_handle;
+                nul_stdin_handle = open_nul_for_read().map_err(RuntimeError::SpawnFailed)?;
+                h_stdin = nul_stdin_handle;
             }
             StdinMode::Inherited => {
                 let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
                 unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
-                sxew.startup_info.h_std_input = h;
+                h_stdin = h;
             }
             StdinMode::Piped => {
-                unsafe { DeleteProcThreadAttributeList(attr_list_buf.as_mut_ptr() as _) };
                 return Err(RuntimeError::SpawnFailed(
                     "AppContainer spawn does not support StdinMode::Piped".to_string(),
                 ));
@@ -1440,7 +1681,7 @@ pub(crate) fn spawn_in_appcontainer(
         }
 
         // stdout
-        match request.stdout_mode {
+        let h_stdout = match request.stdout_mode {
             StdoutMode::Piped => {
                 let mut sa = SecurityAttributes {
                     n_length: size_of::<SecurityAttributes>() as u32,
@@ -1459,7 +1700,6 @@ pub(crate) fn spawn_in_appcontainer(
                     if nul_stdin_handle != 0 {
                         unsafe { win32::CloseHandle(nul_stdin_handle) };
                     }
-                    unsafe { DeleteProcThreadAttributeList(attr_list_buf.as_mut_ptr() as _) };
                     return Err(RuntimeError::SpawnFailed(format!(
                         "CreatePipe for stdout failed (Win32 error {})",
                         unsafe { win32::GetLastError() }
@@ -1467,43 +1707,34 @@ pub(crate) fn spawn_in_appcontainer(
                 }
                 // Read end must NOT be inherited by child.
                 unsafe { SetHandleInformation(stdout_read_handle, HANDLE_FLAG_INHERIT, 0) };
-                sxew.startup_info.h_std_output = stdout_write_handle;
+                stdout_write_handle
             }
             StdoutMode::Inherited => {
                 let h = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
                 unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
-                sxew.startup_info.h_std_output = h;
+                h
             }
-        }
+        };
 
         // stderr: always inherit parent's stderr
         let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
         unsafe { SetHandleInformation(stderr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
-        sxew.startup_info.h_std_error = stderr;
+        stdio = Some((h_stdin, h_stdout, stderr));
     }
 
     // ── CreateProcessW ────────────────────────────────────────────────────────
 
-    let mut pi: ProcessInformation = unsafe { zeroed() };
-    let creation_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
-
-    let ok = unsafe {
-        CreateProcessW(
-            null(),
-            cmd_line_wide.as_mut_ptr(),
-            null_mut(),
-            null_mut(),
-            if needs_explicit_stdio { 1 } else { 0 },
-            creation_flags,
-            env_block.as_mut_ptr() as _,
-            working_dir_wide.as_ptr(),
-            &mut sxew as *mut StartupInfoExW as *mut _,
-            &mut pi,
-        )
-    };
-
-    // Clean up attribute list (must happen after CreateProcessW regardless of outcome).
-    unsafe { DeleteProcThreadAttributeList(attr_list_buf.as_mut_ptr() as _) };
+    let created = create_process_in_container(
+        guard,
+        ContainerProcessSpec {
+            command_line: &cmd_line_str,
+            env_block,
+            working_dir: &request.working_dir,
+            stdio,
+            handle_list: Vec::new(),
+            extra_flags: 0,
+        },
+    );
 
     // Close child-side write handle (child inherits it; parent no longer needs it).
     if stdout_write_handle != 0 {
@@ -1514,15 +1745,15 @@ pub(crate) fn spawn_in_appcontainer(
         unsafe { win32::CloseHandle(nul_stdin_handle) };
     }
 
-    if ok == 0 {
-        if stdout_read_handle != 0 {
-            unsafe { win32::CloseHandle(stdout_read_handle) };
+    let pi = match created {
+        Ok(pi) => pi,
+        Err(e) => {
+            if stdout_read_handle != 0 {
+                unsafe { win32::CloseHandle(stdout_read_handle) };
+            }
+            return Err(RuntimeError::SpawnFailed(e));
         }
-        return Err(RuntimeError::SpawnFailed(format!(
-            "CreateProcessW in AppContainer failed (Win32 error {})",
-            unsafe { win32::GetLastError() }
-        )));
-    }
+    };
 
     // Close thread handle; we only need the process handle.
     unsafe { win32::CloseHandle(pi.h_thread) };
@@ -1547,6 +1778,336 @@ pub(crate) fn spawn_in_appcontainer(
         pid: pi.dw_process_id,
         stdout,
     }))
+}
+
+// ── Verification container ────────────────────────────────────────────────────
+//
+// The verification sandbox (`verify_sandbox.rs`) runs `test_command` and
+// `lint_command` in the same kind of AppContainer + Job Object an agent runs in,
+// through the same `create_process_in_container`. What differs is the lifetime
+// (one command, then everything is torn down) and the grants (staging and a
+// scratch directory read-write, toolchains read-only, nothing else).
+
+/// An AppContainer and a Job Object for ONE verification command.
+///
+/// Dropping it, in this order: closes the Job Object (the kernel kills every
+/// process still in it), revokes every ACL grant made through it, deletes the
+/// AppContainer profile. That holds on every path out of the caller, including an
+/// error or a panic, so no grant outlives the run unless TA itself is killed (the
+/// ledger lets `ta doctor --fix` sweep that case).
+#[cfg(target_os = "windows")]
+pub struct VerifyContainer {
+    // Field order is drop order: the job must close before the grants are revoked.
+    job: WindowsJobObjectGuard,
+    guard: WindowsAppContainerGuard,
+    name: String,
+    notes: Vec<String>,
+}
+
+#[cfg(target_os = "windows")]
+impl VerifyContainer {
+    /// Create the container for `goal_id` and apply `plan`'s grants.
+    ///
+    /// The read-write grants (staging, scratch) must all apply: any failure drops
+    /// the partly built container (revoking what was applied) and returns the
+    /// error, so the command is never run with a confinement that is not the one
+    /// asked for. Toolchain read grants that fail only produce a note, because a
+    /// missing toolchain makes the command fail loudly by itself.
+    ///
+    /// With `state_dir`, grants are recorded in the ledger there before they are
+    /// applied. Without it nothing is recorded: a crash of TA between grant and
+    /// revoke then leaves an ACE that no `ta doctor --fix` will find.
+    pub fn create(
+        goal_id: &str,
+        plan: &VerifyContainerPlan,
+        state_dir: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        let name = crate::windows_policy::verify_container_name(
+            goal_id,
+            &crate::windows_policy::new_pipe_nonce(),
+        );
+        let job = WindowsJobObjectGuard::with_limits(&plan.job).map_err(|e| {
+            format!("could not create the Job Object that limits and kills the command's process tree: {e}")
+        })?;
+        let mut guard = WindowsAppContainerGuard::create(&name, plan.allow_network)
+            .map_err(|e| format!("could not create the AppContainer {name}: {e}"))?;
+        let ledger = state_dir.map(GrantLedger::in_dir);
+
+        let rw: Vec<(&std::path::Path, &str)> = plan
+            .read_write
+            .iter()
+            .map(|g| (g.path.as_path(), g.reason.as_str()))
+            .collect();
+        let (_, errors) = guard.grant_paths(
+            goal_id,
+            &rw,
+            PathAccess::ReadWriteDeleteExecute,
+            ledger.as_ref(),
+        );
+        if !errors.is_empty() {
+            return Err(format!(
+                "could not give AppContainer {name} write access to the directories the command \
+                 needs: {}. Check that TA may change permissions on them (they must be on an \
+                 NTFS volume owned by this account)",
+                errors.join("; ")
+            ));
+        }
+
+        let mut notes: Vec<String> = plan
+            .read_only
+            .skipped
+            .iter()
+            .map(|(p, why)| format!("toolchain directory {} not granted: {why}", p.display()))
+            .collect();
+        let ro: Vec<(&std::path::Path, &str)> = plan
+            .read_only
+            .grants
+            .iter()
+            .map(|g| (g.path.as_path(), g.reason.as_str()))
+            .collect();
+        let (_, errors) = guard.grant_paths(goal_id, &ro, PathAccess::ReadExecute, ledger.as_ref());
+        notes.extend(
+            errors
+                .into_iter()
+                .map(|e| format!("toolchain read grant failed: {e}")),
+        );
+        for n in &notes {
+            tracing::warn!(container = %name, "{n}");
+        }
+
+        Ok(Self {
+            job,
+            guard,
+            name,
+            notes,
+        })
+    }
+
+    /// The AppContainer name (for messages).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Toolchain directories that were skipped or could not be granted.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// Start `command_line` in the container, in `cwd`, with EXACTLY `env` as its
+    /// environment (nothing from this process), stdin from NUL and stdout+stderr
+    /// both to `output`.
+    ///
+    /// Only the NUL handle and `output` are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`),
+    /// so no other handle of TA's leaks into the command. The process starts
+    /// SUSPENDED, is put into the Job Object, and only then runs: there is no
+    /// window in which a child it starts could escape the job.
+    pub fn spawn(
+        &self,
+        command_line: &str,
+        env: &std::collections::HashMap<String, String>,
+        cwd: &std::path::Path,
+        output: &std::fs::File,
+    ) -> Result<ContainedProcess<'_>, String> {
+        use appcontainer_win32::*;
+        use std::os::windows::io::AsRawHandle as _;
+
+        let entries = crate::windows_policy::env_block_entries(env)?;
+        let mut env_block: Vec<u16> = Vec::new();
+        for e in &entries {
+            env_block.extend(e.encode_utf16());
+            env_block.push(0);
+        }
+        if entries.is_empty() {
+            env_block.push(0); // an empty block still needs two terminating NULs
+        }
+        env_block.push(0);
+
+        let out = output.as_raw_handle() as isize;
+        // std opens files non-inheritable; the child needs this one. Restored below.
+        if unsafe { SetHandleInformation(out, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(format!(
+                "could not make the output log inheritable (Win32 error {})",
+                unsafe { win32::GetLastError() }
+            ));
+        }
+        let nul = match open_nul_for_read() {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe { SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0) };
+                return Err(e);
+            }
+        };
+
+        let created = create_process_in_container(
+            &self.guard,
+            ContainerProcessSpec {
+                command_line,
+                env_block,
+                working_dir: cwd,
+                stdio: Some((nul, out, out)),
+                handle_list: vec![nul, out],
+                extra_flags: CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            },
+        );
+        unsafe {
+            win32::CloseHandle(nul);
+            SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0);
+        }
+        let pi = created?;
+
+        let fail = |what: String| {
+            unsafe {
+                TerminateProcess(pi.h_process, 1);
+                win32::CloseHandle(pi.h_thread);
+                win32::CloseHandle(pi.h_process);
+            }
+            Err(what)
+        };
+        if let Err(e) = self.job.assign_process_handle(pi.h_process) {
+            return fail(e);
+        }
+        if unsafe { ResumeThread(pi.h_thread) } == u32::MAX {
+            return fail(format!("ResumeThread failed (Win32 error {})", unsafe {
+                win32::GetLastError()
+            }));
+        }
+        unsafe { win32::CloseHandle(pi.h_thread) };
+
+        tracing::info!(
+            pid = pi.dw_process_id,
+            container = %self.name,
+            "verification command started in AppContainer"
+        );
+        Ok(ContainedProcess {
+            process: pi.h_process,
+            container: self,
+        })
+    }
+
+    /// Kill every process of the command (the whole tree, via the Job Object) and
+    /// wait, at most five seconds, until none is left. The handle stays open so
+    /// the exit status can still be read.
+    pub fn kill_tree(&self) {
+        if let Err(e) = self.job.terminate() {
+            tracing::warn!(container = %self.name, error = %e, "could not terminate the verification Job Object");
+            return;
+        }
+        // Flat bound, not an idle timeout: the processes are already terminated, this
+        // only waits for the kernel to finish tearing them down.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match self.job.active_processes() {
+                Ok(0) => return,
+                Ok(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(n) => {
+                    tracing::warn!(container = %self.name, remaining = n, "processes still in the verification Job Object five seconds after it was terminated");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(container = %self.name, error = %e, "could not query the verification Job Object");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The command's top-level process. Closing it does not stop the process: the
+/// Job Object of its [`VerifyContainer`] does.
+#[cfg(target_os = "windows")]
+pub struct ContainedProcess<'c> {
+    process: isize,
+    container: &'c VerifyContainer,
+}
+
+#[cfg(target_os = "windows")]
+impl ContainedProcess<'_> {
+    /// The exit status if the process has ended, `None` while it runs.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use appcontainer_win32::*;
+        use std::os::windows::process::ExitStatusExt as _;
+        match unsafe { WaitForSingleObject(self.process, 0) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code: u32 = 0;
+                if unsafe { GetExitCodeProcess(self.process, &mut code) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(Some(std::process::ExitStatus::from_raw(code)))
+            }
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+
+    /// Kill the whole process tree of the command (see [`VerifyContainer::kill_tree`]).
+    pub fn kill_tree(&self) {
+        self.container.kill_tree();
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ContainedProcess<'_> {
+    fn drop(&mut self) {
+        unsafe { win32::CloseHandle(self.process) };
+    }
+}
+
+/// Stand-in so the shared verification code compiles everywhere: it can never be
+/// constructed off Windows (`create` always errs), so no method here ever runs.
+#[cfg(not(target_os = "windows"))]
+pub enum VerifyContainer {}
+
+#[cfg(not(target_os = "windows"))]
+impl VerifyContainer {
+    pub fn create(
+        _goal_id: &str,
+        _plan: &VerifyContainerPlan,
+        _state_dir: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        Err("the Windows verification container exists only on Windows".to_string())
+    }
+
+    pub fn name(&self) -> &str {
+        match *self {}
+    }
+
+    pub fn notes(&self) -> &[String] {
+        match *self {}
+    }
+
+    pub fn spawn(
+        &self,
+        _command_line: &str,
+        _env: &std::collections::HashMap<String, String>,
+        _cwd: &std::path::Path,
+        _output: &std::fs::File,
+    ) -> Result<ContainedProcess<'_>, String> {
+        match *self {}
+    }
+
+    pub fn kill_tree(&self) {
+        match *self {}
+    }
+}
+
+/// Uninhabited off Windows, like [`VerifyContainer`].
+#[cfg(not(target_os = "windows"))]
+pub struct ContainedProcess<'c> {
+    never: std::convert::Infallible,
+    _container: std::marker::PhantomData<&'c VerifyContainer>,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl ContainedProcess<'_> {
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.never {}
+    }
+
+    pub fn kill_tree(&self) {
+        match self.never {}
+    }
 }
 
 // ── Non-Windows stubs ─────────────────────────────────────────────────────────
