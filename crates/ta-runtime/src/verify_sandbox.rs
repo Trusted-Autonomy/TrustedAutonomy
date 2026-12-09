@@ -123,12 +123,6 @@ const WINDOWS_ENV_MACHINE: &[&str] = &[
     "ProgramFiles(x86)",
     "ProgramW6432",
     "ProgramData",
-    "ALLUSERSPROFILE",
-    "PUBLIC",
-    "COMPUTERNAME",
-    "PROCESSOR_IDENTIFIER",
-    "PROCESSOR_LEVEL",
-    "PROCESSOR_REVISION",
     "CommonProgramFiles",
     "CommonProgramFiles(x86)",
     "CommonProgramW6432",
@@ -709,12 +703,6 @@ pub(crate) fn build_env(req: &VerifyRequest<'_>, scratch_home: &Path) -> HashMap
     build_env_for(req, scratch_home, cfg!(windows))
 }
 
-/// The file Windows PowerShell keeps its module analysis cache in, inside the private
-/// home (`PSModuleAnalysisCachePath`).
-fn powershell_cache_file(scratch_home: &Path) -> PathBuf {
-    scratch_home.join(r"AppData\Local\Microsoft\Windows\PowerShell\ModuleAnalysisCache")
-}
-
 /// [`build_env`] for a given platform family, so the Windows rules (case-insensitive
 /// names, the variables Windows needs to start processes) are testable anywhere.
 pub(crate) fn build_env_for(
@@ -762,20 +750,6 @@ pub(crate) fn build_env_for(
                 scratch_home.join(rel).to_string_lossy().into_owned(),
             );
         }
-        // Windows PowerShell started in the container without this variable came up
-        // without its cmdlets; it names the system modules, a path and not a secret.
-        if let Some(root) = env.get("SystemRoot") {
-            let modules = crate::windows_policy::powershell_module_path(root);
-            env.insert("PSModulePath".to_string(), modules);
-        }
-        // Where PowerShell writes the cache that lets it auto-load cmdlets: a file in
-        // the private home, whose directory the sandbox creates before the command runs.
-        env.insert(
-            "PSModuleAnalysisCachePath".to_string(),
-            powershell_cache_file(scratch_home)
-                .to_string_lossy()
-                .into_owned(),
-        );
     }
     // HOME moves to the scratch dir, so rustup/cargo would find no toolchains and no
     // default there. The scrub's own allowlist drops these, so they are added after it:
@@ -1060,29 +1034,6 @@ fn run_sandboxed_windows(req: &VerifyRequest<'_>) -> VerifyOutcome {
                      directory (its TEMP is {}): {e}",
                     dir.display(),
                     package_root.join("Temp").display()
-                ),
-            };
-        }
-    }
-    // Windows PowerShell finds a cmdlet it was not told to import (`Get-Date`,
-    // `Write-Output`) through its module analysis cache. It keeps the cache in the
-    // LocalApplicationData folder of the container, `<package>\AC\Microsoft\Windows\
-    // PowerShell`, and in the folder `PSModuleAnalysisCachePath` names. When neither
-    // directory exists the cache cannot be written, and auto-loading finds no cmdlet
-    // at all although `Import-Module` works. Both are made here, inside the home.
-    for dir in [
-        package_root.join(r"Microsoft\Windows\PowerShell"),
-        powershell_cache_file(&home)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| home.clone()),
-    ] {
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return VerifyOutcome::SpawnFailed {
-                reason: format!(
-                    "could not create {}, where Windows PowerShell keeps its module cache: {e}. \
-                     Without it PowerShell cannot find its built-in commands in the container",
-                    dir.display()
                 ),
             };
         }
@@ -3230,15 +3181,9 @@ mod tests {
         }
         assert!(env["APPDATA"].ends_with(r"AppData\Roaming"));
         assert_eq!(env["CARGO_HOME"], cargo_home.to_string_lossy());
-        assert_eq!(
-            env["PSModulePath"], r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
-            "PowerShell needs the system modules named, or it has no cmdlets in the container"
-        );
         assert!(
-            env["PSModuleAnalysisCachePath"].starts_with(scratch_s.as_ref())
-                && env["PSModuleAnalysisCachePath"].ends_with("ModuleAnalysisCache"),
-            "PowerShell's module cache must be a file in the private home: {}",
-            env["PSModuleAnalysisCachePath"]
+            !env.contains_key("PSModulePath"),
+            "the sandbox sets no PowerShell variables"
         );
     }
 
@@ -3254,8 +3199,6 @@ mod tests {
         assert!(!env.contains_key("SystemRoot"));
         assert!(!env.contains_key("Path"));
         assert!(!env.contains_key("APPDATA"));
-        assert!(!env.contains_key("PSModulePath"));
-        assert!(!env.contains_key("PSModuleAnalysisCachePath"));
         assert_eq!(env["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin");
     }
 

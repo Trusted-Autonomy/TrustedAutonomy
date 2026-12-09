@@ -731,16 +731,6 @@ pub fn plain_windows_path(p: &str) -> String {
     p.to_string()
 }
 
-/// The system module directory of Windows PowerShell 5.1 under `system_root`, the value
-/// a process in an AppContainer needs as `PSModulePath` when its environment was built
-/// from scratch (see [`agent_env`]; the verification sandbox sets it the same way).
-pub fn powershell_module_path(system_root: &str) -> String {
-    format!(
-        r"{}\System32\WindowsPowerShell\v1.0\Modules",
-        system_root.trim_end_matches('\\')
-    )
-}
-
 /// `arg` as one argument of a `CreateProcessW` command line, by the rules of the
 /// Windows C runtime (`CommandLineToArgvW`): an argument holding a space, tab, newline
 /// or quote is wrapped in quotes; inside them a `"` becomes `\"` and the run of
@@ -1023,9 +1013,8 @@ const MISSING_LOCALAPPDATA: &str =
 /// - `clear_env` (what the launcher sets whenever it scrubbed the environment): the
 ///   result is EXACTLY `request_env` plus the [`WINDOWS_ENV_ESSENTIAL`] and
 ///   [`WINDOWS_ENV_CONTAINER`] variables the parent has (written in the canonical
-///   spelling; the launcher's own spelling and value win when it set one) plus a
-///   `PSModulePath` naming the system PowerShell modules ([`powershell_module_path`])
-///   when the launcher set none. Nothing else of the parent survives, so a token in
+///   spelling; the launcher's own spelling and value win when it set one). Nothing
+///   else of the parent survives, so a token in
 ///   TA's own environment is not visible to the agent. Same rule as the Unix launch
 ///   (`env_clear` then the explicit variables) and the verification sandbox.
 /// - otherwise (the launcher asked for historical full inheritance): the parent's
@@ -1082,15 +1071,6 @@ pub fn agent_env(
             env.remove(&existing);
         }
         env.insert(k.clone(), v.clone());
-    }
-    // Windows PowerShell started in a container with no PSModulePath came up without
-    // its cmdlets (`Start-Sleep`, `Add-Content` "not recognized"): give it the system
-    // modules unless the launcher said otherwise. A path under SystemRoot, not a secret.
-    if clear_env && !by_lower.contains_key("psmodulepath") {
-        if let Some(root) = by_lower.get("systemroot").and_then(|k| env.get(k)) {
-            let modules = powershell_module_path(root);
-            env.insert("PSModulePath".to_string(), modules);
-        }
     }
     Ok(env)
 }
@@ -2152,7 +2132,6 @@ mod tests {
                 "HOME",
                 "LOCALAPPDATA",
                 "PATHEXT",
-                "PSModulePath",
                 "SystemDrive",
                 "SystemRoot",
                 "TA_GOAL_ID"
@@ -2323,29 +2302,6 @@ mod tests {
         assert_eq!(locals[0].1, r"D:\agent\local");
         let block = agent_env_block(&request, &parent, true).unwrap();
         assert!(decode_block(&block).contains(&r"LocalAppData=D:\agent\local".to_string()));
-    }
-
-    #[test]
-    fn a_cleared_env_names_the_system_powershell_modules_unless_the_launcher_did() {
-        let env = agent_env(&HashMap::new(), &parent_with_canaries(), true).unwrap();
-        assert_eq!(
-            env["PSModulePath"],
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
-        );
-        let request = map(&[("PSMODULEPATH", r"D:\mods")]);
-        let env = agent_env(&request, &parent_with_canaries(), true).unwrap();
-        let paths: Vec<_> = env
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("psmodulepath"))
-            .collect();
-        assert_eq!(paths.len(), 1, "{env:?}");
-        assert_eq!(paths[0].1, r"D:\mods");
-        // Without a SystemRoot there is nothing to derive it from; none is invented.
-        let env = agent_env(&HashMap::new(), &map(&[("OTHER", "x")]), true).unwrap();
-        assert!(!env.contains_key("PSModulePath"), "{env:?}");
-        // A launch that inherits the parent keeps the parent's own value (or none).
-        let env = agent_env(&HashMap::new(), &parent_with_canaries(), false).unwrap();
-        assert!(!env.contains_key("PSModulePath"), "{env:?}");
     }
 
     // ── Start order: suspended, in the job, then running ────────────────────

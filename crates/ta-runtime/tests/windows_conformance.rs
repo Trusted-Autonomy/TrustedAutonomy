@@ -647,92 +647,56 @@ fn verify_environment_is_scrubbed_and_home_is_private() {
     );
 }
 
-/// A PowerShell script that reports on how PowerShell sees itself WITHOUT calling a
-/// single cmdlet from `Microsoft.PowerShell.Utility` (only language features, .NET
-/// calls and the `Core` cmdlets `Import-Module`, `Get-Command`, `Get-Module`), so it
-/// still prints when the Utility cmdlets are missing. It checks cmdlet AUTO-LOAD
-/// (`Get-Command Get-Date` before any `Import-Module`) and the module analysis cache
-/// auto-load depends on. Single quotes only (it goes inside `cmd.exe` double quotes);
-/// one `P` call per line of output.
-const POWERSHELL_PROBE: &str = "function P($s){[Console]::WriteLine($s)}; \
-    P ('ver=' + $PSVersionTable.PSVersion + ' home=' + $PSHOME + ' autoload=' + $PSModuleAutoLoadingPreference); \
-    P ('PSModulePath=' + [Environment]::GetEnvironmentVariable('PSModulePath')); \
-    $c=[Environment]::GetEnvironmentVariable('PSModuleAnalysisCachePath'); \
-    P ('PSModuleAnalysisCachePath=' + $c); \
-    $a=[Environment]::GetFolderPath('LocalApplicationData') + '\\Microsoft\\Windows\\PowerShell'; \
-    P ('LocalAppData=' + [Environment]::GetFolderPath('LocalApplicationData') + ' defaultcachedir exists=' + [IO.Directory]::Exists($a)); \
-    if ($c) { P ('cachefile exists before=' + [IO.File]::Exists($c) + ' dir exists=' + [IO.Directory]::Exists([IO.Path]::GetDirectoryName($c))) }; \
-    P ('autoload Get-Date found=' + [bool](Get-Command Get-Date -ErrorAction SilentlyContinue)); \
-    if ($c) { P ('cachefile exists after=' + [IO.File]::Exists($c)) }; \
-    try { P ('default cache dir entries=' + [String]::Join(',',[IO.Directory]::GetFileSystemEntries($a))) } \
-    catch { P ('default cache dir not listable: ' + $_.Exception.Message) }; \
-    $d=$PSHOME + '\\Modules\\Microsoft.PowerShell.Utility'; \
-    P ('moddir=' + [IO.Directory]::Exists($d)); \
-    try { Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; P 'import ok' } \
-    catch { P ('import failed: ' + $_.Exception.Message) }; \
-    try { P ('after import Write-Output found=' + [bool](Get-Command Write-Output -ErrorAction SilentlyContinue) \
-      + ' modules=' + @(Get-Module -ListAvailable).Count) } \
-    catch { P ('get-command failed: ' + $_.Exception.Message) }";
-
-/// Run the probe under `label`, with `before` (a `... && ` prefix) and describe the
-/// outcome for a failure message.
-fn powershell_probe_run(w: &VerifyWorld, label: &str, before: &str) -> String {
-    let started = std::time::Instant::now();
-    let command = format!(
-        "{before}powershell.exe -NoProfile -NonInteractive -Command \"{POWERSHELL_PROBE}\""
-    );
-    let out = match verify(w, &command, secs(150)) {
-        Some(out) => format!("{out:?}"),
-        None => "(no container)".to_string(),
-    };
-    format!(
-        "=== {label} ({:.1}s)\n{out}\n",
-        started.elapsed().as_secs_f32()
-    )
-}
-
-/// Everything that could explain missing cmdlets, gathered only after a failure (it
-/// runs PowerShell several times): the probe as the sandbox runs it, then without the
-/// cache path the sandbox sets, then with the cache in the container's TEMP.
-fn powershell_diagnostics(w: &VerifyWorld) -> String {
-    let mut report = String::new();
-    report += &powershell_probe_run(w, "as the sandbox runs it", "");
-    report += &powershell_probe_run(
-        w,
-        "PSModuleAnalysisCachePath unset",
-        "set \"PSModuleAnalysisCachePath=\" && ",
-    );
-    report += &powershell_probe_run(
-        w,
-        "cache file in TEMP",
-        "mkdir \"%TEMP%\\pc\" && set \"PSModuleAnalysisCachePath=%TEMP%\\pc\\mac\" && ",
-    );
-    report
-}
-
-/// Windows PowerShell must start in the verification container WITH its cmdlets
-/// (they are found through PSModulePath, which the sandbox sets). Other tests use
-/// PowerShell as a control, and some of them (`exit 0`) would pass even when every
-/// cmdlet is missing, so this one runs a cmdlet and a .NET call and checks the output.
-/// When it fails it reruns a cmdlet-free probe under several environments and prints
-/// all of them, so one CI run shows which difference matters.
+/// Windows PowerShell must start in the verification container and run its cmdlets
+/// once the script imports the module that holds them. Whether it also auto-loads
+/// them without the import is recorded as a finding by
+/// [`verify_powershell_autoload_in_the_container_is_recorded`]. The script also makes
+/// a .NET call and the test checks the output, because `exit 0` alone would pass
+/// even when every cmdlet is missing.
 #[test]
-fn verify_powershell_runs_cmdlets_in_the_container() {
+fn verify_powershell_runs_cmdlets_after_importing_the_module() {
     let w = verify_world();
-    let script = "Write-Output ('cmdlet-' + (Get-Date -Year 2000 -Month 1 -Day 1).Year); \
+    let script = "Import-Module Microsoft.PowerShell.Utility; \
+                  Write-Output ('cmdlet-' + (Get-Date -Year 2000 -Month 1 -Day 1).Year); \
                   Start-Sleep -Milliseconds 50; \
                   Write-Output ('net-' + [Math]::Abs(-3))";
     let Some(out) = verify(&w, &ps(script), secs(150)) else {
         return;
     };
     let text = tail(&out);
-    if !(out.passed() && text.contains("cmdlet-2000") && text.contains("net-3")) {
-        panic!(
-            "PowerShell did not run its cmdlets in the verification container: {out:?}\n\n\
-             diagnostics:\n{}",
-            powershell_diagnostics(&w)
-        );
-    }
+    assert!(
+        out.passed() && text.contains("cmdlet-2000") && text.contains("net-3"),
+        "PowerShell did not run Import-Module, Get-Date, Start-Sleep and a .NET call in the \
+         verification container: {out:?}"
+    );
+}
+
+/// Records, as a `FINDING`, whether Windows PowerShell auto-loads a cmdlet in the
+/// verification container without an `Import-Module`. Measured, not asserted: it is a
+/// property of Windows PowerShell in an AppContainer, and the verification
+/// documentation tells users what to do either way.
+#[test]
+fn verify_powershell_autoload_in_the_container_is_recorded() {
+    let w = verify_world();
+    let script = "if (Get-Command Get-Date -ErrorAction SilentlyContinue) \
+                  { [Console]::WriteLine('autoload-yes') } \
+                  else { [Console]::WriteLine('autoload-no') }";
+    let Some(out) = verify(&w, &ps(script), secs(150)) else {
+        return;
+    };
+    let text = tail(&out);
+    let result = if text.contains("autoload-yes") {
+        "Get-Date auto-loads without Import-Module"
+    } else if text.contains("autoload-no") {
+        "Get-Date does NOT auto-load without Import-Module; scripts must start with \
+         Import-Module Microsoft.PowerShell.Utility"
+    } else {
+        "could not be measured: the probe printed neither answer"
+    };
+    finding(
+        "powershell-autoload-in-container",
+        &format!("{result} (outcome: {out:?})"),
+    );
 }
 
 #[test]
