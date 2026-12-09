@@ -650,67 +650,36 @@ fn verify_environment_is_scrubbed_and_home_is_private() {
 /// A PowerShell script that reports on how PowerShell sees itself WITHOUT calling a
 /// single cmdlet from `Microsoft.PowerShell.Utility` (only language features, .NET
 /// calls and the `Core` cmdlets `Import-Module`, `Get-Command`, `Get-Module`), so it
-/// still prints when the Utility cmdlets are missing. Single quotes only (it goes
-/// inside `cmd.exe` double quotes); one `P` call per line of output.
+/// still prints when the Utility cmdlets are missing. It checks cmdlet AUTO-LOAD
+/// (`Get-Command Get-Date` before any `Import-Module`) and the module analysis cache
+/// auto-load depends on. Single quotes only (it goes inside `cmd.exe` double quotes);
+/// one `P` call per line of output.
 const POWERSHELL_PROBE: &str = "function P($s){[Console]::WriteLine($s)}; \
-    P ('ver=' + $PSVersionTable.PSVersion + ' home=' + $PSHOME + ' x64=' + [Environment]::Is64BitProcess); \
-    $k=@(); foreach($e in [Environment]::GetEnvironmentVariables().Keys){$k+=$e}; \
-    [Array]::Sort($k); P ('env=' + [String]::Join(',',$k)); \
+    P ('ver=' + $PSVersionTable.PSVersion + ' home=' + $PSHOME + ' autoload=' + $PSModuleAutoLoadingPreference); \
     P ('PSModulePath=' + [Environment]::GetEnvironmentVariable('PSModulePath')); \
-    P ('LocalAppData=' + [Environment]::GetFolderPath('LocalApplicationData') + ' Docs=' + [Environment]::GetFolderPath('MyDocuments')); \
+    $c=[Environment]::GetEnvironmentVariable('PSModuleAnalysisCachePath'); \
+    P ('PSModuleAnalysisCachePath=' + $c); \
+    $a=[Environment]::GetFolderPath('LocalApplicationData') + '\\Microsoft\\Windows\\PowerShell'; \
+    P ('LocalAppData=' + [Environment]::GetFolderPath('LocalApplicationData') + ' defaultcachedir exists=' + [IO.Directory]::Exists($a)); \
+    if ($c) { P ('cachefile exists before=' + [IO.File]::Exists($c) + ' dir exists=' + [IO.Directory]::Exists([IO.Path]::GetDirectoryName($c))) }; \
+    P ('autoload Get-Date found=' + [bool](Get-Command Get-Date -ErrorAction SilentlyContinue)); \
+    if ($c) { P ('cachefile exists after=' + [IO.File]::Exists($c)) }; \
+    try { P ('default cache dir entries=' + [String]::Join(',',[IO.Directory]::GetFileSystemEntries($a))) } \
+    catch { P ('default cache dir not listable: ' + $_.Exception.Message) }; \
     $d=$PSHOME + '\\Modules\\Microsoft.PowerShell.Utility'; \
     P ('moddir=' + [IO.Directory]::Exists($d)); \
-    try { $t=[IO.File]::ReadAllText($d + '\\Microsoft.PowerShell.Utility.psd1'); \
-      P ('psd1=' + $t.Length + ' ' + $t.Substring(0,[Math]::Min(120,$t.Length)).Replace([Environment]::NewLine,' ')) } \
-    catch { P ('psd1 read failed: ' + $_.Exception.Message) }; \
     try { Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; P 'import ok' } \
     catch { P ('import failed: ' + $_.Exception.Message) }; \
-    try { P ('write-output found=' + [bool](Get-Command Write-Output -ErrorAction SilentlyContinue) \
+    try { P ('after import Write-Output found=' + [bool](Get-Command Write-Output -ErrorAction SilentlyContinue) \
       + ' modules=' + @(Get-Module -ListAvailable).Count) } \
     catch { P ('get-command failed: ' + $_.Exception.Message) }";
 
-/// `set` commands (joined with `&&`, ending in `&& `) that give the command the
-/// host's value of each of `names` that has one `cmd.exe` can carry unchanged.
-fn set_from_host(names: &[&str]) -> String {
-    let mut out = String::new();
-    for name in names {
-        if let Ok(value) = std::env::var(name) {
-            if !value.contains(['"', '%', '!', '\r', '\n']) {
-                out.push_str(&format!("set \"{name}={value}\" && "));
-            }
-        }
-    }
-    out
-}
-
-/// The whole host environment (but PATH, and anything that looks like a secret) as
-/// `set` commands, capped so the command line stays below the `cmd.exe` limit.
-fn set_whole_host_environment() -> String {
-    let mut names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
-    names.sort();
-    let mut out = String::new();
-    for name in names {
-        let upper = name.to_uppercase();
-        let secretish = ["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"]
-            .iter()
-            .any(|s| upper.contains(s));
-        if secretish || upper == "PATH" || name.is_empty() || name.contains(['=', '"']) {
-            continue;
-        }
-        let part = set_from_host(&[name.as_str()]);
-        if out.len() + part.len() < 5000 {
-            out.push_str(&part);
-        }
-    }
-    out
-}
-
-/// Run the probe under `label`, with `before` (a `set ... && ` prefix) and PowerShell
-/// options `options`, and describe the outcome for a failure message.
-fn powershell_probe_run(w: &VerifyWorld, label: &str, before: &str, options: &str) -> String {
+/// Run the probe under `label`, with `before` (a `... && ` prefix) and describe the
+/// outcome for a failure message.
+fn powershell_probe_run(w: &VerifyWorld, label: &str, before: &str) -> String {
     let started = std::time::Instant::now();
     let command = format!(
-        "{before}powershell.exe -NoProfile -NonInteractive {options} -Command \"{POWERSHELL_PROBE}\""
+        "{before}powershell.exe -NoProfile -NonInteractive -Command \"{POWERSHELL_PROBE}\""
     );
     let out = match verify(w, &command, secs(150)) {
         Some(out) => format!("{out:?}"),
@@ -722,51 +691,21 @@ fn powershell_probe_run(w: &VerifyWorld, label: &str, before: &str, options: &st
     )
 }
 
-/// Everything that could explain missing cmdlets, gathered only after a failure
-/// (it runs PowerShell several times): the probe as the sandbox runs it, then with
-/// one environment change at a time.
+/// Everything that could explain missing cmdlets, gathered only after a failure (it
+/// runs PowerShell several times): the probe as the sandbox runs it, then without the
+/// cache path the sandbox sets, then with the cache in the container's TEMP.
 fn powershell_diagnostics(w: &VerifyWorld) -> String {
-    let machine = [
-        "ALLUSERSPROFILE",
-        "PUBLIC",
-        "COMPUTERNAME",
-        "USERNAME",
-        "USERDOMAIN",
-        "PROCESSOR_IDENTIFIER",
-        "PROCESSOR_LEVEL",
-        "PROCESSOR_REVISION",
-        "LOGONSERVER",
-        "SESSIONNAME",
-    ];
-    let user_dirs = ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME"];
     let mut report = String::new();
-    report += &powershell_probe_run(w, "as the sandbox runs it", "", "");
-    report += &powershell_probe_run(w, "PSModulePath unset", "set \"PSModulePath=\" && ", "");
-    report += &powershell_probe_run(w, "-ExecutionPolicy Bypass", "", "-ExecutionPolicy Bypass");
+    report += &powershell_probe_run(w, "as the sandbox runs it", "");
     report += &powershell_probe_run(
         w,
-        "host PSModulePath",
-        &set_from_host(&["PSModulePath"]),
-        "",
+        "PSModuleAnalysisCachePath unset",
+        "set \"PSModuleAnalysisCachePath=\" && ",
     );
     report += &powershell_probe_run(
         w,
-        "machine variables from host",
-        &set_from_host(&machine),
-        "",
-    );
-    report += &powershell_probe_run(w, "host user directories", &set_from_host(&user_dirs), "");
-    report += &powershell_probe_run(
-        w,
-        "working directory C:\\Windows",
-        "cd /d %SystemRoot% && ",
-        "",
-    );
-    report += &powershell_probe_run(
-        w,
-        "whole host environment",
-        &set_whole_host_environment(),
-        "",
+        "cache file in TEMP",
+        "mkdir \"%TEMP%\\pc\" && set \"PSModuleAnalysisCachePath=%TEMP%\\pc\\mac\" && ",
     );
     report
 }
