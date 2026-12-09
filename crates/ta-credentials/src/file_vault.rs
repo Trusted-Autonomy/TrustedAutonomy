@@ -5,8 +5,9 @@
 // falling back to an owner-only key file in the per-user state directory for a
 // project vault, never next to the vault (see `encryption::load_or_create_identity`).
 // File permissions on the vault itself remain owner-only (0600) as a second
-// layer of protection. Vaults written by pre-v0.17.6.2 builds (plaintext
-// JSON) are transparently migrated to encrypted-at-rest on first open.
+// layer of protection. The vault must be age ciphertext: a file that is not
+// (including a plaintext-JSON vault from before encryption at rest) is refused
+// with `VaultError::NotEncrypted`, never loaded, converted or overwritten.
 
 use std::fs;
 use std::io::Write;
@@ -45,8 +46,9 @@ pub struct FileVault {
 impl FileVault {
     /// Open or create a vault at the configured path.
     ///
-    /// A pre-v0.17.6.2 plaintext-JSON vault is transparently decoded and
-    /// re-saved as encrypted-at-rest on this call.
+    /// A missing or zero-byte file is a fresh vault. Any other content must be
+    /// age ciphertext; anything else is refused (`VaultError::NotEncrypted`)
+    /// before a key is read or created, and the file is left untouched.
     pub fn open(config: &CredentialsConfig) -> Result<Self, VaultError> {
         let vault_path = config.vault_path.clone();
         let vault_dir = vault_path
@@ -61,51 +63,41 @@ impl FileVault {
             Some(fs::read(&vault_path)?)
         } else {
             None
-        };
-        let creation = match &existing {
-            Some(raw) if !raw.is_empty() && !encryption::looks_like_plaintext_json(raw) => {
-                encryption::KeyCreation::Forbidden {
-                    vault_path: vault_path.clone(),
-                }
+        }
+        .filter(|raw| !raw.is_empty());
+        if let Some(raw) = &existing {
+            if !encryption::looks_like_age_ciphertext(raw) {
+                return Err(VaultError::NotEncrypted {
+                    path: vault_path,
+                    found: encryption::describe_non_age(raw),
+                });
             }
-            _ => encryption::KeyCreation::Allowed,
+        }
+        let creation = if existing.is_some() {
+            encryption::KeyCreation::Forbidden {
+                vault_path: vault_path.clone(),
+            }
+        } else {
+            encryption::KeyCreation::Allowed
         };
         let (identity, key_custody) =
             encryption::load_identity(&vault_dir, config.use_keychain, creation)?;
 
-        let (data, needs_migration) = if let Some(raw) = existing {
+        let data = if let Some(raw) = existing {
             debug!(?vault_path, "loading existing vault");
-            if encryption::looks_like_plaintext_json(&raw) {
-                info!(
-                    ?vault_path,
-                    "migrating legacy plaintext vault to encrypted-at-rest"
-                );
-                let content = String::from_utf8(raw).map_err(|e| {
-                    VaultError::Other(format!(
-                        "legacy plaintext vault at {} is not valid UTF-8: {e}",
-                        vault_path.display()
-                    ))
-                })?;
-                (serde_json::from_str(&content)?, true)
-            } else {
-                let plaintext = encryption::decrypt(&identity, &vault_path, &raw)?;
-                (serde_json::from_slice(&plaintext)?, false)
-            }
+            let plaintext = encryption::decrypt(&identity, &vault_path, &raw)?;
+            serde_json::from_slice(&plaintext)?
         } else {
             debug!(?vault_path, "creating new empty vault");
-            (VaultData::default(), false)
+            VaultData::default()
         };
 
-        let vault = Self {
+        Ok(Self {
             vault_path,
             data,
             identity,
             key_custody,
-        };
-        if needs_migration {
-            vault.save()?;
-        }
-        Ok(vault)
+        })
     }
 
     /// Which key custody backend is protecting this vault's encryption key.
@@ -496,7 +488,7 @@ mod tests {
             .unwrap();
 
         let raw = fs::read(&config.vault_path).unwrap();
-        assert!(!encryption::looks_like_plaintext_json(&raw));
+        assert!(encryption::looks_like_age_ciphertext(&raw));
         let raw_str = String::from_utf8_lossy(&raw);
         assert!(!raw_str.contains("super-secret-value"));
     }
@@ -524,45 +516,137 @@ mod tests {
         );
     }
 
-    #[test]
-    fn legacy_plaintext_vault_is_migrated_to_encrypted() {
-        let dir = TempDir::new().unwrap();
-        let config = test_config(&dir);
-
-        // Simulate a pre-v0.17.6.2 plaintext vault written directly to disk.
-        let legacy = VaultData {
+    fn plaintext_vault(config: &CredentialsConfig) -> Vec<u8> {
+        // The shape a vault had before encryption at rest existed.
+        let planted = VaultData {
             credentials: vec![Credential {
                 id: Uuid::new_v4(),
-                name: "legacy".to_string(),
+                name: "planted".to_string(),
                 service: "svc".to_string(),
-                secret: "legacy-secret".to_string(),
+                secret: "planted-secret".to_string(),
                 scopes: vec![],
                 created_at: Utc::now(),
                 expires_at: None,
             }],
             tokens: vec![],
         };
-        fs::write(
-            &config.vault_path,
-            serde_json::to_string_pretty(&legacy).unwrap(),
-        )
-        .unwrap();
-        assert!(encryption::looks_like_plaintext_json(
-            &fs::read(&config.vault_path).unwrap()
+        let bytes = serde_json::to_vec_pretty(&planted).unwrap();
+        fs::write(&config.vault_path, &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn plaintext_json_vault_is_refused_with_an_actionable_error_and_left_untouched() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let planted = plaintext_vault(&config);
+        let key_path = dir.path().join(encryption::FALLBACK_KEY_FILENAME);
+
+        for _ in 0..2 {
+            let err = match FileVault::open(&config) {
+                Err(e) => e,
+                Ok(_) => panic!("a plaintext vault must never be loaded"),
+            };
+            assert!(
+                matches!(err, VaultError::NotEncrypted { .. }),
+                "got {err:?}"
+            );
+            let msg = err.to_string();
+            // What the file is, what was attempted, what to do.
+            assert!(
+                msg.contains(&config.vault_path.display().to_string()),
+                "{msg}"
+            );
+            assert!(msg.contains("not age-encrypted"), "{msg}");
+            assert!(msg.contains("plaintext JSON"), "{msg}");
+            assert!(msg.contains("never loads or converts"), "{msg}");
+            assert!(msg.contains("left unchanged"), "{msg}");
+            assert!(msg.contains("restore"), "{msg}");
+            assert!(msg.contains("ta credentials add"), "{msg}");
+            // The planted secret is never echoed back.
+            assert!(!msg.contains("planted-secret"), "{msg}");
+        }
+
+        // Not rewritten, not deleted, and no key was minted for it.
+        assert_eq!(fs::read(&config.vault_path).unwrap(), planted);
+        assert!(!key_path.exists(), "refusal must not create a key");
+    }
+
+    #[test]
+    fn plaintext_json_vault_with_leading_whitespace_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let mut bytes = b"\n  ".to_vec();
+        bytes.extend_from_slice(&plaintext_vault(&config));
+        fs::write(&config.vault_path, &bytes).unwrap();
+        assert!(matches!(
+            FileVault::open(&config),
+            Err(VaultError::NotEncrypted { .. })
         ));
+        assert_eq!(fs::read(&config.vault_path).unwrap(), bytes);
+    }
 
-        // Opening migrates it in place.
-        let vault = FileVault::open(&config).unwrap();
-        let creds = vault.list().unwrap();
-        assert_eq!(creds.len(), 1);
-        assert_eq!(vault.get(creds[0].id).unwrap().secret, "legacy-secret");
+    #[test]
+    fn arbitrary_non_age_bytes_are_refused_and_left_untouched() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let junk = vec![0xa9, 0x1b, 0x00, 0x02, b'x'];
+        fs::write(&config.vault_path, &junk).unwrap();
+        let err = match FileVault::open(&config) {
+            Err(e) => e,
+            Ok(_) => panic!("a non-age vault must never be loaded"),
+        };
+        assert!(
+            matches!(err, VaultError::NotEncrypted { .. }),
+            "got {err:?}"
+        );
+        assert!(!err.to_string().contains("plaintext JSON"));
+        assert_eq!(fs::read(&config.vault_path).unwrap(), junk);
+    }
 
-        let raw_after = fs::read(&config.vault_path).unwrap();
-        assert!(!encryption::looks_like_plaintext_json(&raw_after));
+    #[test]
+    fn corrupt_ciphertext_fails_to_decrypt_and_is_left_untouched() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        {
+            let mut vault = FileVault::open(&config).unwrap();
+            vault.add("test", "svc", "secret", vec![]).unwrap();
+        }
+        // Keep the age header, damage the payload.
+        let mut raw = fs::read(&config.vault_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        let mid = raw.len() - 8;
+        raw[mid] ^= 0xff;
+        fs::write(&config.vault_path, &raw).unwrap();
 
-        // And it's still readable (and still encrypted) on a subsequent open.
-        let vault2 = FileVault::open(&config).unwrap();
-        assert_eq!(vault2.list().unwrap().len(), 1);
+        let err = match FileVault::open(&config) {
+            Err(e) => e,
+            Ok(_) => panic!("corrupt ciphertext must not open"),
+        };
+        assert!(
+            matches!(err, VaultError::DecryptionFailed { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(fs::read(&config.vault_path).unwrap(), raw);
+    }
+
+    #[test]
+    fn truncated_ciphertext_fails_to_decrypt_and_is_left_untouched() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        {
+            let mut vault = FileVault::open(&config).unwrap();
+            vault.add("test", "svc", "secret", vec![]).unwrap();
+        }
+        let mut raw = fs::read(&config.vault_path).unwrap();
+        raw.truncate(encryption::AGE_MAGIC.len() + 4);
+        fs::write(&config.vault_path, &raw).unwrap();
+        assert!(matches!(
+            FileVault::open(&config),
+            Err(VaultError::DecryptionFailed { .. })
+        ));
+        assert_eq!(fs::read(&config.vault_path).unwrap(), raw);
     }
 
     #[test]
@@ -676,15 +760,34 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_vault_file_does_not_block_key_creation() {
+    fn an_empty_vault_file_is_a_fresh_vault_and_is_encrypted_on_first_save() {
         let dir = TempDir::new().unwrap();
         let config = test_config(&dir);
         fs::write(&config.vault_path, b"").unwrap();
-        // No ciphertext to protect: the key is created (decrypting an empty
-        // file then fails exactly as it did before this guard existed).
-        let result = FileVault::open(&config);
-        assert!(!matches!(result, Err(VaultError::KeyMissing { .. })));
+        // No ciphertext to protect and nothing to trust: a zero-byte file is a
+        // fresh vault, key included.
+        let mut vault = FileVault::open(&config).unwrap();
+        assert!(vault.list().unwrap().is_empty());
         assert!(dir.path().join(encryption::FALLBACK_KEY_FILENAME).exists());
+        vault.add("n", "svc", "fresh-secret", vec![]).unwrap();
+        let raw = fs::read(&config.vault_path).unwrap();
+        assert!(encryption::looks_like_age_ciphertext(&raw));
+        assert!(!String::from_utf8_lossy(&raw).contains("fresh-secret"));
+        let reopened = FileVault::open(&config).unwrap();
+        assert_eq!(reopened.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_missing_vault_file_creates_a_fresh_encrypted_vault() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        assert!(!config.vault_path.exists());
+        let mut vault = FileVault::open(&config).unwrap();
+        assert!(vault.list().unwrap().is_empty());
+        vault.add("n", "svc", "s", vec![]).unwrap();
+        assert!(encryption::looks_like_age_ciphertext(
+            &fs::read(&config.vault_path).unwrap()
+        ));
     }
 
     #[test]

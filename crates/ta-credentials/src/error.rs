@@ -66,6 +66,19 @@ pub enum VaultError {
         reason: String,
     },
 
+    #[error(
+        "the credential vault at {path} is not age-encrypted ({found}), so TA did not open it. \
+         TA never loads or converts a plaintext vault: anyone who can write that path could \
+         otherwise plant credentials that TA would hand to agents. The file was left unchanged \
+         and nothing was written. If it is your own vault, restore the encrypted original from \
+         backup. Otherwise move it aside (`mv {path} {path}.rejected`) and re-add your \
+         credentials with `ta credentials add`."
+    )]
+    NotEncrypted {
+        path: std::path::PathBuf,
+        found: String,
+    },
+
     #[error("failed to encrypt vault: {0}")]
     EncryptionFailed(String),
 

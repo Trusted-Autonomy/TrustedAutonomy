@@ -10011,9 +10011,18 @@ On macOS, `ta doctor` also reports the custody mode against the binary's signing
 
 If the key is lost or corrupted, TA refuses to silently drop your
 credentials -- opening the vault fails with an actionable error instead of
-returning an empty vault or overwriting the encrypted file. Vaults created by
-pre-v0.17.6.2 builds (plaintext JSON) are transparently migrated to
-encrypted-at-rest the first time they're opened.
+returning an empty vault or overwriting the encrypted file.
+
+TA only opens a vault that is age ciphertext. A file at `.ta/credentials.json`
+that is not -- a plaintext JSON vault from before encryption at rest existed,
+a file someone dropped into the project, or any other bytes -- is refused with
+`the credential vault at <path> is not age-encrypted (...)`. TA never loads,
+converts or overwrites it, and does not create a key for it, so a file planted
+in a project cannot inject credentials. If the file is your own vault, restore
+the encrypted original from backup. Otherwise move it aside
+(`mv .ta/credentials.json .ta/credentials.json.rejected`) and re-add your
+credentials with `ta credentials add`. There is no conversion command. A
+missing or zero-byte vault file is simply a new, empty vault.
 
 #### Enforcing Declared Credential Scopes
 

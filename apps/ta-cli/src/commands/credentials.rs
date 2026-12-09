@@ -1136,4 +1136,27 @@ mod tests {
         assert!(t.contains("Custody mode NOT changed"), "{t}");
         assert!(!t.contains("Custody mode set"), "{t}");
     }
+
+    #[test]
+    fn a_plaintext_vault_is_refused_by_add_and_list_and_left_untouched() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let vault_path = cred_config(&config).vault_path;
+        std::fs::create_dir_all(vault_path.parent().unwrap()).unwrap();
+        let planted =
+            br#"{"credentials":[{"name":"planted","secret":"planted-secret"}],"tokens":[]}"#;
+        std::fs::write(&vault_path, planted).unwrap();
+
+        let add = add_credential(&config, "svc", "svc", "new-secret", &[]).unwrap_err();
+        let list = list_credentials(&config).unwrap_err();
+        for err in [add, list] {
+            let msg = format!("{err:#}");
+            assert!(msg.contains("not age-encrypted"), "{msg}");
+            assert!(msg.contains("plaintext JSON"), "{msg}");
+            assert!(msg.contains("ta credentials add"), "{msg}");
+            assert!(msg.contains(&vault_path.display().to_string()), "{msg}");
+            assert!(!msg.contains("planted-secret"), "{msg}");
+        }
+        assert_eq!(std::fs::read(&vault_path).unwrap(), planted);
+    }
 }

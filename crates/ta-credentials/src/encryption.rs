@@ -420,13 +420,28 @@ pub fn decrypt(
     Ok(decrypted)
 }
 
-/// Heuristic: does this vault file look like the pre-encryption plaintext
-/// JSON format (used to transparently migrate existing vaults)?
-pub fn looks_like_plaintext_json(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|b| *b == b'{')
+/// First bytes of every binary age file (what [`encrypt`] writes). A vault that
+/// does not start with this is not ciphertext and is never loaded.
+pub const AGE_MAGIC: &[u8] = b"age-encryption.org/v1\n";
+
+/// Does this vault file start with the age header? A cheap gate run before any
+/// key is touched; the real validation is the decryption itself.
+pub fn looks_like_age_ciphertext(bytes: &[u8]) -> bool {
+    bytes.starts_with(AGE_MAGIC)
+}
+
+/// Describe, without echoing any content, why `bytes` is not an age file. For
+/// [`VaultError::NotEncrypted`].
+pub fn describe_non_age(bytes: &[u8]) -> String {
+    let first = bytes.iter().find(|b| !b.is_ascii_whitespace());
+    if first == Some(&b'{') {
+        "it starts with `{` and looks like plaintext JSON".to_string()
+    } else {
+        format!(
+            "it is {} bytes that do not start with the age header",
+            bytes.len()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -485,7 +500,7 @@ mod tests {
 
         let ciphertext = encrypt(&identity, plaintext).unwrap();
         assert_ne!(ciphertext, plaintext);
-        assert!(!looks_like_plaintext_json(&ciphertext));
+        assert!(looks_like_age_ciphertext(&ciphertext));
 
         let decrypted = decrypt(&identity, Path::new("/tmp/vault.json"), &ciphertext).unwrap();
         assert_eq!(decrypted, plaintext);
@@ -507,11 +522,14 @@ mod tests {
     }
 
     #[test]
-    fn looks_like_plaintext_json_detects_legacy_format() {
-        assert!(looks_like_plaintext_json(b"{\"credentials\":[]}"));
-        assert!(looks_like_plaintext_json(b"  \n{\"a\":1}"));
-        assert!(!looks_like_plaintext_json(b"age-encryption.org/v1"));
-        assert!(!looks_like_plaintext_json(&[0xa9, 0x1b, 0x00, 0x02]));
+    fn age_ciphertext_is_recognised_only_by_its_header() {
+        let identity = Identity::generate();
+        let ciphertext = encrypt(&identity, b"x").unwrap();
+        assert!(looks_like_age_ciphertext(&ciphertext));
+        assert!(!looks_like_age_ciphertext(b"{\"credentials\":[]}"));
+        assert!(!looks_like_age_ciphertext(b"  \n{\"a\":1}"));
+        assert!(!looks_like_age_ciphertext(&[0xa9, 0x1b, 0x00, 0x02]));
+        assert!(!looks_like_age_ciphertext(b""));
     }
 
     #[test]
