@@ -11635,6 +11635,28 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 **Effort**: S.
 
 #### Version: `0.17.12-alpha.38`
+
+### v0.17.12.39 - Hardening Review Follow-up and Risk Register
+<!-- status: in_progress -->
+**Depends on**: v0.17.12.38
+
+**Goal**: Work through a model-assisted review of 8 of the 49 crates (credentials, audit, policy, mediation, gateway, workspace, runtime launch paths), land the fixes with tests, and add a RiskRated risk register that records what is fixed, partly fixed and still open. One reviewer drafted candidates, other models checked them, no person has reviewed the code changes yet, and the Windows and Linux-host paths were not run on real hosts. Nothing here is evidence that TA is safe.
+
+1. [x] Verification of auto-approve conditions runs in the OS sandbox (Seatbelt, bwrap/Landlock/seccomp, AppContainer + Job Object), progress-based timeouts, offline Rust prefetch, `verify_allow_hosts` through the egress proxy, tracking and killing of processes a command leaves behind. Acceptance: `crates/ta-runtime/src/verify_sandbox.rs`, `verify_procs.rs` tests; Windows tests exist but have not run on Windows.
+2. [x] Credentials and keys: owner-only key files, atomic vault writes, vault refuses non-`age` files (plaintext migration removed), redaction in `Debug` and audit artifacts, `ScopedCredential` not serialisable.
+3. [x] Audit and attestation fail closed: `ledger verify`, gateway start with attestation, `verify-attestation` never creates a key, serialised appends.
+4. [x] Policy and budget: restrictive merges, unparseable patterns match, case-insensitive matching, `max_lines_changed` measured, business budget reserved under a lock and resolved from operator state (not from the agent).
+5. [x] Launch and plugin paths: Windows agent launch environment, suspended start inside the Job Object, staging delete grant; runtime plugin calls bounded by silence with a heartbeat; manifest precedence and `inherit:` limits.
+6. [x] Links and project overrides: `ta link` through the project's VCS with a host approval gate; project `agent-frameworks.toml` login/verify overrides need user approval; whiteboard token only to a loopback daemon unless the user opts a host in.
+7. [x] Risk register (`riskrated.toml`, `riskrated.context.yaml`, `docs/risk-register/`) reconciled against these changes; no row is closed.
+8. [ ] Windows: run `windows_conformance` (including the verification and launch tests) on a real Windows host or the CI `Windows Build` job, then one real `cargo test` project through the verification prefetch.
+9. [ ] Linux host: run the bubblewrap + Landlock + seccomp suite on a bare kernel and on x86_64 (CI `Linux Sandbox Conformance`).
+10. [ ] Decide whether the document-level policy controls described in `docs/USAGE.md` (`schemes.approval_required`, per-agent extra approvals, escalation, `max_tokens_per_goal`, supervised mode) are wired into the gateway or removed from the docs, and make `RequireApproval` refuse instead of allow.
+11. [ ] Review of the sandbox, credential and policy changes by a person.
+
+**Effort**: L.
+
+#### Version: `0.17.12-alpha.39`
 ### v0.18.0 — SA Enterprise Credential Store Plugin
 <!-- status: deferred -->
 
