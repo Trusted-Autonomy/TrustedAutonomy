@@ -750,6 +750,12 @@ pub(crate) fn build_env_for(
                 scratch_home.join(rel).to_string_lossy().into_owned(),
             );
         }
+        // Windows PowerShell started in the container without this variable came up
+        // without its cmdlets; it names the system modules, a path and not a secret.
+        if let Some(root) = env.get("SystemRoot") {
+            let modules = crate::windows_policy::powershell_module_path(root);
+            env.insert("PSModulePath".to_string(), modules);
+        }
     }
     // HOME moves to the scratch dir, so rustup/cargo would find no toolchains and no
     // default there. The scrub's own allowlist drops these, so they are added after it:
@@ -1013,6 +1019,30 @@ fn run_sandboxed_windows(req: &VerifyRequest<'_>) -> VerifyOutcome {
     };
     for note in container.notes() {
         tracing::warn!(container = container.name(), %note, "verification container note");
+    }
+    // Windows points the container's TEMP and TMP at
+    // `%LOCALAPPDATA%\Packages\<container>\AC\Temp`, derived from the LOCALAPPDATA of the
+    // environment block, which is the private home here. Nothing creates that folder
+    // under the home (the profile made its own under the real one), so a command that
+    // writes to %TEMP% would fail with "path not found". Make the folders the OS makes
+    // for a real profile (programs expect them in their package folder). They lie
+    // inside the granted home, so they carry the container's access entry.
+    let package_root = home
+        .join(r"AppData\Local\Packages")
+        .join(container.name())
+        .join("AC");
+    for sub in ["Temp", "INetCache", "INetCookies", "INetHistory"] {
+        let dir = package_root.join(sub);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return VerifyOutcome::SpawnFailed {
+                reason: format!(
+                    "could not create {}, a folder Windows expects in the container's package \
+                     directory (its TEMP is {}): {e}",
+                    dir.display(),
+                    package_root.join("Temp").display()
+                ),
+            };
+        }
     }
 
     let mut env = build_env_for(&wreq, &home, true);
@@ -1313,7 +1343,18 @@ fn spawn_std(
             return Err("internal error: a contained launch reached the unconfined spawner".into())
         }
     };
-    cmd.current_dir(w.cwd)
+    // cmd.exe refuses a `\\?\` verbatim working directory ("UNC paths are not
+    // supported") and starts in the Windows directory instead.
+    #[cfg(windows)]
+    let plain_cwd = w.cwd.to_str().map_or_else(
+        || w.cwd.to_path_buf(),
+        |s| PathBuf::from(crate::windows_policy::plain_windows_path(s)),
+    );
+    #[cfg(windows)]
+    let cwd: &Path = &plain_cwd;
+    #[cfg(not(windows))]
+    let cwd: &Path = w.cwd;
+    cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
@@ -1846,6 +1887,9 @@ mod tests {
         home: PathBuf,
         outside: PathBuf,
         env: HashMap<String, String>,
+        /// Environment for `cmd.exe` fixtures (Windows only): the system directories.
+        #[cfg(windows)]
+        shell_env: HashMap<String, String>,
     }
 
     fn world() -> World {
@@ -1876,6 +1920,14 @@ mod tests {
             "AWS_SECRET_ACCESS_KEY".to_string(),
             "aws-sentinel".to_string(),
         );
+        #[cfg(windows)]
+        let shell_env = {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            HashMap::from([
+                ("SystemRoot".to_string(), root.clone()),
+                ("PATH".to_string(), format!(r"{root}\System32;{root}")),
+            ])
+        };
         World {
             _root: root,
             project,
@@ -1883,6 +1935,8 @@ mod tests {
             home,
             outside,
             env,
+            #[cfg(windows)]
+            shell_env,
         }
     }
 
@@ -1915,16 +1969,43 @@ mod tests {
         request_with(w, command, limits(secs * 1000, 600_000))
     }
 
+    /// The same request for a test whose command is in the host's shell syntax
+    /// (`sh` on Unix, `cmd.exe` on Windows). On Windows the world's Unix-style `PATH`
+    /// would hide `ping` and the other system programs the fixtures use, so the
+    /// command gets the system directories instead.
+    fn shell_request_with<'a>(
+        w: &'a World,
+        command: &'a str,
+        limits: VerifyLimits,
+    ) -> VerifyRequest<'a> {
+        #[allow(unused_mut)]
+        let mut req = request_with(w, command, limits);
+        #[cfg(windows)]
+        {
+            req.inherited_env = &w.shell_env;
+        }
+        req
+    }
+
+    fn shell_request<'a>(w: &'a World, command: &'a str, secs: u64) -> VerifyRequest<'a> {
+        shell_request_with(w, command, limits(secs * 1000, 600_000))
+    }
+
     #[test]
     fn idle_timeout_kills_a_silent_sleeping_command_and_reports_it() {
         let w = world();
-        let req = request(&w, "sleep 30", 1);
+        #[cfg(unix)]
+        let cmd = "sleep 30";
+        // `ping -n 31` to loopback waits 30 seconds, silently.
+        #[cfg(windows)]
+        let cmd = "ping -n 31 127.0.0.1 >nul";
+        let req = shell_request(&w, cmd, 1);
         let started = Instant::now();
         let out = run_unsandboxed(&req);
         assert!(matches!(out, VerifyOutcome::IdleTimeout { .. }), "{out:?}");
         assert!(!out.passed());
         assert!(started.elapsed() < Duration::from_secs(10));
-        let why = out.failure_reason("sleep 30");
+        let why = out.failure_reason(cmd);
         assert!(why.contains("no progress for 1s"), "{why}");
         assert!(why.contains("verify_idle_timeout_secs"), "{why}");
     }
@@ -1933,8 +2014,11 @@ mod tests {
     fn a_command_printing_steadily_is_not_killed_past_the_idle_limit() {
         let w = world();
         // 12 lines, one every 0.2s: 2.4s of runtime against a 1s idle limit.
+        #[cfg(unix)]
         let cmd = "i=0; while [ $i -lt 12 ]; do echo tick-$i; sleep 0.2; i=$((i+1)); done";
-        let out = run_unsandboxed(&request(&w, cmd, 1));
+        #[cfg(windows)]
+        let cmd = "for /L %i in (0,1,11) do @(echo tick-%i & ping -n 1 -w 200 192.0.2.1 >nul)";
+        let out = run_unsandboxed(&shell_request(&w, cmd, 1));
         match out {
             VerifyOutcome::Passed { output_tail } => assert!(output_tail.contains("tick-11")),
             other => panic!("a chatty command was killed: {other:?}"),
@@ -1945,9 +2029,13 @@ mod tests {
     fn silent_command_writing_build_artifacts_is_not_killed() {
         let w = world();
         // No output at all, but target/ keeps growing, as with a silent compile.
+        #[cfg(unix)]
         let cmd = "mkdir -p target; i=0; while [ $i -lt 12 ]; do echo x >> target/artifact; \
                    sleep 0.2; i=$((i+1)); done";
-        let out = run_unsandboxed(&request(&w, cmd, 1));
+        #[cfg(windows)]
+        let cmd = "(if not exist target mkdir target) & for /L %i in (0,1,11) do \
+                   @(echo x>>target\\artifact & ping -n 1 -w 200 192.0.2.1 >nul)";
+        let out = run_unsandboxed(&shell_request(&w, cmd, 1));
         assert!(
             out.passed(),
             "artifact growth must count as progress: {out:?}"
@@ -1957,8 +2045,11 @@ mod tests {
     #[test]
     fn max_duration_ends_a_command_that_prints_forever() {
         let w = world();
+        #[cfg(unix)]
         let cmd = "while true; do echo spam; sleep 0.1; done";
-        let req = request_with(&w, cmd, limits(5_000, 1_000));
+        #[cfg(windows)]
+        let cmd = "for /L %i in (1,1,100000) do @(echo spam & ping -n 1 -w 100 192.0.2.1 >nul)";
+        let req = shell_request_with(&w, cmd, limits(5_000, 1_000));
         let started = Instant::now();
         let out = run_unsandboxed(&req);
         assert!(
@@ -2213,8 +2304,11 @@ mod tests {
     #[test]
     fn output_tail_is_bounded_and_failure_carries_it() {
         let w = world();
+        #[cfg(unix)]
         let cmd = "i=0; while [ $i -lt 2000 ]; do echo line-$i-xxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; exit 3";
-        match run_unsandboxed(&request(&w, cmd, 20)) {
+        #[cfg(windows)]
+        let cmd = "(for /L %i in (0,1,1999) do @echo line-%i-xxxxxxxxxxxxxxxxxxxx) & exit 3";
+        match run_unsandboxed(&shell_request(&w, cmd, 20)) {
             VerifyOutcome::Failed { exit, output_tail } => {
                 assert_eq!(exit, Some(3));
                 assert!(output_tail.len() as u64 <= OUTPUT_TAIL_BYTES);
@@ -3090,6 +3184,10 @@ mod tests {
         }
         assert!(env["APPDATA"].ends_with(r"AppData\Roaming"));
         assert_eq!(env["CARGO_HOME"], cargo_home.to_string_lossy());
+        assert_eq!(
+            env["PSModulePath"], r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+            "PowerShell needs the system modules named, or it has no cmdlets in the container"
+        );
     }
 
     #[test]
@@ -3104,6 +3202,7 @@ mod tests {
         assert!(!env.contains_key("SystemRoot"));
         assert!(!env.contains_key("Path"));
         assert!(!env.contains_key("APPDATA"));
+        assert!(!env.contains_key("PSModulePath"));
         assert_eq!(env["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin");
     }
 

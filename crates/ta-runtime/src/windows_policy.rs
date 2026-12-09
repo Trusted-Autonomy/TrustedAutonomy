@@ -731,6 +731,54 @@ pub fn plain_windows_path(p: &str) -> String {
     p.to_string()
 }
 
+/// The system module directory of Windows PowerShell 5.1 under `system_root`, the value
+/// a process in an AppContainer needs as `PSModulePath` when its environment was built
+/// from scratch (see [`agent_env`]; the verification sandbox sets it the same way).
+pub fn powershell_module_path(system_root: &str) -> String {
+    format!(
+        r"{}\System32\WindowsPowerShell\v1.0\Modules",
+        system_root.trim_end_matches('\\')
+    )
+}
+
+/// `arg` as one argument of a `CreateProcessW` command line, by the rules of the
+/// Windows C runtime (`CommandLineToArgvW`): an argument holding a space, tab, newline
+/// or quote is wrapped in quotes; inside them a `"` becomes `\"` and the run of
+/// backslashes in front of a quote (or in front of the closing quote) is doubled.
+/// Every other backslash is literal, so a path reaches the child exactly as written.
+pub fn quote_windows_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if !arg
+        .chars()
+        .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
 /// AppContainer name for one verification run: unique per run (a goal is
 /// verified once per command, and a crashed run can leave its profile behind),
 /// letters, digits and dashes only, well under the 64-character limit.
@@ -951,13 +999,33 @@ pub fn env_block_entries(
 pub const WINDOWS_ENV_ESSENTIAL: &[&str] =
     &["SystemRoot", "SystemDrive", "windir", "COMSPEC", "PATHEXT"];
 
+/// Variables a process needs to start INSIDE an AppContainer, on top of
+/// [`WINDOWS_ENV_ESSENTIAL`]. `CreateProcessW` fails with Win32 error 203
+/// (`ERROR_ENVVAR_NOT_FOUND`) when the explicit environment block has no
+/// `LOCALAPPDATA`: Windows derives the container's package folder
+/// (`%LOCALAPPDATA%\Packages\<container>\AC`) from it and points `TEMP` and `TMP`
+/// there. It is a path, not a secret. It is NOT part of [`WINDOWS_ENV_ESSENTIAL`]
+/// because the other environment filters do not keep it (the launcher's scrub gives
+/// the agent its own home instead).
+pub const WINDOWS_ENV_CONTAINER: &[&str] = &["LOCALAPPDATA"];
+
+/// Why an agent environment without `LOCALAPPDATA` cannot be launched.
+const MISSING_LOCALAPPDATA: &str =
+    "the environment has no LOCALAPPDATA, and Windows cannot start a process in an \
+     AppContainer without it (CreateProcessW fails with error 203: the container's package \
+     folder and its TEMP directory are derived from it). Neither the launch request nor \
+     TA's own environment sets one; set LOCALAPPDATA in the launch environment (any \
+     existing directory the account owns, for example %USERPROFILE%\\AppData\\Local)";
+
 /// The environment of the agent process, by name. Windows names are
 /// case-insensitive, so every comparison here is too.
 ///
 /// - `clear_env` (what the launcher sets whenever it scrubbed the environment): the
-///   result is EXACTLY `request_env` plus the [`WINDOWS_ENV_ESSENTIAL`] variables the
-///   parent has (written in the canonical spelling; the launcher's own spelling and
-///   value win when it set one). Nothing else of the parent survives, so a token in
+///   result is EXACTLY `request_env` plus the [`WINDOWS_ENV_ESSENTIAL`] and
+///   [`WINDOWS_ENV_CONTAINER`] variables the parent has (written in the canonical
+///   spelling; the launcher's own spelling and value win when it set one) plus a
+///   `PSModulePath` naming the system PowerShell modules ([`powershell_module_path`])
+///   when the launcher set none. Nothing else of the parent survives, so a token in
 ///   TA's own environment is not visible to the agent. Same rule as the Unix launch
 ///   (`env_clear` then the explicit variables) and the verification sandbox.
 /// - otherwise (the launcher asked for historical full inheritance): the parent's
@@ -993,7 +1061,7 @@ pub fn agent_env(
     let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut by_lower: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if clear_env {
-        for essential in WINDOWS_ENV_ESSENTIAL {
+        for essential in WINDOWS_ENV_ESSENTIAL.iter().chain(WINDOWS_ENV_CONTAINER) {
             if let Some((_, v)) = parent
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(essential))
@@ -1015,6 +1083,15 @@ pub fn agent_env(
         }
         env.insert(k.clone(), v.clone());
     }
+    // Windows PowerShell started in a container with no PSModulePath came up without
+    // its cmdlets (`Start-Sleep`, `Add-Content` "not recognized"): give it the system
+    // modules unless the launcher said otherwise. A path under SystemRoot, not a secret.
+    if clear_env && !by_lower.contains_key("psmodulepath") {
+        if let Some(root) = by_lower.get("systemroot").and_then(|k| env.get(k)) {
+            let modules = powershell_module_path(root);
+            env.insert("PSModulePath".to_string(), modules);
+        }
+    }
     Ok(env)
 }
 
@@ -1035,13 +1112,21 @@ pub fn env_block_wide(entries: &[String]) -> Vec<u16> {
 
 /// The agent's environment block: [`agent_env`], then the same exact, sorted,
 /// case-checked entries ([`env_block_entries`]) and encoding ([`env_block_wide`])
-/// the verification sandbox uses.
+/// the verification sandbox uses. Fails, saying what to set, when the environment
+/// has no `LOCALAPPDATA` (Windows would refuse the launch with error 203).
 pub fn agent_env_block(
     request_env: &std::collections::HashMap<String, String>,
     parent_env: &std::collections::HashMap<String, String>,
     clear_env: bool,
 ) -> Result<Vec<u16>, String> {
     let env = agent_env(request_env, parent_env, clear_env)?;
+    if !env.keys().any(|k| {
+        WINDOWS_ENV_CONTAINER
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(k))
+    }) {
+        return Err(MISSING_LOCALAPPDATA.to_string());
+    }
     Ok(env_block_wide(&env_block_entries(&env)?))
 }
 
@@ -1677,6 +1762,21 @@ mod tests {
     }
 
     #[test]
+    fn arguments_are_quoted_the_way_the_windows_command_line_parser_reads_them() {
+        assert_eq!(quote_windows_arg(""), r#""""#);
+        assert_eq!(quote_windows_arg("plain"), "plain");
+        // Backslashes are literal unless they precede a quote: a path must reach the
+        // child as written (a doubled `\\` would break UNC and non-normalising programs).
+        assert_eq!(quote_windows_arg(r"C:\a b\c"), r#""C:\a b\c""#);
+        assert_eq!(quote_windows_arg(r"C:\no_space\x"), r"C:\no_space\x");
+        // Quotes are escaped, and the backslashes before one are doubled.
+        assert_eq!(quote_windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote_windows_arg(r#"a\"b c"#), r#""a\\\"b c""#);
+        // Trailing backslashes would escape the closing quote, so they are doubled.
+        assert_eq!(quote_windows_arg(r"C:\a b\"), r#""C:\a b\\""#);
+    }
+
+    #[test]
     fn verify_container_names_are_unique_per_run_and_valid() {
         let a = verify_container_name("9c4ee279-489e-4ba5-b2cb-2694e91cdcd3", "0a1b2c3d4e5f");
         let b = verify_container_name("9c4ee279-489e-4ba5-b2cb-2694e91cdcd3", "ffffffff");
@@ -2034,6 +2134,7 @@ mod tests {
             ("TA_CONNECTION_TOKEN", "canary-token"),
             ("GITHUB_TOKEN", "canary-token"),
             ("USERPROFILE", r"C:\Users\me"),
+            ("LocalAppData", r"C:\Users\me\AppData\Local"),
             ("=C:", r"C:\work"),
         ])
     }
@@ -2049,7 +2150,9 @@ mod tests {
             vec![
                 "COMSPEC",
                 "HOME",
+                "LOCALAPPDATA",
                 "PATHEXT",
+                "PSModulePath",
                 "SystemDrive",
                 "SystemRoot",
                 "TA_GOAL_ID"
@@ -2189,6 +2292,60 @@ mod tests {
         let mut sorted = entries.clone();
         sorted.sort_by_key(|e| e.to_lowercase());
         assert_eq!(entries, sorted, "CreateProcessW expects a sorted block");
+    }
+
+    #[test]
+    fn an_environment_without_localappdata_is_refused_with_what_to_set() {
+        // Windows fails CreateProcessW with error 203 for such a block; say so up front.
+        let no_local = map(&[("SystemRoot", r"C:\Windows")]);
+        let err = agent_env_block(&HashMap::new(), &no_local, true).unwrap_err();
+        assert!(
+            err.contains("LOCALAPPDATA") && err.contains("203") && err.contains("set LOCALAPPDATA"),
+            "{err}"
+        );
+        // An uncleared launch that inherits a parent without one fails the same way.
+        assert!(agent_env_block(&HashMap::new(), &no_local, false).is_err());
+    }
+
+    #[test]
+    fn the_launchers_localappdata_wins_and_the_parents_fills_the_gap() {
+        let parent = parent_with_canaries();
+        let from_parent = agent_env(&HashMap::new(), &parent, true).unwrap();
+        assert_eq!(from_parent["LOCALAPPDATA"], r"C:\Users\me\AppData\Local");
+        // The launcher's value wins whatever its spelling, and only one survives.
+        let request = map(&[("LocalAppData", r"D:\agent\local")]);
+        let env = agent_env(&request, &parent, true).unwrap();
+        let locals: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("localappdata"))
+            .collect();
+        assert_eq!(locals.len(), 1, "{env:?}");
+        assert_eq!(locals[0].1, r"D:\agent\local");
+        let block = agent_env_block(&request, &parent, true).unwrap();
+        assert!(decode_block(&block).contains(&r"LocalAppData=D:\agent\local".to_string()));
+    }
+
+    #[test]
+    fn a_cleared_env_names_the_system_powershell_modules_unless_the_launcher_did() {
+        let env = agent_env(&HashMap::new(), &parent_with_canaries(), true).unwrap();
+        assert_eq!(
+            env["PSModulePath"],
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
+        );
+        let request = map(&[("PSMODULEPATH", r"D:\mods")]);
+        let env = agent_env(&request, &parent_with_canaries(), true).unwrap();
+        let paths: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("psmodulepath"))
+            .collect();
+        assert_eq!(paths.len(), 1, "{env:?}");
+        assert_eq!(paths[0].1, r"D:\mods");
+        // Without a SystemRoot there is nothing to derive it from; none is invented.
+        let env = agent_env(&HashMap::new(), &map(&[("OTHER", "x")]), true).unwrap();
+        assert!(!env.contains_key("PSModulePath"), "{env:?}");
+        // A launch that inherits the parent keeps the parent's own value (or none).
+        let env = agent_env(&HashMap::new(), &parent_with_canaries(), false).unwrap();
+        assert!(!env.contains_key("PSModulePath"), "{env:?}");
     }
 
     // ── Start order: suspended, in the job, then running ────────────────────

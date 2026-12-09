@@ -487,9 +487,12 @@ fn verify_network_is_denied_by_default() {
         control.passed(),
         "PowerShell cannot run in the container: {control:?}"
     );
+    // Only the connection attempt may produce exit 1: building the client is a .NET
+    // call (no cmdlet) and a failure there exits 2, so a broken PowerShell cannot be
+    // mistaken for a refused connection.
     let cmd = ps(&format!(
-        "try {{ $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', {port}); exit 0 }} \
-         catch {{ exit 1 }}"
+        "try {{ $c = [Net.Sockets.TcpClient]::new() }} catch {{ exit 2 }}; \
+         try {{ $c.Connect('127.0.0.1', {port}); exit 0 }} catch {{ exit 1 }}"
     ));
     let out = verify(&w, &cmd, secs(60)).unwrap();
     assert!(
@@ -534,15 +537,14 @@ fn len(file: &Path) -> u64 {
     std::fs::metadata(file).map(|m| m.len()).unwrap_or(0)
 }
 
-/// A background PowerShell that appends to `heartbeat` every 200 ms, as a
-/// `start /b` cmd.exe fragment.
-fn heartbeat_child(heartbeat: &Path) -> String {
+/// A background `cmd.exe` that appends to `file` (in the working directory, which is
+/// the staging root) about once a second, as a `start /b` fragment. Plain `cmd.exe`
+/// and `ping` (the delay) so the test does not depend on how long PowerShell takes to
+/// start in the container.
+fn heartbeat_child(file: &str) -> String {
     format!(
-        "start \"\" /b {}",
-        ps(&format!(
-            "while ($true) {{ Add-Content -LiteralPath '{}' -Value x; Start-Sleep -Milliseconds 200 }}",
-            plain(heartbeat)
-        ))
+        "start \"\" /b cmd /d /c \"for /L %i in (1,1,100000) do @(echo x>>{file} & \
+         ping -n 2 127.0.0.1 >nul)\""
     )
 }
 
@@ -551,12 +553,10 @@ fn verify_idle_timeout_kills_a_child_the_command_started() {
     let w = verify_world();
     let heartbeat = w.staging.join("hb-idle.txt");
     // The heartbeat is in the staging root, which is not a watched directory, so it
-    // does not count as progress. PowerShell takes a moment to start: a generous
-    // idle limit keeps a slow start from ending the run before the child exists.
+    // does not count as progress; the main command is silent (`ping` is the sleep).
     let cmd = format!(
-        "{} && {}",
-        heartbeat_child(&heartbeat),
-        ps("Start-Sleep -Seconds 120")
+        "{} && ping -n 121 127.0.0.1 >nul",
+        heartbeat_child("hb-idle.txt")
     );
     let Some(out) = verify(&w, &cmd, secs(10)) else {
         return;
@@ -583,11 +583,8 @@ fn verify_completion_kills_a_child_the_command_left_running() {
     // child still running.
     let cmd = format!(
         "{} && {}",
-        heartbeat_child(&heartbeat),
-        ps(&format!(
-            "while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 100 }}",
-            plain(&heartbeat)
-        ))
+        heartbeat_child("hb-done.txt"),
+        "for /L %i in (1,1,120) do @(if not exist hb-done.txt ping -n 2 127.0.0.1 >nul)"
     );
     let Some(out) = verify(&w, &cmd, secs(60)) else {
         return;
@@ -623,10 +620,50 @@ fn verify_environment_is_scrubbed_and_home_is_private() {
         !text.contains("[%SystemRoot%]"),
         "SystemRoot is missing, so Windows tools cannot start: {text}"
     );
+    // Windows points TEMP and TMP at the container's package folder
+    // (`<home>\AppData\Local\Packages\<container>\AC\Temp`), not at `<home>\tmp`; what
+    // matters is that both lie inside the private scratch home.
+    let values: Vec<&str> = text
+        .split('[')
+        .skip(1)
+        .filter_map(|s| s.split(']').next())
+        .collect();
+    assert_eq!(values.len(), 5, "unexpected probe output: {text}");
+    let (temp, profile) = (values[3], values[4]);
+    let scratch_home = Path::new(profile);
     assert!(
-        text.contains(r"\home\tmp]") && text.contains(r"\home]"),
-        "TEMP and USERPROFILE must point into the private scratch directory: {text}"
+        scratch_home.ends_with("home")
+            && scratch_home
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("ta-verify-")),
+        "USERPROFILE must be the private scratch directory's home: {text}"
     );
+    assert!(
+        temp.to_ascii_lowercase()
+            .starts_with(&format!("{}\\", profile.to_ascii_lowercase())),
+        "TEMP must lie inside the private scratch home: {text}"
+    );
+}
+
+/// Windows PowerShell must start in the verification container WITH its cmdlets
+/// (they are found through PSModulePath, which the sandbox sets). Other tests use
+/// PowerShell as a control, and some of them (`exit 0`) would pass even when every
+/// cmdlet is missing, so this one runs a cmdlet and a .NET call and checks the output.
+#[test]
+fn verify_powershell_runs_cmdlets_in_the_container() {
+    let w = verify_world();
+    let script = "Write-Output ('cmdlet-' + (Get-Date -Year 2000 -Month 1 -Day 1).Year); \
+                  Start-Sleep -Milliseconds 50; \
+                  Write-Output ('net-' + [Math]::Abs(-3))";
+    let Some(out) = verify(&w, &ps(script), secs(120)) else {
+        return;
+    };
+    assert!(out.passed(), "{out:?}");
+    let text = tail(&out);
+    assert!(text.contains("cmdlet-2000"), "no cmdlet ran: {text}");
+    assert!(text.contains("net-3"), "{text}");
 }
 
 #[test]
@@ -826,6 +863,11 @@ fn wait_until(patience: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// `%SystemRoot%` of this machine (`C:\Windows` unless Windows is elsewhere).
+fn system_root() -> String {
+    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
+}
+
 #[test]
 fn the_agents_whole_tree_is_in_its_job_from_the_first_instruction_and_dies_with_it() {
     let Some(w) = world("ta-conf-job") else {
@@ -848,7 +890,10 @@ fn the_agents_whole_tree_is_in_its_job_from_the_first_instruction_and_dies_with_
         .iter()
         .map(|a| a.to_string())
         .collect(),
-        env: HashMap::new(),
+        env: HashMap::from([(
+            "PATH".to_string(),
+            format!(r"{0}\System32;{0}", system_root()),
+        )]),
         working_dir: w.staging.clone(),
         stdin_mode: StdinMode::Null,
         stdout_mode: StdoutMode::Inherited,
@@ -903,22 +948,60 @@ fn the_agent_can_create_rename_and_delete_in_staging_and_nowhere_else() {
     std::fs::write(w.outside.join("keep.txt"), "keep").unwrap();
     std::fs::write(w.outside.join("rename-me.txt"), "keep").unwrap();
 
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; try {{ \
-         Set-Content -LiteralPath '{inside}\\a.txt' -Value ok; \
-         Rename-Item -LiteralPath '{inside}\\a.txt' -NewName 'b.txt'; \
-         Remove-Item -LiteralPath '{inside}\\b.txt'; \
-         Rename-Item -LiteralPath '{inside}\\host-made.txt' -NewName 'host-renamed.txt'; \
-         Remove-Item -LiteralPath '{inside}\\host-renamed.txt'; \
-         New-Item -ItemType Directory -Path '{inside}\\sub' | Out-Null; \
-         Set-Content -LiteralPath '{inside}\\sub\\x.txt' -Value ok; \
-         Remove-Item -Recurse -LiteralPath '{inside}\\sub'; \
-         exit 0 }} catch {{ Write-Host $_; exit 1 }}"
+    // The steps use .NET file calls, which are the same Win32 operations build tools
+    // make; each step has its own exit code so a failure names the operation that the
+    // container was refused.
+    let steps: Vec<(&str, String)> = vec![
+        (
+            "create a file in staging",
+            format!("[IO.File]::WriteAllText('{inside}\\a.txt', 'ok')"),
+        ),
+        (
+            "rename a file in staging",
+            format!("[IO.File]::Move('{inside}\\a.txt', '{inside}\\b.txt')"),
+        ),
+        (
+            "delete a file in staging",
+            format!("[IO.File]::Delete('{inside}\\b.txt')"),
+        ),
+        (
+            "rename a file the host created",
+            format!("[IO.File]::Move('{inside}\\host-made.txt', '{inside}\\host-renamed.txt')"),
+        ),
+        (
+            "delete a file the host created",
+            format!("[IO.File]::Delete('{inside}\\host-renamed.txt')"),
+        ),
+        (
+            "create a directory in staging",
+            format!("[void][IO.Directory]::CreateDirectory('{inside}\\sub')"),
+        ),
+        (
+            "create a file in a new directory",
+            format!("[IO.File]::WriteAllText('{inside}\\sub\\x.txt', 'ok')"),
+        ),
+        (
+            "delete a directory tree in staging",
+            format!("[IO.Directory]::Delete('{inside}\\sub', $true)"),
+        ),
+    ];
+    let mut script = String::from("$ErrorActionPreference = 'Stop'; $step = 0; try { ");
+    for (i, (_, code)) in steps.iter().enumerate() {
+        script.push_str(&format!("$step = {}; {code}; ", i + 1));
+    }
+    script.push_str(
+        "exit 0 } catch { Write-Host (\"step $step failed: \" + $_); exit (10 + $step) }",
     );
+    let code = powershell(&w, &script);
+    let failed_step = usize::try_from(code - 10)
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| steps.get(i))
+        .map_or("unknown", |(name, _)| *name);
     assert_eq!(
-        powershell(&w, &script),
-        0,
-        "the container could not create, rename and delete files in its staging directory"
+        code, 0,
+        "the container could not create, rename and delete files in its staging directory \
+         (exit {code}; the step it was refused: {failed_step}; the exception is in the log above)"
     );
     for left in ["a.txt", "b.txt", "host-made.txt", "host-renamed.txt", "sub"] {
         assert!(
@@ -927,12 +1010,13 @@ fn the_agent_can_create_rename_and_delete_in_staging_and_nowhere_else() {
         );
     }
 
-    // Outside staging: delete, rename and create are all denied.
+    // Outside staging: delete, rename and create are all denied. Any exception counts
+    // as denied here; the host checks below are what prove nothing happened.
     let denied = format!(
-        "$ErrorActionPreference = 'Stop'; $bad = 0; \
-         try {{ Remove-Item -LiteralPath '{outside}\\keep.txt'; $bad = 1 }} catch {{}}; \
-         try {{ Rename-Item -LiteralPath '{outside}\\rename-me.txt' -NewName 'renamed.txt'; $bad = 1 }} catch {{}}; \
-         try {{ Set-Content -LiteralPath '{outside}\\new.txt' -Value x; $bad = 1 }} catch {{}}; \
+        "$bad = 0; \
+         try {{ [IO.File]::Delete('{outside}\\keep.txt'); $bad = 1 }} catch {{ Write-Host \"denied: $_\" }}; \
+         try {{ [IO.File]::Move('{outside}\\rename-me.txt', '{outside}\\renamed.txt'); $bad = 1 }} catch {{ Write-Host \"denied: $_\" }}; \
+         try {{ [IO.File]::WriteAllText('{outside}\\new.txt', 'x'); $bad = 1 }} catch {{ Write-Host \"denied: $_\" }}; \
          exit $bad"
     );
     assert_eq!(
@@ -954,25 +1038,50 @@ fn the_staging_grant_is_removed_when_the_guard_is_dropped() {
         return;
     };
     let sid = w.guard.sid_string().expect("container SID");
-    let sddl = |dir: &Path| -> String {
-        let script = format!("(Get-Acl -LiteralPath '{}').Sddl", plain(dir));
-        let out = std::process::Command::new("powershell.exe")
+    let name = "ta-conf-teardown";
+    // Two independent readers of the ACL: PowerShell's SDDL (raw SIDs) and `icacls`
+    // (which names a live container profile and prints a deleted one's raw SID). The
+    // whole report is returned, with exit codes and stderr, so a failure shows what
+    // each tool said and not only that a substring was missing.
+    let report = |dir: &Path| -> String {
+        let path = plain(dir);
+        let script = format!("(Get-Acl -LiteralPath '{path}').Sddl");
+        let sddl = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .output()
             .expect("could not run powershell.exe to read the ACL");
-        String::from_utf8_lossy(&out.stdout).to_string()
+        let icacls = std::process::Command::new("icacls.exe")
+            .arg(&path)
+            .output()
+            .expect("could not run icacls.exe to read the ACL");
+        format!(
+            "--- Get-Acl SDDL (exit {:?}) ---\n{}{}\n--- icacls (exit {:?}) ---\n{}{}",
+            sddl.status.code(),
+            String::from_utf8_lossy(&sddl.stdout),
+            String::from_utf8_lossy(&sddl.stderr),
+            icacls.status.code(),
+            String::from_utf8_lossy(&icacls.stdout),
+            String::from_utf8_lossy(&icacls.stderr),
+        )
     };
-    // Control: the grant is there while the guard lives (SDDL shows raw SIDs).
+    let names_container = |text: &str| text.contains(&sid) || text.contains(name);
+    // Control: the grant is there while the guard lives.
     let staging = w.staging.clone();
+    let before = report(&staging);
     assert!(
-        sddl(&staging).contains(&sid),
-        "control failed: the staging ACL does not name the container {sid} while its guard lives"
+        names_container(&before),
+        "control failed: the staging ACL names neither the container {sid} nor {name} while \
+         its guard lives:\n{before}"
     );
     let World { guard, _root, .. } = w;
     drop(guard);
-    let after = sddl(&staging);
+    let after = report(&staging);
     assert!(
-        !after.is_empty() && !after.contains(&sid),
-        "the staging ACL still names the container {sid} after its guard was dropped: {after}"
+        after.contains("icacls (exit Some(0))"),
+        "could not read the staging ACL after the guard was dropped:\n{after}"
+    );
+    assert!(
+        !names_container(&after),
+        "the staging ACL still names the container {sid} after its guard was dropped:\n{after}"
     );
 }

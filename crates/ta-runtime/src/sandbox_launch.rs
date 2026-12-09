@@ -893,7 +893,7 @@ impl SandboxProfile {
         self = self.with_project_read_roots(&view.read_roots);
         for d in &view.deny {
             let d = normalize(d);
-            if !d.is_absolute() || d.components().count() < 2 {
+            if !d.is_absolute() || d.parent().is_none() {
                 self.warnings.push(format!(
                     "ignored read deny path {}: it must be an absolute path below the \
                      filesystem root",
@@ -924,7 +924,7 @@ impl SandboxProfile {
         let ci = filesystem_is_case_insensitive();
         for root in roots {
             let root = normalize(root);
-            if !root.is_absolute() || root.components().count() < 2 {
+            if !root.is_absolute() || root.parent().is_none() {
                 self.warnings.push(format!(
                     "ignored read-only project root {}: it must be an absolute path below the \
                      filesystem root",
@@ -2598,10 +2598,22 @@ mod tests {
         assert!(d.badge().starts_with("sandbox REFUSED"), "{}", d.badge());
         assert!(d.badge().contains("fs.deny_ta_tree"));
     }
+
+    /// An absolute path on the host: `/work/x` as is on Unix, `C:\work\x` on Windows
+    /// (where a path without a drive is not absolute).
+    fn abs(p: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{}", p.replace('/', "\\")))
+        } else {
+            PathBuf::from(p)
+        }
+    }
+
     #[test]
     fn chat_read_roots_are_read_only_and_keep_ta_and_git_denied() {
-        let c = ctx(RoleClass::Chat, false);
-        let other = PathBuf::from("/work/other-project");
+        let mut c = ctx(RoleClass::Chat, false);
+        c.project_root = abs("/work/proj");
+        let other = abs("/work/other-project");
         let p = SandboxProfile::compile(None, &project_open(), &c)
             .with_project_read_roots(&[c.project_root.clone(), other.clone()]);
         assert_eq!(p.read_roots, vec![c.project_root.clone(), other.clone()]);
@@ -2627,24 +2639,41 @@ mod tests {
 
     #[test]
     fn chat_read_roots_that_would_be_writable_or_protected_are_dropped_loudly() {
-        let c = ctx(RoleClass::Worker, false);
+        let mut c = ctx(RoleClass::Worker, false);
+        c.user_home = Some(abs("/home/u"));
+        let rw = abs("/work/rw");
         let mut p = SandboxProfile::compile(None, &project_open(), &c);
-        p.allow_write = vec![PathBuf::from("/work/rw")];
+        p.allow_write = vec![rw.clone()];
         let home_ssh = c
             .user_home
             .clone()
             .map(|h| h.join(".ssh"))
-            .unwrap_or_else(|| PathBuf::from("/home/me/.ssh"));
+            .unwrap_or_else(|| abs("/home/me/.ssh"));
+        let relative = PathBuf::from("relative/dir");
         let p = p.with_project_read_roots(&[
-            PathBuf::from("/work/rw/sub"),
+            rw.join("sub"),
             home_ssh.join("keys"),
-            PathBuf::from("relative/dir"),
-            PathBuf::from("/"),
+            relative.clone(),
+            abs("/"),
         ]);
         assert!(p.read_roots.is_empty(), "{:?}", p.read_roots);
         let w = p.warnings.join("\n");
-        assert!(w.contains("writable path /work/rw"), "{w}");
-        assert!(w.contains("relative/dir"), "{w}");
+        assert!(
+            w.contains(&format!("writable path {}", normalize(&rw).display())),
+            "{w}"
+        );
+        assert!(
+            w.contains(&format!("{}", normalize(&relative).display())),
+            "{w}"
+        );
         assert!(w.contains("must be an absolute path"), "{w}");
+        // The filesystem root itself (`/`, `C:\`) is refused, not granted.
+        assert!(
+            w.contains(&format!(
+                "ignored read-only project root {}: it must be an absolute path",
+                normalize(&abs("/")).display()
+            )),
+            "{w}"
+        );
     }
 }

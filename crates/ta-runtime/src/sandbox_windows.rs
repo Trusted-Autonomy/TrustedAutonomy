@@ -713,22 +713,12 @@ fn path_to_wide(path: &std::path::Path) -> Vec<u16> {
 }
 
 #[cfg(target_os = "windows")]
-fn quote_arg(arg: &str) -> String {
-    if arg.is_empty() {
-        return "\"\"".to_string();
-    }
-    if arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
-        let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{}\"", escaped)
-    } else {
-        arg.to_string()
-    }
-}
-
-#[cfg(target_os = "windows")]
 fn build_command_line(command: &str, args: &[String]) -> String {
-    std::iter::once(quote_arg(command))
-        .chain(args.iter().map(|a| quote_arg(a)))
+    std::iter::once(crate::windows_policy::quote_windows_arg(command))
+        .chain(
+            args.iter()
+                .map(|a| crate::windows_policy::quote_windows_arg(a)),
+        )
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1541,7 +1531,12 @@ fn create_process_in_container(
 
     let mut cmd_line_wide = str_to_wide(spec.command_line);
     let mut env_block = spec.env_block;
-    let working_dir_wide = path_to_wide(spec.working_dir);
+    // cmd.exe refuses a `\\?\` verbatim directory ("UNC paths are not supported") and
+    // falls back to the Windows directory, so the process starts in the plain form.
+    let working_dir_wide = match spec.working_dir.to_str() {
+        Some(dir) => str_to_wide(&crate::windows_policy::plain_windows_path(dir)),
+        None => path_to_wide(spec.working_dir),
+    };
 
     // ── Assemble SECURITY_CAPABILITIES ───────────────────────────────────────
 

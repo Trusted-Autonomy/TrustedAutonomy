@@ -438,23 +438,28 @@ mod tests {
         p.allow_read = vec![PathBuf::from("/Users/someone/notes")];
         p.deny_paths = vec![PathBuf::from("/Users/someone/notes/private")];
         let out = generate(&p, Path::new("/private/tmp/ws"));
+        // The rules name the canonical path, which on Windows gains a drive and a
+        // verbatim prefix; derive the expected text the same way.
+        let rule = |kind: &str, path: &str| {
+            format!(
+                r#"({kind} (subpath "{}"))"#,
+                escape(&canonical(Path::new(path)).to_string_lossy())
+            )
+        };
         let broad = pos(&out, "(allow file-read*)");
-        let confine = pos(&out, r#"(deny file-read-data (subpath "/Users/someone"))"#);
-        let notes = pos(
-            &out,
-            r#"(allow file-read-data (subpath "/Users/someone/notes"))"#,
-        );
-        let tool = pos(
-            &out,
-            r#"(allow file-read-data (subpath "/Users/someone/.local"))"#,
-        );
+        let confine = pos(&out, &rule("deny file-read-data", "/Users/someone"));
+        let notes = pos(&out, &rule("allow file-read-data", "/Users/someone/notes"));
+        let tool = pos(&out, &rule("allow file-read-data", "/Users/someone/.local"));
         let denied = pos(
             &out,
-            r#"(deny file-read* file-write* (subpath "/Users/someone/notes/private"))"#,
+            &rule(
+                "deny file-read* file-write*",
+                "/Users/someone/notes/private",
+            ),
         );
         let writes = pos(
             &out,
-            r#"(allow file-read* file-write* (subpath "/private/tmp/ws"))"#,
+            &rule("allow file-read* file-write*", "/private/tmp/ws"),
         );
         assert!(
             broad < confine && confine < notes && confine < tool,
@@ -470,17 +475,20 @@ mod tests {
         // re-allowed as file-read-data too.
         let denied_data = pos(
             &out,
-            r#"(deny file-read-data (subpath "/Users/someone/notes/private"))"#,
+            &rule("deny file-read-data", "/Users/someone/notes/private"),
         );
         assert!(notes < denied_data && denied_data < writes, "{out}");
         assert!(
-            out.contains(r#"(allow file-read-data (subpath "/private/tmp/ws"))"#),
+            out.contains(&rule("allow file-read-data", "/private/tmp/ws")),
             "{out}"
         );
         // Metadata is never denied, and no write rule is emitted for a read root.
         assert!(!out.contains("file-read-metadata (subpath"), "{out}");
         assert!(
-            !out.contains(r#"(allow file-read* file-write* (subpath "/Users/someone/notes"))"#),
+            !out.contains(&rule(
+                "allow file-read* file-write*",
+                "/Users/someone/notes"
+            )),
             "{out}"
         );
     }
