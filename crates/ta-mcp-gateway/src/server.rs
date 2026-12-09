@@ -318,12 +318,17 @@ pub struct ExternalActionParams {
     /// Use this to test workflow definitions without side effects.
     #[serde(default)]
     pub dry_run: bool,
-    /// A business-metric budget guardrail check to run against this action
-    /// before it may auto-execute (v0.17.5.3, reusing `ta_human_verify`'s
-    /// v0.17.5.2 budget mechanism). Only consulted for `ActionPolicy::Auto`
-    /// dispatch — absent for actions with no cost/quantity dimension.
+    /// What the agent supplies for a budgeted action: its `action_amount` (and
+    /// an `action_label`). The budget itself — limits, total, ledger — is
+    /// operator state that the gateway resolves from this goal's team session;
+    /// it is not a parameter, and a call that tries to pass guardrails, a
+    /// total or a ledger path is rejected. Required whenever the session
+    /// declares a budget. When the workflow sets `budget.amount_field`, the
+    /// amount is read from `payload` and `action_amount` must match it. Only
+    /// consulted for `ActionPolicy::Auto` dispatch; the response reports
+    /// `budget: not_configured` when no budget applies.
     #[serde(default)]
-    pub budget: Option<tools::human_verify::BudgetActionParams>,
+    pub budget: Option<crate::budget_source::BudgetActionParams>,
     /// Symbolic connector id (e.g. `"github"`, `"slack-ops"`) declared in
     /// `.ta/connectors.toml` (v0.17.6.3). This — never a raw credential
     /// value — is the only credential-shaped thing this schema exposes to

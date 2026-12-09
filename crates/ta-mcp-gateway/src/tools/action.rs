@@ -37,10 +37,11 @@ use ta_decision::{decide, Decision, DecisionInput, Verdict};
 use ta_policy::business_budget::{self, BudgetReservation, ReserveOutcome};
 use ta_session::workflow_session::AdvisorSecurity;
 
+use crate::budget_source::{self, clean_label, BudgetReport, BudgetSource};
 use crate::server::GatewayState;
 use crate::tools::human_verify::{
     handle_credential_scope_elevation, load_thresholds, resolve_caller_workload_context,
-    validate_ledger_path, HeadlessSyntheticPipeline, ScopeElevationRequest, SyntheticPipeline,
+    HeadlessSyntheticPipeline, ScopeElevationRequest, SyntheticPipeline,
     CREDENTIAL_SCOPE_ELEVATION_WORKLOAD_TYPE,
 };
 use crate::validation::parse_uuid;
@@ -255,6 +256,7 @@ pub fn handle_external_action(
     };
 
     // Determine the action outcome.
+    let mut budget_report = BudgetReport::NotConsulted;
     let (outcome, pending_action) = if dry_run {
         // Dry run: log only, no execution, no review capture.
         (ActionOutcome::DryRun, None)
@@ -354,7 +356,9 @@ pub fn handle_external_action(
                 state = state_arc
                     .lock()
                     .map_err(|e| McpError::internal_error(format!("lock poisoned: {}", e), None))?;
-                dispatch_result?
+                let (dispatched, pending, report) = dispatch_result?;
+                budget_report = report;
+                (dispatched, pending)
             }
         }
     };
@@ -409,13 +413,14 @@ pub fn handle_external_action(
     }
 
     // Build response.
-    let response = build_response(
+    let mut response = build_response(
         &params.action_type,
         &outcome,
         dry_run,
         &policy_config,
         goal_run_id,
     );
+    response["budget"] = budget_report.to_json();
     Ok(CallToolResult::success(vec![Content::json(response)
         .map_err(|e| {
             McpError::internal_error(e.to_string(), None)
@@ -440,7 +445,7 @@ fn dispatch_auto_action(
     action_impl: &dyn ta_actions::ExternalAction,
     requesting_agent_id: Option<&str>,
     credential_vault_use_keychain: bool,
-) -> Result<(ActionOutcome, Option<PendingAction>), McpError> {
+) -> Result<(ActionOutcome, Option<PendingAction>, BudgetReport), McpError> {
     // The real, subprocess-backed synthetic pipeline (v0.17.6.6) -- only
     // constructed lazily inside the ScopeDeficit branch below, since most
     // dispatches never hit a scope deficit at all.
@@ -477,36 +482,58 @@ fn dispatch_auto_action_with_pipeline(
     requesting_agent_id: Option<&str>,
     credential_vault_use_keychain: bool,
     pipeline: &dyn SyntheticPipeline,
-) -> Result<(ActionOutcome, Option<PendingAction>), McpError> {
+) -> Result<(ActionOutcome, Option<PendingAction>, BudgetReport), McpError> {
     // Business-metric budget hard-limit pre-gate — deterministic, runs
     // before any risk scoring (mirrors `ta_human_verify`'s ordering: a
     // hard limit is a workflow-declared rule with no confidence override).
+    //
+    // The budget comes from the operator's state (the calling goal's team
+    // session), never from the call: the agent supplies at most the action's
+    // amount, and a goal whose session declares a budget must supply it. When
+    // the budget cannot be resolved the action is refused (fail closed).
     //
     // The check and the reservation are one atomic step under the ledger's
     // file lock, so two concurrent calls cannot both pass against the same
     // remaining budget. The reserved amount counts against the budget from
     // here until the reservation is settled below.
+    let mut budget_report = BudgetReport::NotConfigured;
     let mut budget_soft_limit_reason: Option<String> = None;
     let mut reservation: Option<BudgetReservation> = None;
-    if let Some(budget_params) = &params.budget {
-        validate_ledger_path(&budget_params.ledger_path)?;
-        let guardrails = budget_params.guardrails.clone().into();
-        let ledger_path = workspace_root.join(&budget_params.ledger_path);
+    if let BudgetSource::Declared(resolved) =
+        budget_source::resolve_for_caller(state, "ta_external_action")?
+    {
+        let declared = params.budget.as_ref().and_then(|b| b.action_amount);
+        let amount =
+            budget_source::resolve_amount(&resolved.guardrails, declared, Some(&params.payload))
+                .map_err(|reason| {
+                    McpError::invalid_params(
+                        format!("action '{}' was not executed: {reason}", params.action_type),
+                        None,
+                    )
+                })?;
+        let label = clean_label(
+            params
+                .budget
+                .as_ref()
+                .map(|b| b.action_label.as_str())
+                .unwrap_or_default(),
+        );
+        budget_report = BudgetReport::enforced(&resolved, &amount);
         match business_budget::reserve(
-            &ledger_path,
-            &guardrails,
-            &budget_params.action_label,
-            budget_params.action_amount,
+            &resolved.ledger_path,
+            &resolved.guardrails,
+            &label,
+            amount.amount,
         ) {
             Ok(ReserveOutcome::HardLimitExceeded(reason)) => {
                 tracing::warn!(
                     action_type = %params.action_type,
-                    amount = budget_params.action_amount,
+                    amount = amount.amount,
                     reason = %reason,
                     "ta_external_action: business-metric budget hard limit exceeded, \
                      blocking before risk scoring"
                 );
-                return Ok((ActionOutcome::Blocked { reason }, None));
+                return Ok((ActionOutcome::Blocked { reason }, None, budget_report));
             }
             Ok(ReserveOutcome::Reserved {
                 reservation: held,
@@ -520,7 +547,7 @@ fn dispatch_auto_action_with_pipeline(
             Err(e) => {
                 tracing::error!(
                     action_type = %params.action_type,
-                    path = %ledger_path.display(),
+                    path = %resolved.ledger_path.display(),
                     error = %e,
                     "ta_external_action: could not reserve business-metric budget, \
                      refusing to execute"
@@ -528,11 +555,12 @@ fn dispatch_auto_action_with_pipeline(
                 return Err(McpError::internal_error(
                     format!(
                         "could not reserve {} {} of the business-metric budget for action \
-                         '{}', so it was not executed: {e}. Fix the ledger problem (or the \
-                         `ledger_path` in the action's budget) and call the action again",
-                        budget_params.action_amount,
-                        budget_params.guardrails.metric,
+                         '{}', so it was not executed: {e}. Fix the problem with the session \
+                         ledger at {} and call the action again",
+                        amount.amount,
+                        resolved.guardrails.metric,
                         params.action_type,
+                        resolved.ledger_path.display(),
                     ),
                     None,
                 ));
@@ -568,7 +596,7 @@ fn dispatch_auto_action_with_pipeline(
             );
         }
     }
-    result
+    result.map(|(outcome, pending)| (outcome, pending, budget_report))
 }
 
 /// Everything `dispatch_auto_action_with_pipeline` does after the budget
@@ -2161,7 +2189,7 @@ else:
             },
         };
 
-        let (outcome, pending) = dispatch_auto_action_with_pipeline(
+        let (outcome, pending, _budget) = dispatch_auto_action_with_pipeline(
             &state,
             dir.path(),
             &scope_deficit_params(token),
@@ -2222,7 +2250,7 @@ else:
 
         spawn_answer_thread(dir.path(), "deny");
 
-        let (outcome, pending) = dispatch_auto_action_with_pipeline(
+        let (outcome, pending, _budget) = dispatch_auto_action_with_pipeline(
             &state,
             dir.path(),
             &scope_deficit_params(token),
@@ -2270,7 +2298,7 @@ else:
             },
         };
 
-        let (outcome, pending) = dispatch_auto_action_with_pipeline(
+        let (outcome, pending, _budget) = dispatch_auto_action_with_pipeline(
             &state,
             dir.path(),
             &scope_deficit_params(token),
@@ -2338,7 +2366,7 @@ else:
         }
 
         spawn_answer_thread(dir.path(), "deny");
-        let (outcome, pending) = dispatch_auto_action_with_pipeline(
+        let (outcome, pending, _budget) = dispatch_auto_action_with_pipeline(
             &state,
             dir.path(),
             &params,
@@ -2519,10 +2547,13 @@ else:
 
     // ── Business-metric budget: reserve before execute, settle after ──────────
 
-    const BUDGET_LEDGER: &str = ".ta/budget-ledger.jsonl";
+    /// Where the gateway keeps the session's ledger: computed from operator
+    /// state, not a parameter.
+    const BUDGET_LEDGER: &str = ".ta/team-sessions/sess-1/budget-ledger.jsonl";
 
     /// A workspace whose `trade.execute` is a paper-trading plugin under the
     /// `auto` policy, as `adapter_plugin_low_risk_trade_auto_executes` sets up.
+    /// No budget is declared.
     fn budget_workspace() -> tempfile::TempDir {
         let dir = tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".ta")).unwrap();
@@ -2536,47 +2567,73 @@ else:
         dir
     }
 
+    /// Operator state for a team session `sess-1` with a 100 usd budget, and
+    /// the goal record (`test_goal_id()`) that links the caller to it.
+    fn declare_session_budget(root: &std::path::Path, amount_field: Option<&str>) {
+        let session_dir = root.join(".ta").join("team-sessions").join("sess-1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let state = json!({
+            "id": "sess-1",
+            "status": "active",
+            "config": {"budget": {
+                "metric": "usd",
+                "total": 100.0,
+                "amount_field": amount_field,
+            }},
+        });
+        std::fs::write(session_dir.join("state.json"), state.to_string()).unwrap();
+
+        let store = ta_goal::GoalRunStore::new(root.join(".ta").join("goals")).unwrap();
+        let mut goal = ta_goal::GoalRun::new(
+            "budgeted goal",
+            "trade",
+            "claude-code",
+            root.join("workspace"),
+            root.join("store"),
+        );
+        goal.goal_run_id = test_goal_id();
+        goal.team_session_id = Some("sess-1".to_string());
+        store.save(&goal).unwrap();
+    }
+
+    fn budgeted_workspace() -> tempfile::TempDir {
+        let dir = budget_workspace();
+        declare_session_budget(dir.path(), None);
+        dir
+    }
+
     /// A trade whose risk score passes the gate (`payload_amount` 100 scores 10;
-    /// 1000 scores 100 and is escalated) and that spends `budget_amount` of a
-    /// 100 budget.
-    fn budgeted_trade(
-        payload_amount: u32,
-        budget_amount: f64,
-        ledger: &str,
-    ) -> ExternalActionParams {
-        use crate::tools::human_verify::{BudgetActionParams, BudgetGuardrailParams};
+    /// 1000 scores 100 and is escalated) and that declares `budget_amount` of
+    /// the session's 100 budget.
+    fn budgeted_trade(payload_amount: u32, budget_amount: f64) -> ExternalActionParams {
         ExternalActionParams {
             action_type: "trade.execute".into(),
             payload: json!({"symbol": "ACME", "amount": payload_amount}),
             goal_run_id: None,
             target_uri: None,
             dry_run: false,
-            budget: Some(BudgetActionParams {
-                guardrails: BudgetGuardrailParams {
-                    metric: "usd".into(),
-                    total: 100.0,
-                    per_action_max_pct: None,
-                    soft_threshold_pct: None,
-                    objective: None,
-                },
-                action_amount: budget_amount,
-                ledger_path: ledger.into(),
-                action_label: "trade ACME".into(),
-            }),
+            budget: Some(
+                serde_json::from_value(json!({
+                    "action_amount": budget_amount,
+                    "action_label": "trade ACME",
+                }))
+                .unwrap(),
+            ),
             connector: None,
             session_token: None,
         }
     }
 
-    fn outcome_of(result: &CallToolResult) -> String {
+    fn body_of(result: &CallToolResult) -> serde_json::Value {
         let text = match &result.content[0].raw {
             RawContent::Text(t) => t.text.clone(),
             other => panic!("unexpected content: {other:?}"),
         };
-        serde_json::from_str::<serde_json::Value>(&text).unwrap()["outcome"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn outcome_of(result: &CallToolResult) -> String {
+        body_of(result)["outcome"].as_str().unwrap().to_string()
     }
 
     fn ledger_kinds(root: &std::path::Path) -> Vec<business_budget::LedgerEntryKind> {
@@ -2593,12 +2650,16 @@ else:
     #[test]
     fn executed_budgeted_action_commits_its_reservation() {
         use business_budget::LedgerEntryKind::{Commit, Reserve};
-        let dir = budget_workspace();
+        let dir = budgeted_workspace();
         let state = make_state(dir.path());
 
-        let result =
-            handle_external_action(&state, budgeted_trade(100, 60.0, BUDGET_LEDGER)).unwrap();
+        let result = handle_external_action(&state, budgeted_trade(100, 60.0)).unwrap();
         assert_eq!(outcome_of(&result), "executed");
+        let budget = &body_of(&result)["budget"];
+        assert_eq!(budget["status"], "enforced", "{budget}");
+        assert_eq!(budget["session"], "sess-1", "{budget}");
+        assert_eq!(budget["amount"], 60.0, "{budget}");
+        assert_eq!(budget["amount_source"], "agent_declared", "{budget}");
 
         assert_eq!(ledger_kinds(dir.path()), [Reserve, Commit]);
         assert_eq!(ledger_total(dir.path()), 60.0);
@@ -2610,12 +2671,11 @@ else:
     #[test]
     fn budgeted_action_captured_for_review_gives_its_budget_back() {
         use business_budget::LedgerEntryKind::{Release, Reserve};
-        let dir = budget_workspace();
+        let dir = budgeted_workspace();
         let state = make_state(dir.path());
 
         // Risk score 100 is escalated, so the trade never executes.
-        let result =
-            handle_external_action(&state, budgeted_trade(1000, 60.0, BUDGET_LEDGER)).unwrap();
+        let result = handle_external_action(&state, budgeted_trade(1000, 60.0)).unwrap();
         assert_eq!(outcome_of(&result), "captured_for_review");
 
         assert_eq!(ledger_kinds(dir.path()), [Reserve, Release]);
@@ -2625,7 +2685,7 @@ else:
     #[test]
     fn budgeted_action_whose_execution_fails_gives_its_budget_back() {
         use business_budget::LedgerEntryKind::{Release, Reserve};
-        let dir = budget_workspace();
+        let dir = budgeted_workspace();
         // Same plugin, but its `execute` call reports an error.
         std::fs::write(
             dir.path()
@@ -2644,7 +2704,7 @@ else:
         .unwrap();
         let state = make_state(dir.path());
 
-        let err = handle_external_action(&state, budgeted_trade(100, 60.0, BUDGET_LEDGER))
+        let err = handle_external_action(&state, budgeted_trade(100, 60.0))
             .expect_err("execution failure is an error");
         assert!(err.message.contains("action execution failed"), "{err:?}");
 
@@ -2654,13 +2714,12 @@ else:
 
     #[test]
     fn budgeted_action_over_the_remaining_budget_is_blocked_without_reserving() {
-        let dir = budget_workspace();
+        let dir = budgeted_workspace();
         let state = make_state(dir.path());
         business_budget::record_ledger_spend(&dir.path().join(BUDGET_LEDGER), "earlier", 70.0)
             .unwrap();
 
-        let result =
-            handle_external_action(&state, budgeted_trade(100, 60.0, BUDGET_LEDGER)).unwrap();
+        let result = handle_external_action(&state, budgeted_trade(100, 60.0)).unwrap();
         assert_eq!(outcome_of(&result), "blocked");
 
         assert_eq!(
@@ -2673,7 +2732,7 @@ else:
     #[test]
     fn concurrent_budgeted_actions_that_fit_the_budget_once_execute_exactly_one() {
         use business_budget::LedgerEntryKind::{Commit, Reserve};
-        let dir = budget_workspace();
+        let dir = budgeted_workspace();
         let state = make_state(dir.path());
         let threads = 6;
         let barrier = std::sync::Barrier::new(threads);
@@ -2688,8 +2747,7 @@ else:
                         TEST_RULES_STATE.with(|d| *d.borrow_mut() = rules_dir.clone());
                         barrier.wait();
                         let result =
-                            handle_external_action(state, budgeted_trade(100, 60.0, BUDGET_LEDGER))
-                                .unwrap();
+                            handle_external_action(state, budgeted_trade(100, 60.0)).unwrap();
                         outcome_of(&result)
                     })
                 })
@@ -2709,19 +2767,170 @@ else:
 
     #[test]
     fn budgeted_action_with_an_unusable_ledger_is_not_executed() {
-        let dir = budget_workspace();
+        let dir = budgeted_workspace();
         let state = make_state(dir.path());
-        // A regular file where the ledger's directory should be.
-        std::fs::write(dir.path().join(".ta/blocker"), b"not a directory").unwrap();
+        // A directory where the session's ledger file should be.
+        std::fs::create_dir_all(dir.path().join(BUDGET_LEDGER)).unwrap();
 
-        let err = handle_external_action(
-            &state,
-            budgeted_trade(100, 60.0, ".ta/blocker/budget-ledger.jsonl"),
-        )
-        .expect_err("the budget cannot be enforced without its ledger");
+        let err = handle_external_action(&state, budgeted_trade(100, 60.0))
+            .expect_err("the budget cannot be enforced without its ledger");
         assert!(
             err.message.contains("was not executed") && err.message.contains("budget-ledger.jsonl"),
             "{err:?}"
         );
+    }
+
+    // ── The budget's source is operator state, not the call ──────────────────
+
+    #[test]
+    fn an_action_that_omits_the_budget_is_refused_when_the_session_declares_one() {
+        let dir = budgeted_workspace();
+        let state = make_state(dir.path());
+        let mut params = budgeted_trade(100, 60.0);
+        params.budget = None;
+
+        let err = handle_external_action(&state, params)
+            .expect_err("omitting the budget must not bypass it");
+        assert!(err.message.contains("action_amount"), "{err:?}");
+        assert!(
+            !dir.path().join(BUDGET_LEDGER).exists(),
+            "nothing may be reserved or executed"
+        );
+    }
+
+    #[test]
+    fn a_budgeted_action_without_a_usable_amount_is_refused() {
+        let dir = budgeted_workspace();
+        let state = make_state(dir.path());
+        for budget in [
+            json!({"action_label": "trade ACME"}),
+            json!({"action_amount": null}),
+            json!({"action_amount": -60.0}),
+        ] {
+            let mut params = budgeted_trade(100, 60.0);
+            params.budget = Some(serde_json::from_value(budget.clone()).unwrap());
+            handle_external_action(&state, params).expect_err(&format!("{budget} must be refused"));
+        }
+        assert!(!dir.path().join(BUDGET_LEDGER).exists());
+    }
+
+    #[test]
+    fn an_agent_cannot_override_the_guardrails_or_relocate_the_ledger() {
+        // The old call shape no longer parses: there is no field through which
+        // an agent could name a fresh ledger, a total of 0, or its own limits.
+        for budget in [
+            json!({"guardrails": {"metric": "usd", "total": 1.0e9}, "action_amount": 1.0,
+                   "ledger_path": ".ta/fresh/budget-ledger.jsonl"}),
+            json!({"action_amount": 1.0, "ledger_path": ".ta/fresh/budget-ledger.jsonl"}),
+            json!({"action_amount": 1.0, "total": 1.0e9}),
+            json!({"action_amount": 1.0, "per_action_max_pct": 100.0}),
+        ] {
+            let call = json!({
+                "action_type": "trade.execute",
+                "payload": {"symbol": "ACME", "amount": 100},
+                "budget": budget,
+            });
+            let err = serde_json::from_value::<ExternalActionParams>(call).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{budget}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_total_and_ledger_are_the_operators_even_when_the_call_names_another_goal() {
+        use business_budget::LedgerEntryKind::{Commit, Reserve};
+        let dir = budgeted_workspace();
+        let state = make_state(dir.path());
+        // An agent-supplied goal_run_id is not the caller's identity.
+        let mut params = budgeted_trade(100, 60.0);
+        params.goal_run_id = Some(Uuid::new_v4().to_string());
+        let result = handle_external_action(&state, params).unwrap();
+        assert_eq!(outcome_of(&result), "executed");
+        assert_eq!(ledger_kinds(dir.path()), [Reserve, Commit]);
+
+        // The operator's total (100) bounds the next call: 60 + 60 > 100.
+        let blocked = handle_external_action(&state, budgeted_trade(100, 60.0)).unwrap();
+        assert_eq!(outcome_of(&blocked), "blocked");
+        assert_eq!(ledger_total(dir.path()), 60.0);
+    }
+
+    #[test]
+    fn an_action_whose_session_budget_cannot_be_resolved_is_refused() {
+        let dir = budgeted_workspace();
+        std::fs::remove_file(dir.path().join(".ta/team-sessions/sess-1/state.json")).unwrap();
+        let state = make_state(dir.path());
+
+        let err = handle_external_action(&state, budgeted_trade(100, 60.0))
+            .expect_err("an unresolvable budget fails closed");
+        assert!(err.message.contains("could not be resolved"), "{err:?}");
+        assert!(err.message.contains("sess-1"), "{err:?}");
+        assert!(!dir.path().join(BUDGET_LEDGER).exists());
+    }
+
+    #[test]
+    fn a_payload_amount_field_makes_the_payload_value_authoritative() {
+        use business_budget::LedgerEntryKind::{Commit, Reserve};
+        let dir = budget_workspace();
+        declare_session_budget(dir.path(), Some("/amount"));
+        let state = make_state(dir.path());
+
+        // Declared 1 against a payload amount of 100: refused, nothing reserved.
+        let err = handle_external_action(&state, budgeted_trade(100, 1.0))
+            .expect_err("a mismatching declared amount is refused");
+        assert!(err.message.contains("does not match"), "{err:?}");
+        assert!(!dir.path().join(BUDGET_LEDGER).exists());
+
+        // Omitting the declaration is fine: the payload value is charged.
+        let mut params = budgeted_trade(100, 0.0);
+        params.budget = Some(serde_json::from_value(json!({"action_label": "t"})).unwrap());
+        let result = handle_external_action(&state, params).unwrap();
+        assert_eq!(outcome_of(&result), "executed");
+        let budget = &body_of(&result)["budget"];
+        assert_eq!(budget["amount"], 100.0, "{budget}");
+        assert_eq!(budget["amount_source"], "payload", "{budget}");
+        assert_eq!(ledger_kinds(dir.path()), [Reserve, Commit]);
+        assert_eq!(ledger_total(dir.path()), 100.0);
+    }
+
+    #[test]
+    fn a_payload_without_the_configured_amount_field_is_refused() {
+        let dir = budget_workspace();
+        declare_session_budget(dir.path(), Some("/notional"));
+        let state = make_state(dir.path());
+
+        let err = handle_external_action(&state, budgeted_trade(100, 60.0))
+            .expect_err("no value at the configured pointer");
+        assert!(err.message.contains("/notional"), "{err:?}");
+        assert!(!dir.path().join(BUDGET_LEDGER).exists());
+    }
+
+    #[test]
+    fn an_action_in_a_goal_without_a_budget_reports_not_configured() {
+        let dir = budget_workspace();
+        let state = make_state(dir.path());
+
+        // The agent's own amount has nothing to be checked against: no ledger is
+        // written and the response says so.
+        let result = handle_external_action(&state, budgeted_trade(100, 60.0)).unwrap();
+        assert_eq!(outcome_of(&result), "executed");
+        assert_eq!(body_of(&result)["budget"], "not_configured");
+        assert!(!dir.path().join(BUDGET_LEDGER).exists());
+
+        let mut no_budget = budgeted_trade(100, 60.0);
+        no_budget.budget = None;
+        let result = handle_external_action(&state, no_budget).unwrap();
+        assert_eq!(body_of(&result)["budget"], "not_configured");
+    }
+
+    #[test]
+    fn a_dry_run_reports_that_the_budget_was_not_consulted() {
+        let dir = budgeted_workspace();
+        let state = make_state(dir.path());
+
+        let mut params = budgeted_trade(100, 60.0);
+        params.dry_run = true;
+        let result = handle_external_action(&state, params).unwrap();
+        assert_eq!(outcome_of(&result), "dry_run");
+        assert_eq!(body_of(&result)["budget"], "not_consulted");
+        assert!(!dir.path().join(BUDGET_LEDGER).exists());
     }
 }

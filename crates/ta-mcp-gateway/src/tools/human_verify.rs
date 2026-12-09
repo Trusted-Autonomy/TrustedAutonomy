@@ -44,9 +44,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use ta_decision::{decide, Decision, DecisionInput, DecisionThresholds, Verdict};
-use ta_policy::business_budget::{self, BudgetGuardrails, BudgetReservation, ReserveOutcome};
+use ta_policy::business_budget::{self, BudgetReservation, ReserveOutcome};
 use ta_session::workflow_session::AdvisorSecurity;
 
+use crate::budget_source::{
+    self, attach_report, clean_label, BudgetActionParams, BudgetReport, BudgetSource,
+};
 use crate::server::GatewayState;
 use crate::tools::human::{self, AskHumanParams};
 
@@ -56,10 +59,6 @@ fn default_response_hint() -> String {
 
 fn default_timeout() -> Option<u64> {
     Some(600)
-}
-
-fn default_budget_action_label() -> String {
-    "unlabeled action".to_string()
 }
 
 /// Workload type used to gate a credential-scope-elevation escalation
@@ -75,61 +74,6 @@ pub(crate) const CREDENTIAL_SCOPE_ELEVATION_WORKLOAD_TYPE: &str = "credential_sc
 /// triggering action and any immediate retry without leaving a long-lived
 /// elevated grant sitting in the vault.
 pub(crate) const SCOPE_ELEVATION_TOKEN_TTL_SECS: u64 = 900;
-
-/// A workflow's declared business-metric budget guardrail, as passed by an
-/// MCP tool caller (v0.17.5.2). Field-identical to
-/// `ta_policy::business_budget::BudgetGuardrails`, kept as a local mirror
-/// type so `ta-policy` doesn't need a `schemars`/`rmcp` dependency just to
-/// appear in a tool's JSON schema.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct BudgetGuardrailParams {
-    /// Arbitrary label for the unit being budgeted (e.g. "usd", "trade_count").
-    pub metric: String,
-    /// Total budget available for the session's lifetime, in `metric` units.
-    pub total: f64,
-    /// Hard limit: no single action may exceed this percentage of `total`.
-    #[serde(default)]
-    pub per_action_max_pct: Option<f64>,
-    /// Soft limit: cumulative spend crossing this percentage of `total`
-    /// forces `Escalate` regardless of the Decision gate's own verdict.
-    #[serde(default)]
-    pub soft_threshold_pct: Option<f64>,
-    /// Human-readable objective this budget serves.
-    #[serde(default)]
-    pub objective: Option<String>,
-}
-
-impl From<BudgetGuardrailParams> for BudgetGuardrails {
-    fn from(p: BudgetGuardrailParams) -> Self {
-        Self {
-            metric: p.metric,
-            total: p.total,
-            per_action_max_pct: p.per_action_max_pct,
-            soft_threshold_pct: p.soft_threshold_pct,
-            objective: p.objective,
-        }
-    }
-}
-
-/// A proposed budgeted action to check against a [`BudgetGuardrailParams`]
-/// before `ta_human_verify` runs its opinion/validator/decide pipeline
-/// (v0.17.5.2 items 3-4). The hard-limit check happens deterministically,
-/// before any of that probabilistic pipeline even starts; a soft-limit
-/// crossing forces the eventual Decision gate verdict to `Escalate`.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct BudgetActionParams {
-    /// The workflow's budget guardrails for this session.
-    pub guardrails: BudgetGuardrailParams,
-    /// Amount this action would consume, in `guardrails.metric` units.
-    pub action_amount: f64,
-    /// Path, relative to the workspace root, to the session's ledger JSONL
-    /// file (e.g. `.ta/team-sessions/<id>/budget-ledger.jsonl`).
-    pub ledger_path: String,
-    /// Free-text description of the action, recorded in the ledger if the
-    /// action is ultimately auto-approved.
-    #[serde(default = "default_budget_action_label")]
-    pub action_label: String,
-}
 
 /// Parameters for `ta_human_verify`. Field-identical to the legacy
 /// `AskHumanParams` so the deprecated `ta_ask_human` alias can forward
@@ -151,10 +95,10 @@ pub struct HumanVerifyParams {
     /// real human. Default: 600 (10 min).
     #[serde(default = "default_timeout")]
     pub timeout_secs: Option<u64>,
-    /// A business-metric budget guardrail check to run against this action,
-    /// before the opinion/validator/decide pipeline (v0.17.5.2). Absent for
-    /// non-budgeted questions — the legacy `ta_ask_human` alias never sets
-    /// this.
+    /// The part of a budgeted call the agent still supplies: the action's
+    /// amount and a label. The budget itself (limits, total, ledger) comes from
+    /// the goal's team session, never from this field. Required when that
+    /// session declares a budget; the legacy `ta_ask_human` alias never sets it.
     #[serde(default)]
     pub budget: Option<BudgetActionParams>,
 }
@@ -807,30 +751,50 @@ fn handle_human_verify_with_pipeline(
     // rejection: no confidence score ever overrides a hard limit, and it
     // never reaches the probabilistic pipeline (or a human) at all.
     //
+    // The budget comes from the operator's state (the goal's team session),
+    // never from the call: `resolve_for_caller` refuses when it cannot be
+    // resolved, and a goal whose session declares a budget must carry an
+    // amount. The agent chooses neither the guardrails nor the ledger.
+    //
     // The check and the reservation are one atomic step under the ledger's
     // file lock, so concurrent calls cannot both pass against the same
     // remaining budget. The reserved amount counts against the budget until
     // it is committed (auto-confirmed) or released (anything else) below.
+    let mut budget_report = BudgetReport::NotConfigured;
     let mut budget_soft_limit_reason: Option<String> = None;
     let mut reservation: Option<BudgetReservation> = None;
-    if let Some(budget_params) = params.budget.clone() {
-        validate_ledger_path(&budget_params.ledger_path)?;
-        let guardrails: BudgetGuardrails = budget_params.guardrails.clone().into();
-        let ledger_path = workspace_root.join(&budget_params.ledger_path);
+    if let BudgetSource::Declared(resolved) =
+        budget_source::resolve_for_caller(state, "ta_human_verify")?
+    {
+        let declared = params.budget.as_ref().and_then(|b| b.action_amount);
+        let amount = budget_source::resolve_amount(&resolved.guardrails, declared, None).map_err(
+            |reason| {
+                McpError::invalid_params(format!("ta_human_verify did not run: {reason}"), None)
+            },
+        )?;
+        let label = clean_label(
+            params
+                .budget
+                .as_ref()
+                .map(|b| b.action_label.as_str())
+                .unwrap_or_default(),
+        );
+        budget_report = BudgetReport::enforced(&resolved, &amount);
         match business_budget::reserve(
-            &ledger_path,
-            &guardrails,
-            &budget_params.action_label,
-            budget_params.action_amount,
+            &resolved.ledger_path,
+            &resolved.guardrails,
+            &label,
+            amount.amount,
         ) {
             Ok(ReserveOutcome::HardLimitExceeded(reason)) => {
                 tracing::warn!(
-                    metric = %guardrails.metric,
-                    amount = budget_params.action_amount,
+                    metric = %resolved.guardrails.metric,
+                    amount = amount.amount,
                     reason = %reason,
                     "ta_human_verify: business-metric budget hard limit exceeded, rejecting before any verify pass"
                 );
-                return reject_for_budget_hard_limit(&params, &reason);
+                return reject_for_budget_hard_limit(&params, &reason)
+                    .map(|r| attach_report(r, &budget_report));
             }
             Ok(ReserveOutcome::Reserved {
                 reservation: held,
@@ -838,8 +802,8 @@ fn handle_human_verify_with_pipeline(
             }) => {
                 if let Some(reason) = &soft_limit {
                     tracing::info!(
-                        metric = %guardrails.metric,
-                        amount = budget_params.action_amount,
+                        metric = %resolved.guardrails.metric,
+                        amount = amount.amount,
                         reason = %reason,
                         "ta_human_verify: business-metric budget soft threshold crossed"
                     );
@@ -851,17 +815,19 @@ fn handle_human_verify_with_pipeline(
             // is not answered (fail closed).
             Err(e) => {
                 tracing::error!(
-                    metric = %guardrails.metric,
-                    path = %ledger_path.display(),
+                    metric = %resolved.guardrails.metric,
+                    path = %resolved.ledger_path.display(),
                     error = %e,
                     "ta_human_verify: could not reserve business-metric budget, refusing to proceed"
                 );
                 return Err(McpError::internal_error(
                     format!(
                         "could not reserve {} {} of the business-metric budget, so \
-                         ta_human_verify did not run: {e}. Fix the ledger problem (or the \
-                         `ledger_path` in the budget) and call ta_human_verify again",
-                        budget_params.action_amount, guardrails.metric,
+                         ta_human_verify did not run: {e}. Fix the problem with the session \
+                         ledger at {} and call ta_human_verify again",
+                        amount.amount,
+                        resolved.guardrails.metric,
+                        resolved.ledger_path.display(),
                     ),
                     None,
                 ));
@@ -895,7 +861,7 @@ fn handle_human_verify_with_pipeline(
             );
         }
     }
-    result
+    result.map(|r| attach_report(r, &budget_report))
 }
 
 /// Everything `handle_human_verify_with_pipeline` does after the budget
@@ -1046,45 +1012,6 @@ fn verify_after_budget_gate(
         validator.reasoning,
     );
     escalate_to_human(state, params, Some(extra_context))
-}
-
-/// Rejects an agent-supplied `budget.ledger_path` that could escape
-/// `workspace_root` (v0.17.5.2). `ledger_path` is joined directly onto
-/// `workspace_root` before every ledger read/write — `Path::join` discards
-/// the base entirely when the right-hand side is absolute, and `..`
-/// segments walk out of the workspace, so an unvalidated value would let a
-/// tool caller read or write an arbitrary file on disk. Same traversal
-/// pattern already guarded against in `ta-policy::engine`'s target-URI
-/// check and `unity.rs`'s path-component validator — reused here rather
-/// than reinvented, adapted to allow the legitimate multi-segment relative
-/// paths this parameter needs (e.g. `.ta/team-sessions/<id>/budget-ledger.jsonl`).
-pub(crate) fn validate_ledger_path(path: &str) -> Result<(), McpError> {
-    // `Path::is_absolute()` alone isn't platform-parity-safe here: a
-    // Unix-style absolute path like "/etc/evil.jsonl" has no drive letter,
-    // so on Windows `is_absolute()` returns false for it (it reads as
-    // "root of the current drive", not absolute) — confirmed failing in CI
-    // (Windows Build) on exactly this input. A leading '/' or '\\' is
-    // rejected explicitly, on every platform, regardless of what
-    // `is_absolute()` reports for it locally.
-    let starts_with_root_separator = path.starts_with('/') || path.starts_with('\\');
-    if path.is_empty()
-        || path.contains("..")
-        || path.contains("%2e%2e")
-        || path.contains("%2E%2E")
-        || starts_with_root_separator
-        || Path::new(path).is_absolute()
-    {
-        return Err(McpError::invalid_params(
-            format!(
-                "invalid_parameter: 'budget.ledger_path' must be a relative path within the \
-                 workspace, with no '..' traversal segments and no leading path separator. \
-                 Got: {:?}. Use a path like '.ta/team-sessions/<id>/budget-ledger.jsonl'.",
-                path
-            ),
-            None,
-        ));
-    }
-    Ok(())
 }
 
 /// Deterministic rejection for a business-metric budget hard-limit
@@ -1583,17 +1510,50 @@ mod tests {
         }
     }
 
-    fn budget_guardrails(
+    /// What the agent still supplies for a budgeted call: an amount and a label.
+    fn declared_amount(amount: f64, label: &str) -> BudgetActionParams {
+        serde_json::from_value(serde_json::json!({
+            "action_amount": amount,
+            "action_label": label,
+        }))
+        .unwrap()
+    }
+
+    /// Operator state for a budgeted team session `sess-1` (1000 usd total) in
+    /// the project root, and a goal record for `test_goal_id()` linked to it.
+    fn declare_session_budget(
+        root: &Path,
         per_action_max_pct: Option<f64>,
         soft_threshold_pct: Option<f64>,
-    ) -> BudgetGuardrailParams {
-        BudgetGuardrailParams {
-            metric: "usd".to_string(),
-            total: 1000.0,
-            per_action_max_pct,
-            soft_threshold_pct,
-            objective: Some("generate income > 2x within 6 months after fees".to_string()),
-        }
+        amount_field: Option<&str>,
+    ) {
+        let session_dir = root.join(".ta").join("team-sessions").join("sess-1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let state = serde_json::json!({
+            "id": "sess-1",
+            "status": "active",
+            "config": {"budget": {
+                "metric": "usd",
+                "total": 1000.0,
+                "per_action_max_pct": per_action_max_pct,
+                "soft_threshold_pct": soft_threshold_pct,
+                "objective": "generate income > 2x within 6 months after fees",
+                "amount_field": amount_field,
+            }},
+        });
+        std::fs::write(session_dir.join("state.json"), state.to_string()).unwrap();
+
+        let store = ta_goal::GoalRunStore::new(root.join(".ta").join("goals")).unwrap();
+        let mut goal = ta_goal::GoalRun::new(
+            "budgeted goal",
+            "trade",
+            "claude-code",
+            root.join("workspace"),
+            root.join("store"),
+        );
+        goal.goal_run_id = test_goal_id();
+        goal.team_session_id = Some("sess-1".to_string());
+        store.save(&goal).unwrap();
     }
 
     #[test]
@@ -1627,58 +1587,154 @@ mod tests {
         assert!(audit.contains("docs"), "got: {}", audit);
     }
 
-    #[test]
-    fn budget_ledger_path_with_traversal_is_rejected() {
-        let dir = tempdir().unwrap();
-        write_routing_decision(dir.path(), "trading", "auto");
-        let state = make_state(dir.path());
+    fn passing_pipeline(confidence: f64, risk_score: u32) -> FakePipeline {
+        FakePipeline {
+            opinion: OpinionResult {
+                answer: "Yes, buy it.".to_string(),
+                reasoning: "Solid.".to_string(),
+                confidence,
+            },
+            validator: ValidatorResult {
+                verdict: Verdict::Pass,
+                risk_score,
+                confidence,
+                reasoning: "Low risk.".to_string(),
+            },
+        }
+    }
 
-        let mut params = base_params();
-        params.budget = Some(BudgetActionParams {
-            guardrails: budget_guardrails(Some(10.0), Some(80.0)),
-            action_amount: 50.0,
-            ledger_path: "../../../../tmp/evil-ledger.jsonl".to_string(),
-            action_label: "buy AAPL".to_string(),
-        });
-
-        let err = handle_human_verify_with_pipeline(&state, params, &MustNotBeCalledPipeline)
-            .expect_err("traversal path must be rejected before any pipeline or ledger access");
-        assert!(err.message.contains("ledger_path"), "got: {}", err.message);
+    fn session_ledger(dir: &Path) -> PathBuf {
+        dir.join(".ta")
+            .join("team-sessions")
+            .join("sess-1")
+            .join("budget-ledger.jsonl")
     }
 
     #[test]
-    fn budget_ledger_path_absolute_is_rejected() {
+    fn budgeted_goal_without_a_budget_param_is_refused_and_nothing_runs() {
         let dir = tempdir().unwrap();
         write_routing_decision(dir.path(), "trading", "auto");
+        declare_session_budget(dir.path(), Some(10.0), Some(80.0), None);
+        let state = make_state(dir.path());
+
+        let err =
+            handle_human_verify_with_pipeline(&state, base_params(), &MustNotBeCalledPipeline)
+                .expect_err("omitting the budget must not bypass it");
+        assert!(
+            err.message.contains("action_amount"),
+            "got: {}",
+            err.message
+        );
+        assert!(!session_ledger(dir.path()).exists());
+    }
+
+    #[test]
+    fn budgeted_goal_refuses_a_missing_or_negative_amount() {
+        let dir = tempdir().unwrap();
+        write_routing_decision(dir.path(), "trading", "auto");
+        declare_session_budget(dir.path(), Some(10.0), Some(80.0), None);
+        let state = make_state(dir.path());
+
+        for budget in [
+            serde_json::json!({"action_label": "buy AAPL"}),
+            serde_json::json!({"action_amount": null}),
+            serde_json::json!({"action_amount": -50.0}),
+        ] {
+            let mut params = base_params();
+            params.budget = Some(serde_json::from_value(budget.clone()).unwrap());
+            handle_human_verify_with_pipeline(&state, params, &MustNotBeCalledPipeline)
+                .expect_err(&format!("{budget} must be refused"));
+        }
+        assert!(!session_ledger(dir.path()).exists());
+    }
+
+    #[test]
+    fn an_agent_cannot_pass_its_own_guardrails_total_or_ledger() {
+        // The old call shape (guardrails + ledger_path) no longer parses, so an
+        // agent cannot point at a fresh ledger or a total of its choosing.
+        let call = serde_json::json!({
+            "question": "Should we buy?",
+            "budget": {
+                "guardrails": {"metric": "usd", "total": 1.0e9},
+                "action_amount": 50.0,
+                "ledger_path": ".ta/fresh/budget-ledger.jsonl",
+            },
+        });
+        let err = serde_json::from_value::<HumanVerifyParams>(call).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "got: {err}");
+    }
+
+    #[test]
+    fn budgeted_goal_whose_session_state_is_missing_is_refused() {
+        let dir = tempdir().unwrap();
+        write_routing_decision(dir.path(), "trading", "auto");
+        declare_session_budget(dir.path(), None, None, None);
+        std::fs::remove_file(dir.path().join(".ta/team-sessions/sess-1/state.json")).unwrap();
         let state = make_state(dir.path());
 
         let mut params = base_params();
-        params.budget = Some(BudgetActionParams {
-            guardrails: budget_guardrails(Some(10.0), Some(80.0)),
-            action_amount: 50.0,
-            ledger_path: "/etc/evil-ledger.jsonl".to_string(),
-            action_label: "buy AAPL".to_string(),
-        });
-
+        params.budget = Some(declared_amount(50.0, "buy AAPL"));
         let err = handle_human_verify_with_pipeline(&state, params, &MustNotBeCalledPipeline)
-            .expect_err("absolute path must be rejected before any pipeline or ledger access");
-        assert!(err.message.contains("ledger_path"), "got: {}", err.message);
+            .expect_err("an unresolvable budget fails closed");
+        assert!(
+            err.message.contains("could not be resolved"),
+            "got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn unidentified_caller_with_an_active_budgeted_session_is_refused() {
+        let dir = tempdir().unwrap();
+        write_routing_decision(dir.path(), "trading", "auto");
+        declare_session_budget(dir.path(), None, None, None);
+        // No agent session: the calling goal cannot be told.
+        let state = Arc::new(Mutex::new(
+            GatewayState::new(GatewayConfig::for_project(dir.path())).unwrap(),
+        ));
+
+        let mut params = base_params();
+        params.budget = Some(declared_amount(1.0, "x"));
+        let err = handle_human_verify_with_pipeline(&state, params, &MustNotBeCalledPipeline)
+            .expect_err("cannot be shown to be outside the budget");
+        assert!(err.message.contains("sess-1"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn deprecated_ask_human_alias_is_refused_for_a_budgeted_goal() {
+        let dir = tempdir().unwrap();
+        write_routing_decision(dir.path(), "trading", "auto");
+        declare_session_budget(dir.path(), None, None, None);
+        let state = make_state(dir.path());
+
+        let err = handle_ask_human_deprecated(
+            &state,
+            AskHumanParams {
+                question: "Should we buy?".to_string(),
+                context: None,
+                response_hint: "yes_no".to_string(),
+                choices: vec![],
+                timeout_secs: Some(1),
+            },
+        )
+        .expect_err("the alias carries no amount, so it cannot spend a budget");
+        assert!(
+            err.message.contains("action_amount"),
+            "got: {}",
+            err.message
+        );
     }
 
     #[test]
     fn budget_action_exceeding_hard_per_action_cap_is_rejected_before_any_verify_pass_runs() {
         let dir = tempdir().unwrap();
         write_routing_decision(dir.path(), "trading", "auto");
+        // 10% of the operator's 1000 total = 100 cap; 500 exceeds it.
+        declare_session_budget(dir.path(), Some(10.0), Some(80.0), None);
         let state = make_state(dir.path());
 
         let mut params = base_params();
-        params.budget = Some(BudgetActionParams {
-            // 10% of 1000 = 100 cap; 500 exceeds it.
-            guardrails: budget_guardrails(Some(10.0), Some(80.0)),
-            action_amount: 500.0,
-            ledger_path: ".ta/team-sessions/sess-1/budget-ledger.jsonl".to_string(),
-            action_label: "buy AAPL".to_string(),
-        });
+        params.budget = Some(declared_amount(500.0, "buy AAPL"));
 
         // MustNotBeCalledPipeline panics if the opinion/validator pass ever
         // runs — proves the hard-limit pre-gate short-circuits before any
@@ -1693,16 +1749,11 @@ mod tests {
             text
         );
         assert!(text.contains("\"auto_confirmed\":false"), "got: {}", text);
+        assert!(text.contains("\"status\":\"enforced\""), "got: {}", text);
 
         // No ledger entry recorded for a rejected action.
-        let ledger_path = dir
-            .path()
-            .join(".ta")
-            .join("team-sessions")
-            .join("sess-1")
-            .join("budget-ledger.jsonl");
         assert!(
-            !ledger_path.exists(),
+            !session_ledger(dir.path()).exists(),
             "rejected action must not touch the ledger"
         );
     }
@@ -1711,44 +1762,23 @@ mod tests {
     fn budget_soft_threshold_crossing_forces_escalate_despite_high_confidence() {
         let dir = tempdir().unwrap();
         write_routing_decision(dir.path(), "trading", "auto");
+        declare_session_budget(dir.path(), Some(10.0), Some(80.0), None);
         let state = make_state(dir.path());
 
         // Pre-seed the ledger at 750/1000 spent; an 80 action crosses the
         // 80% (800) soft threshold but stays within the 100 per-action cap
         // and the 1000 total.
-        let ledger_path = dir
-            .path()
-            .join(".ta")
-            .join("team-sessions")
-            .join("sess-1")
-            .join("budget-ledger.jsonl");
+        let ledger_path = session_ledger(dir.path());
         ta_policy::business_budget::record_ledger_spend(&ledger_path, "prior trade", 750.0)
             .unwrap();
 
         let mut params = base_params();
-        params.budget = Some(BudgetActionParams {
-            guardrails: budget_guardrails(Some(10.0), Some(80.0)),
-            action_amount: 80.0,
-            ledger_path: ".ta/team-sessions/sess-1/budget-ledger.jsonl".to_string(),
-            action_label: "buy TSLA".to_string(),
-        });
+        params.budget = Some(declared_amount(80.0, "buy TSLA"));
 
         // Deliberately high confidence / low risk / Pass verdict: decide()
         // alone would return Commit. The soft-limit override must still
         // force Escalate.
-        let pipeline = FakePipeline {
-            opinion: OpinionResult {
-                answer: "Yes, buy it.".to_string(),
-                reasoning: "Strong signal.".to_string(),
-                confidence: 0.99,
-            },
-            validator: ValidatorResult {
-                verdict: Verdict::Pass,
-                risk_score: 1,
-                confidence: 0.99,
-                reasoning: "Very confident.".to_string(),
-            },
-        };
+        let pipeline = passing_pipeline(0.99, 1);
 
         spawn_answer_thread(dir.path(), "human confirmed");
         let result = handle_human_verify_with_pipeline(&state, params, &pipeline)
@@ -1780,41 +1810,27 @@ mod tests {
     fn budget_action_within_limits_auto_confirms_and_appends_ledger_entry() {
         let dir = tempdir().unwrap();
         write_routing_decision(dir.path(), "trading", "auto");
+        declare_session_budget(dir.path(), Some(10.0), Some(80.0), None);
         let state = make_state(dir.path());
 
         let mut params = base_params();
-        params.budget = Some(BudgetActionParams {
-            guardrails: budget_guardrails(Some(10.0), Some(80.0)),
-            action_amount: 50.0,
-            ledger_path: ".ta/team-sessions/sess-1/budget-ledger.jsonl".to_string(),
-            action_label: "buy AAPL".to_string(),
-        });
-        let pipeline = FakePipeline {
-            opinion: OpinionResult {
-                answer: "Yes, buy it.".to_string(),
-                reasoning: "Solid.".to_string(),
-                confidence: 0.95,
-            },
-            validator: ValidatorResult {
-                verdict: Verdict::Pass,
-                risk_score: 5,
-                confidence: 0.95,
-                reasoning: "Low risk.".to_string(),
-            },
-        };
+        params.budget = Some(declared_amount(50.0, "buy AAPL"));
+        let pipeline = passing_pipeline(0.95, 5);
 
         let result =
             handle_human_verify_with_pipeline(&state, params, &pipeline).expect("should succeed");
         let text = content_text(&result);
         assert!(text.contains("\"auto_confirmed\":true"), "got: {}", text);
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["budget"]["status"], "enforced", "got: {text}");
+        assert_eq!(body["budget"]["session"], "sess-1", "got: {text}");
+        assert_eq!(body["budget"]["amount"], 50.0, "got: {text}");
+        assert_eq!(
+            body["budget"]["amount_source"], "agent_declared",
+            "got: {text}"
+        );
 
-        let ledger_path = dir
-            .path()
-            .join(".ta")
-            .join("team-sessions")
-            .join("sess-1")
-            .join("budget-ledger.jsonl");
-        let entries = ta_policy::business_budget::read_ledger_entries(&ledger_path);
+        let entries = ta_policy::business_budget::read_ledger_entries(&session_ledger(dir.path()));
         use ta_policy::business_budget::LedgerEntryKind::{Commit, Reserve};
         let kinds: Vec<_> = entries.iter().map(|e| e.kind).collect();
         assert_eq!(kinds, [Reserve, Commit]);
@@ -1824,32 +1840,29 @@ mod tests {
     }
 
     #[test]
+    fn question_in_a_goal_without_a_budget_reports_not_configured() {
+        let dir = tempdir().unwrap();
+        write_routing_decision(dir.path(), "docs", "auto");
+        let state = make_state(dir.path());
+
+        let result =
+            handle_human_verify_with_pipeline(&state, base_params(), &passing_pipeline(0.95, 5))
+                .expect("should succeed");
+        let body: serde_json::Value = serde_json::from_str(&content_text(&result)).unwrap();
+        assert_eq!(body["budget"], "not_configured", "got: {body}");
+    }
+
+    #[test]
     fn concurrent_budget_questions_that_fit_the_budget_once_confirm_exactly_one() {
         let dir = tempdir().unwrap();
         write_routing_decision(dir.path(), "trading", "auto");
+        declare_session_budget(dir.path(), Some(10.0), None, None);
         let state = make_state(dir.path());
-        let ledger_path = dir
-            .path()
-            .join(".ta")
-            .join("team-sessions")
-            .join("sess-1")
-            .join("budget-ledger.jsonl");
+        let ledger_path = session_ledger(dir.path());
         // 900 of 1000 spent: one more 60 fits, two do not.
         ta_policy::business_budget::record_ledger_spend(&ledger_path, "prior trades", 900.0)
             .unwrap();
-        let pipeline = FakePipeline {
-            opinion: OpinionResult {
-                answer: "Yes.".to_string(),
-                reasoning: "Solid.".to_string(),
-                confidence: 0.95,
-            },
-            validator: ValidatorResult {
-                verdict: Verdict::Pass,
-                risk_score: 5,
-                confidence: 0.95,
-                reasoning: "Low risk.".to_string(),
-            },
-        };
+        let pipeline = passing_pipeline(0.95, 5);
         let threads = 6;
         let barrier = std::sync::Barrier::new(threads);
 
@@ -1859,12 +1872,7 @@ mod tests {
                     let (state, pipeline, barrier) = (&state, &pipeline, &barrier);
                     s.spawn(move || {
                         let mut params = base_params();
-                        params.budget = Some(BudgetActionParams {
-                            guardrails: budget_guardrails(Some(10.0), None),
-                            action_amount: 60.0,
-                            ledger_path: ".ta/team-sessions/sess-1/budget-ledger.jsonl".to_string(),
-                            action_label: "buy AAPL".to_string(),
-                        });
+                        params.budget = Some(declared_amount(60.0, "buy AAPL"));
                         barrier.wait();
                         let result = handle_human_verify_with_pipeline(state, params, pipeline)
                             .expect("each call gets an answer");
@@ -1902,36 +1910,14 @@ mod tests {
     fn budget_question_with_an_unusable_ledger_is_not_answered() {
         let dir = tempdir().unwrap();
         write_routing_decision(dir.path(), "trading", "auto");
+        declare_session_budget(dir.path(), Some(10.0), Some(80.0), None);
         let state = make_state(dir.path());
         // A directory where the ledger file should be.
-        let ledger_dir = dir
-            .path()
-            .join(".ta")
-            .join("team-sessions")
-            .join("sess-1")
-            .join("budget-ledger.jsonl");
-        std::fs::create_dir_all(&ledger_dir).unwrap();
+        std::fs::create_dir_all(session_ledger(dir.path())).unwrap();
 
         let mut params = base_params();
-        params.budget = Some(BudgetActionParams {
-            guardrails: budget_guardrails(Some(10.0), Some(80.0)),
-            action_amount: 50.0,
-            ledger_path: ".ta/team-sessions/sess-1/budget-ledger.jsonl".to_string(),
-            action_label: "buy AAPL".to_string(),
-        });
-        let pipeline = FakePipeline {
-            opinion: OpinionResult {
-                answer: "Yes.".to_string(),
-                reasoning: "Solid.".to_string(),
-                confidence: 0.95,
-            },
-            validator: ValidatorResult {
-                verdict: Verdict::Pass,
-                risk_score: 5,
-                confidence: 0.95,
-                reasoning: "Low risk.".to_string(),
-            },
-        };
+        params.budget = Some(declared_amount(50.0, "buy AAPL"));
+        let pipeline = passing_pipeline(0.95, 5);
 
         let err = handle_human_verify_with_pipeline(&state, params, &pipeline)
             .expect_err("the budget cannot be enforced without its ledger");
