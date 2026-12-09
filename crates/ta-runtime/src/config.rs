@@ -25,6 +25,8 @@
 //
 // The binary speaks the JSON-over-stdio runtime plugin protocol (see
 // `plugin.rs`).  An `ExternalRuntimeAdapter` wraps it as a `RuntimeAdapter`.
+// Calls to a plugin have progress-based deadlines set by `plugin_timeouts` in
+// the same `runtime:` block (see `plugin::PluginTimeouts`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -35,7 +37,7 @@ use tracing::{debug, warn};
 
 use crate::adapter::{RuntimeAdapter, RuntimeError};
 use crate::bare_process::BareProcessRuntime;
-use crate::plugin::ExternalRuntimeAdapter;
+use crate::plugin::{ExternalRuntimeAdapter, PluginTimeouts};
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -58,6 +60,18 @@ pub struct RuntimeConfig {
     /// For process: currently unused (reserved for future cgroup config).
     #[serde(default)]
     pub options: HashMap<String, serde_json::Value>,
+
+    /// Deadlines for calls to an external runtime plugin (ignored by the
+    /// built-in `process` runtime). Every key is optional.
+    ///
+    /// ```yaml
+    /// runtime:
+    ///   name: oci
+    ///   plugin_timeouts:
+    ///     spawn_idle_secs: 900
+    /// ```
+    #[serde(default)]
+    pub plugin_timeouts: PluginTimeouts,
 }
 
 fn default_runtime_name() -> String {
@@ -70,6 +84,7 @@ impl RuntimeConfig {
         RuntimeConfig {
             name: "process".to_string(),
             options: HashMap::new(),
+            plugin_timeouts: PluginTimeouts::default(),
         }
     }
 }
@@ -88,6 +103,8 @@ pub struct RuntimeRegistry {
     adapters: HashMap<String, Arc<dyn RuntimeAdapter>>,
     /// Plugin search paths.  Appended in priority order.
     plugin_dirs: Vec<PathBuf>,
+    /// Deadlines for the plugins started by `resolve()`.
+    plugin_timeouts: PluginTimeouts,
 }
 
 impl RuntimeRegistry {
@@ -96,6 +113,7 @@ impl RuntimeRegistry {
         let mut reg = RuntimeRegistry {
             adapters: HashMap::new(),
             plugin_dirs: Vec::new(),
+            plugin_timeouts: PluginTimeouts::default(),
         };
         reg.register(Arc::new(BareProcessRuntime::new()));
         reg
@@ -109,6 +127,13 @@ impl RuntimeRegistry {
     /// Add a directory to search for runtime plugin binaries.
     pub fn add_plugin_dir(&mut self, dir: impl Into<PathBuf>) {
         self.plugin_dirs.push(dir.into());
+    }
+
+    /// Deadlines applied to every plugin this registry starts (from the
+    /// agent's `runtime.plugin_timeouts`).
+    pub fn with_plugin_timeouts(mut self, timeouts: PluginTimeouts) -> Self {
+        self.plugin_timeouts = timeouts;
+        self
     }
 
     /// Resolve a runtime by name.
@@ -130,14 +155,34 @@ impl RuntimeRegistry {
         let binary_name = format!("ta-runtime-{}", name);
         debug!(runtime = name, binary = %binary_name, "Searching for runtime plugin binary");
 
-        // Plugin directories first (in order), then $PATH.
+        // Plugin directories first (in order), then $PATH. A plugin that is
+        // found but fails to start is reported with its own error (a handshake
+        // timeout names the config key to raise), not as "not found"; later
+        // candidates are still tried.
+        let mut first_failure: Option<RuntimeError> = None;
+        let mut note_failure = |location: &str, path: &std::path::Path, e: RuntimeError| {
+            warn!(
+                runtime = name,
+                path = %path.display(),
+                "Runtime plugin found {location} but did not start: {e}"
+            );
+            first_failure.get_or_insert(RuntimeError::PluginError(format!(
+                "runtime plugin '{name}' ({}) found {location} did not start: {e}",
+                path.display()
+            )));
+        };
+
         for dir in &self.plugin_dirs {
             let candidate = dir.join(&binary_name);
             if candidate.exists() {
                 debug!(path = %candidate.display(), "Found runtime plugin in plugin dir");
-                match ExternalRuntimeAdapter::new(&candidate, name) {
+                match ExternalRuntimeAdapter::new_with_timeouts(
+                    &candidate,
+                    name,
+                    &self.plugin_timeouts,
+                ) {
                     Ok(adapter) => return Ok(Arc::new(adapter)),
-                    Err(e) => warn!("Runtime plugin {} found but handshake failed: {}", name, e),
+                    Err(e) => note_failure("in a plugin directory", &candidate, e),
                 }
             }
         }
@@ -145,10 +190,14 @@ impl RuntimeRegistry {
         // $PATH search.
         if let Ok(path) = which::which(&binary_name) {
             debug!(path = %path.display(), "Found runtime plugin on $PATH");
-            match ExternalRuntimeAdapter::new(&path, name) {
+            match ExternalRuntimeAdapter::new_with_timeouts(&path, name, &self.plugin_timeouts) {
                 Ok(adapter) => return Ok(Arc::new(adapter)),
-                Err(e) => warn!("Runtime plugin {} on $PATH handshake failed: {}", name, e),
+                Err(e) => note_failure("on $PATH", &path, e),
             }
+        }
+
+        if let Some(failure) = first_failure {
+            return Err(failure);
         }
 
         Err(RuntimeError::NotAvailable(format!(
@@ -290,6 +339,7 @@ mod tests {
     fn runtime_config_default_is_process() {
         let cfg: RuntimeConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.name, "process");
+        assert_eq!(cfg.plugin_timeouts, PluginTimeouts::default());
     }
 
     #[test]
@@ -297,5 +347,80 @@ mod tests {
         let cfg = RuntimeConfig::bare_process();
         assert_eq!(cfg.name, "process");
         assert!(cfg.options.is_empty());
+        assert_eq!(cfg.plugin_timeouts, PluginTimeouts::default());
+    }
+
+    #[test]
+    fn runtime_config_reads_plugin_timeouts_from_yaml_and_keeps_other_defaults() {
+        let cfg: RuntimeConfig = serde_yaml::from_str(
+            "name: oci\nplugin_timeouts:\n  spawn_idle_secs: 900\n  max_call_secs: 7200\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.name, "oci");
+        assert_eq!(cfg.plugin_timeouts.spawn_idle_secs, 900);
+        assert_eq!(cfg.plugin_timeouts.max_call_secs, 7200);
+        assert_eq!(
+            cfg.plugin_timeouts.call_idle_secs,
+            PluginTimeouts::default().call_idle_secs
+        );
+        assert_eq!(
+            cfg.plugin_timeouts.handshake_idle_secs,
+            PluginTimeouts::default().handshake_idle_secs
+        );
+    }
+
+    #[cfg(unix)]
+    mod plugin_failures {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn script(dir: &std::path::Path, name: &str, body: &str) {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        #[test]
+        fn resolve_reports_why_a_found_plugin_failed_instead_of_not_available() {
+            let dir = tempfile::tempdir().unwrap();
+            // Found, but never answers the handshake.
+            script(dir.path(), "ta-runtime-mute", "sleep 30");
+            let mut reg = RuntimeRegistry::new().with_plugin_timeouts(PluginTimeouts {
+                handshake_idle_secs: 1,
+                ..PluginTimeouts::default()
+            });
+            reg.add_plugin_dir(dir.path());
+
+            let Err(err) = reg.resolve("mute") else {
+                panic!("a plugin that never answers must not resolve");
+            };
+            let RuntimeError::PluginError(msg) = err else {
+                panic!("expected the plugin's own failure, got: {err}");
+            };
+            assert!(msg.contains("'mute'"), "{msg}");
+            assert!(msg.contains("ta-runtime-mute"), "names the binary: {msg}");
+            assert!(
+                msg.contains("runtime.plugin_timeouts.handshake_idle_secs"),
+                "names the key to change: {msg}"
+            );
+        }
+
+        #[test]
+        fn resolve_rejects_invalid_plugin_timeouts_with_the_key_name() {
+            let dir = tempfile::tempdir().unwrap();
+            script(dir.path(), "ta-runtime-any", "sleep 30");
+            let mut reg = RuntimeRegistry::new().with_plugin_timeouts(PluginTimeouts {
+                call_idle_secs: 0,
+                ..PluginTimeouts::default()
+            });
+            reg.add_plugin_dir(dir.path());
+            let Err(RuntimeError::PluginError(msg)) = reg.resolve("any") else {
+                panic!("zero timeouts must be rejected");
+            };
+            assert!(
+                msg.contains("runtime.plugin_timeouts.call_idle_secs"),
+                "{msg}"
+            );
+        }
     }
 }
