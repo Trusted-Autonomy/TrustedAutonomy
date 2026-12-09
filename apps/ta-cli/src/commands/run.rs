@@ -5340,8 +5340,7 @@ pub fn execute(
     // 6b. Pre-draft verification gate (v0.10.8).
     //     Runs [verify] commands from workflow.toml before creating the draft.
     let verification_warnings = if !skip_verify {
-        let workflow_toml = staging_path.join(".ta/workflow.toml");
-        let workflow_config = ta_submit::WorkflowConfig::load_or_default(&workflow_toml);
+        let workflow_config = super::verify::load_trusted_workflow(&config.workspace_root);
 
         if !workflow_config.verify.commands.is_empty() {
             let mut result =
@@ -5654,8 +5653,7 @@ pub fn execute(
     //     These are hard-evidence checks embedded in the DraftPackage.
     //     Non-zero exit code blocks `ta draft approve` unless --override is passed.
     let validation_log = {
-        let workflow_toml = staging_path.join(".ta/workflow.toml");
-        let workflow_config = ta_submit::WorkflowConfig::load_or_default(&workflow_toml);
+        let workflow_config = super::verify::load_trusted_workflow(&config.workspace_root);
 
         if workflow_config.required_checks.is_empty() {
             vec![]
@@ -5728,8 +5726,7 @@ pub fn execute(
     // 6d. Run supervisor agent for goal alignment and constitution review (v0.13.17.4).
     //     Runs after required_checks, before draft build. Falls back to warn on failure.
     let supervisor_review = {
-        let workflow_toml = staging_path.join(".ta/workflow.toml");
-        let wf = ta_submit::WorkflowConfig::load_or_default(&workflow_toml);
+        let wf = super::verify::load_trusted_workflow(&config.workspace_root);
         let sup_cfg = wf.supervisor.clone();
 
         if !sup_cfg.enabled {
@@ -6065,8 +6062,7 @@ pub fn execute(
 
     // 7b. Desktop notification when draft is ready (v0.10.18.1).
     if draft_built {
-        let workflow_toml = staging_path.join(".ta/workflow.toml");
-        let notify_config = ta_submit::WorkflowConfig::load_or_default(&workflow_toml).notify;
+        let notify_config = super::verify::load_trusted_workflow(&config.workspace_root).notify;
         let draft_display_id =
             find_latest_draft_id(config, &goal_id).unwrap_or_else(|| goal_id[..8].to_string());
         super::notify::draft_ready(&notify_config, title, &draft_display_id);

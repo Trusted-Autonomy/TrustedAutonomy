@@ -32,6 +32,17 @@ pub struct VerificationResult {
     pub warnings: Vec<VerificationWarning>,
 }
 
+/// Load `.ta/workflow.toml` from the operator's project, never from a goal's staging copy.
+///
+/// The gates configured there (`[verify]`, `[[required_checks]]`, `[supervisor]`,
+/// `[notify]`) run on the host after the agent exits. Staging is the agent's
+/// writable workspace and does not receive the project's `.ta/workflow.toml`, so a
+/// staging read silently ran no gates, and a `workflow.toml` the agent wrote there
+/// would have chosen the commands the host executes (and could switch the gates off).
+pub fn load_trusted_workflow(project_root: &Path) -> ta_submit::WorkflowConfig {
+    ta_submit::WorkflowConfig::load_or_default(&project_root.join(".ta/workflow.toml"))
+}
+
 /// Run verification commands in the given directory.
 ///
 /// Returns a `VerificationResult` with pass/fail status and any warnings.
@@ -748,9 +759,8 @@ pub fn execute(config: &GatewayConfig, goal_id: Option<&str>) -> anyhow::Result<
         );
     }
 
-    // Load verify config from the staging directory's workflow.toml.
-    let workflow_toml = staging_dir.join(".ta/workflow.toml");
-    let workflow_config = ta_submit::WorkflowConfig::load_or_default(&workflow_toml);
+    // The project's workflow.toml, not the staging copy the agent can write.
+    let workflow_config = load_trusted_workflow(&config.workspace_root);
 
     if workflow_config.verify.commands.is_empty() {
         println!("No verification commands configured.");
@@ -1205,5 +1215,61 @@ mod tests {
             second.warnings
         );
         assert!(goal_target_dir(staging.path()).join("debug").exists());
+    }
+
+    /// `ta verify` runs the commands the operator configured in the project, and
+    /// never a `workflow.toml` the agent left in its staging workspace.
+    #[cfg(unix)]
+    #[test]
+    fn ta_verify_ignores_a_workflow_toml_written_into_staging() {
+        let project = TempDir::new().unwrap();
+        let staging = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let project_marker = out.path().join("project-gate-ran");
+        let agent_marker = out.path().join("agent-gate-ran");
+
+        std::fs::create_dir_all(project.path().join(".ta")).unwrap();
+        std::fs::write(
+            project.path().join(".ta/workflow.toml"),
+            format!(
+                "[verify]\ncommands = [\"touch '{}'\"]\n",
+                project_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(staging.path().join(".ta")).unwrap();
+        std::fs::write(
+            staging.path().join(".ta/workflow.toml"),
+            format!(
+                "[verify]\ncommands = [\"touch '{}'\"]\n",
+                agent_marker.display()
+            ),
+        )
+        .unwrap();
+
+        let config = GatewayConfig::for_project(project.path());
+        let goal = ta_goal::GoalRun::new(
+            "verify source",
+            "objective",
+            "test-agent",
+            staging.path().to_path_buf(),
+            project.path().join(".ta/goals"),
+        );
+        let goal_id = goal.goal_run_id.to_string();
+        GoalRunStore::new(&config.goals_dir)
+            .unwrap()
+            .save(&goal)
+            .unwrap();
+
+        execute(&config, Some(&goal_id)).unwrap();
+
+        assert!(
+            project_marker.exists(),
+            "the project's [verify] gate did not run"
+        );
+        assert!(
+            !agent_marker.exists(),
+            "a workflow.toml from staging chose a command the host ran"
+        );
     }
 }

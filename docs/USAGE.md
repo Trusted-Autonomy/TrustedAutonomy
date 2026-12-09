@@ -2796,6 +2796,8 @@ auto_supersede = true          # auto-supersede parent draft when extending
 
 Run build/lint/test checks automatically after the agent exits but before the draft is created. If any check fails, the draft is blocked — no broken code reaches review.
 
+The `[verify]` settings below (and `[[required_checks]]`, `[supervisor]`, `[notify]`) are read from the project's own `.ta/workflow.toml`. A `workflow.toml` inside a goal's staging workspace is ignored, so an agent cannot add, change or switch off a check. The commands run on the host after the agent exits, against the agent's changed files, and are not sandboxed; keep them to build and test commands you would run yourself.
+
 ```toml
 # .ta/workflow.toml — flat string list (simple)
 [verify]
