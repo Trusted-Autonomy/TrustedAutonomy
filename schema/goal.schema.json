@@ -952,6 +952,13 @@
         "null"
       ]
     },
+    "team_session_id": {
+      "description": "The team session this goal was launched for (`ta run --team-session-id`),\nstamped once by `ta run` in the operator's own goal store and never\nchanged. The MCP gateway reads it to find the session whose workflow\ndeclares this goal's business-metric budget: the budget's source is this\nrecord plus the session's `state.json`, never anything the agent says.\n`None` for a goal that is not a team-session role.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "thread_id": {
       "description": "External thread identifier for cross-channel tracking (v0.10.18).\nStores the channel-specific thread/conversation ID (e.g., Discord thread ID,\nSlack thread_ts, email Message-ID) so replies auto-route to the same project.",
       "type": [
