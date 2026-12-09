@@ -11,32 +11,44 @@ code state; re-run before relying on a line number.
 
 ## Reconciliation with the hardening branch
 
-Reconciled 2026-12-08 against the commits after `81194e8` on this branch (`git log 81194e8..HEAD`),
+Reconciled 2026-12-08 against the commits after `81194e8` on this branch (`git log 81194e8..HEAD`;
+refreshed the same day for the commits through `7340789288`),
 by re-reading each cited function in the current tree. The register's `status` and `mitigations`
 fields carry the result; `status: covered` is not used because no row has a mapped test.
 
 **What the hardening commits changed.** Budget checks refuse negative and non-finite amounts and
-reserve spend under a ledger lock. Reviewer prompts fence agent-written text. The auto-approve
-size limit is measured, and its test and lint commands run in an OS sandbox with an idle timeout.
-Key and vault files are created owner-only, and the vault is replaced atomically. Posture, the
-connectors file and deny globs fail closed. Audit verification fails closed when its signing key
-is unusable, and audit appends are serialised. The security tier is looked up per goal. Project
-overrides of agent-framework login settings need the user's approval. Several path, symlink and
-byte-comparison defects in staging and the mediator were corrected.
+reserve spend under a ledger lock, and the gateway now takes a goal's budget guardrails and ledger
+path from the operator's team-session state instead of from the agent's call. Reviewer prompts
+fence agent-written text. The auto-approve size limit is measured, and its test and lint commands
+run in an OS sandbox with an idle timeout, tracking of processes they leave behind, and an egress
+host allowlist (empty by default). Key and vault files are created owner-only, the vault is
+replaced atomically, and a vault file that is not age ciphertext is refused instead of migrated.
+Posture, the connectors file and deny globs fail closed. Audit verification fails closed when its
+signing key is unusable, and audit appends are serialised. The security tier is looked up per goal.
+Project overrides of agent-framework login settings need the user's approval, a user-level agent
+manifest wins over a same-named project one, and runtime plugin calls are bounded by an idle
+timeout. The Windows agent launch builds an exact environment block and starts suspended inside the
+Job Object. Several path, symlink and byte-comparison defects in staging and the mediator were
+corrected. The vault, plugin-timeout and Windows launch changes do not map to a register row.
 
 **What remains open.** 14 of the 26 rows are untouched and 12 are partly changed; none is closed.
-Still open in the code: the budget limits and amount still come from the calling agent; the
+Still open in the code: the amount charged to a budget is still the agent's declaration unless the
+operator's workflow reads it from the action payload, and a goal with no team-session budget has
+none enforced; the
 gateway still treats a "require approval" result as allowed in its shared policy helper; some
 documented policy-document controls have no caller that enforces them; the supervisor prompt, the
 marker-line parser, the renderers and the apply-time secret scan are unchanged; the plugin,
 workflow and registry install paths and the wiki cache path handling are unchanged; audit tail
 truncation after the last checkpoint is still not detected; a same-user agent can still read the
-human credential. Open owner decisions that these rows depend on: whether the budget guardrails
-should come from the server, whether policy-document controls should be enforced or removed from
-the documentation, and whether `ta-sandbox` and `ta-mediation` should be wired in or removed.
+human credential. Open owner decisions that these rows depend on: whether every budgeted action
+must carry a gateway-read amount, whether policy-document controls should be enforced or removed
+from the documentation, and whether `ta-sandbox` and `ta-mediation` should be wired in or removed.
 
 **What was not verified.** The fixes were checked by per-crate tests on macOS. The Linux sandbox
-path, the Windows sandbox, Windows file locking and the Windows DLL search change were not run.
+path, the Windows sandbox and Windows agent launch, Windows file locking, the Windows DLL search
+change, and any run with a real agent or a real team session were not run. The process-tracking
+residual stated in the code (an orphan that scrubs its environment, leaves the working directory and
+starts between two samples) applies on macOS and under Landlock alone.
 Rows `SEC-12` and `SEC-23` have their described defect closed in code but carry `partial` for
 that reason. Line numbers inside `reviewer_notes` were written against `81194e8` and are not
 updated; they are stale for every file changed since (use the function names).
@@ -49,12 +61,12 @@ still covers 10 of 60 components, and a row missing from it is not a finding of 
 |---|---|---|---|
 | `SEC-01` | open | none | same-user agent reads the human credential; documented as a speed bump |
 | `SEC-02` | partial | 80d176b842 | marker-line parser, supervisor prompt and advisor summary text are unfenced |
-| `SEC-03` | partial | f127abd91d, 223a1da742, 16ce4268f5 | guardrails, amount and ledger path are agent-supplied; human-approved escalations record no spend |
+| `SEC-03` | partial | f127abd91d, 223a1da742, 16ce4268f5, 740f482231, 029c0bc500, 21ae4cc181, 7a50d80b9c | guardrails and ledger now come from operator state; the amount is still the agent's declaration unless `budget.amount_field` is set; no session budget means none enforced; human-approved escalations record no spend; advisory lock |
 | `PROC-01` | open | 8494a1626a, 45bc293882 (component hardening only) | `ta-sandbox` and `FsMediator` still have no production caller; the `AccessFilter::tighten` citation is no longer accurate (it has a caller in `auto_approve.rs`); the governed-path snapshot and rollback functions still have no caller outside their crate |
 | `SEC-04` | open | none | first match in a layer still decides |
 | `SEC-05` | partial | c8583e1b30, b854e10a60 | proposals attach to any UUID goal id; omitting the goal id skips the rate limit |
 | `SEC-06` | open | none | unreadable key or secret file still read as absent (`read_trimmed`) |
-| `SEC-07` | partial | 284def9f94, 49f8c69052, 6edd2ab562, bf0f4acf54 | agent authors the checked code; auto-apply copies live staging; risk score reads paths only; constitution approve skips baseline checks |
+| `SEC-07` | partial | 284def9f94, 49f8c69052, 6edd2ab562, bf0f4acf54, 66782a6cc3 | agent authors the checked code; auto-apply copies live staging; risk score reads paths only; constitution approve skips baseline checks; process-tracking residual on macOS and Landlock-only; Linux and Windows not run |
 | `SEC-08` | open | none | `WikiCache::page_path` and related joins unchanged |
 | `SEC-09` | open | none | install paths unchanged |
 | `SEC-10` | partial | 445ce17ed5, 231182241b, 405a5af7fa, f65e4ea8e4, 38b4e83220 | unknown policy keys still ignored; auto-approval with only the on switch still approves any draft |
@@ -66,10 +78,10 @@ still covers 10 of 60 components, and a row missing from it is not a finding of 
 | `SEC-16` | open | none | wiki URL and token handling unchanged |
 | `SEC-17` | partial | c59f56fb01 | apply-time secret scan unchanged |
 | `AUD-01` | open | none | external action still runs before its log entry; failed write still a warning |
-| `SEC-18` | partial | d36f9e98cc | plugin, diff-handler, channel and quorum files unchanged |
+| `SEC-18` | partial | d36f9e98cc (related: 955120a057, 5117c35d17) | plugin, diff-handler, channel and quorum files unchanged |
 | `SEC-19` | open | none | missing snapshot still disables conflict checks (d5e5a42f76 changes only how the snapshot walks symlinks) |
 | `SEC-20` | open | none | latent helpers unchanged |
-| `SEC-21` | partial | 46cd9611fc | no lock on the vault; fixed temp names for outcome keys and daemon tokens |
+| `SEC-21` | partial | 46cd9611fc (related: 8ab0dbda07, not this row's claim) | no lock on the vault; fixed temp names for outcome keys and daemon tokens |
 | `SEC-22` | open | none | supervisor still runs in the staging copy |
 | `AUD-02` | partial | 4f5ac4eae8, 7b1b4ab9f4 | tail truncation after the last checkpoint; unsigned default |
 | `SEC-23` | partial | f43f1ac82d | defect closed in code; never run on a Windows host |

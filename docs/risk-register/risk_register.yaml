@@ -85,16 +85,20 @@
   - crates/ta-policy/src/business_budget.rs::read_ledger_entries
   - crates/ta-policy/src/business_budget.rs::ledger_running_total
   - crates/ta-mcp-gateway/src/tools/human_verify.rs::handle_human_verify_with_pipeline
-  description: The spend cap, the amount and the ledger file are all supplied by the calling agent. A negative amount
-    passes the cap and lowers the running total, a new ledger path restarts the total at zero, an unreadable ledger
-    counts as zero, the ledger is updated without a lock, and spend is recorded only on auto-approved calls. A budgeted
-    action can therefore run past its intended limit.
+  - crates/ta-mcp-gateway/src/budget_source.rs::resolve_budget_for_goal
+  description: 'Originally the spend cap, the amount and the ledger file were all supplied by the calling agent. Now the
+    guardrails and ledger come from operator state (a team session''s budget), but the amount is still declared by the
+    agent unless the operator''s workflow names a payload field for it, a goal with no session budget has none enforced,
+    a human-approved escalation records no spend, the ledger lock is advisory, and the agent''s free-text label is written
+    to the ledger (cleaned and capped). A budgeted action can still run past its intended limit if the declared amount
+    is understated.'
   likelihood: 3
   impact: 3
   score: 9
   status: partial
   mitigations:
-  - 'commits f127abd91d, 223a1da742, 16ce4268f5: negative and non-finite amounts are refused in check_budget and record_ledger_spend; business_budget::reserve takes the ledger lock and re-reads it, and dispatch_auto_action_with_pipeline and handle_human_verify_with_pipeline reserve before running and then commit or release; an unreadable ledger makes reserve refuse. Not changed: the guardrails, amount and ledger path still come from the calling agent''s params and the agent can omit them; a human-approved escalation releases its reservation and records no spend.'
+  - 'commits f127abd91d, 223a1da742, 16ce4268f5: negative and non-finite amounts are refused in check_budget and record_ledger_spend; business_budget::reserve takes the ledger lock and re-reads it, and dispatch_auto_action_with_pipeline and handle_human_verify_with_pipeline reserve before running and then commit or release; an unreadable ledger makes reserve refuse.'
+  - 'commits 740f482231, 029c0bc500, 21ae4cc181: resolve_budget_for_goal reads the guardrails and the ledger path from the goal''s team session under the real project root; BudgetActionParams (deny_unknown_fields) no longer accepts guardrails, a total or a ledger path from the agent, so validate_ledger_path is gone; an unreadable session or an unidentifiable caller while a budgeted session is active refuses the call. Commit 7a50d80b9c documents it. Not changed: the amount is the agent''s declaration unless the workflow sets budget.amount_field (then the gateway reads it from the payload and the two must match); a goal with no session budget reports budget not_configured and nothing is enforced; a human-approved escalation releases its reservation and records no spend; the lock is advisory. Not run against a real agent session.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -280,7 +284,7 @@
   score: 6
   status: partial
   mitigations:
-  - 'commit 284def9f94: the lines-changed limit is now measured (measure_lines_changed in tools/draft.rs) instead of 0. Commits 49f8c69052, 6edd2ab562, bf0f4acf54: verification commands run in the OS sandbox with an idle timeout and outside the gateway lock, and a per-agent override keeps the project''s own test and lint commands. Not changed: the agent still authors the code those checks run, auto-apply still copies live staging files, assess_risk still reads paths only, and a constitution approve result still skips the baseline size and path checks. Sandbox paths on Linux and Windows were not run.'
+  - 'commit 284def9f94: the lines-changed limit is now measured (measure_lines_changed in tools/draft.rs) instead of 0. Commits 49f8c69052, 6edd2ab562, bf0f4acf54: verification commands run in the OS sandbox with an idle timeout and outside the gateway lock, and a per-agent override keeps the project''s own test and lint commands. Commit 66782a6cc3: verification tracks the processes a command leaves behind (ancestry, a per-run marker, working directory), ends them and the group, and reports a command that exits 0 with a process left behind as failed; its network goes through the egress proxy and the verify_allow_hosts list (empty by default, a bare * is rejected, a per-agent override can only narrow it), and Windows declines a non-empty list. Not changed: the agent still authors the code those checks run, auto-apply still copies live staging files, assess_risk still reads paths only, and a constitution approve result still skips the baseline size and path checks. Residual by the code''s own account: an orphan that scrubs its environment, leaves the working directory and starts between two process samples is not found on macOS or under Landlock alone. Linux and Windows paths were not run.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -685,7 +689,7 @@
   score: 3
   status: partial
   mitigations:
-  - 'commit d36f9e98cc: Catalog::load_from applies a project override of an agent framework''s verify and login settings only after the user approves that exact content (ta agent-login approve-overrides). Not changed: plugin manifests, diff handlers, review channels and quorum files in a project .ta directory.'
+  - 'commit d36f9e98cc: Catalog::load_from applies a project override of an agent framework''s verify and login settings only after the user approves that exact content (ta agent-login approve-overrides). Related path, not cited by this row: commits 955120a057 and 5117c35d17 make a user-level agent manifest win over a same-named project one, confine inherit: to the manifest''s own directory or the user agents directory, and ignore project-local runtime plugin manifests. Not changed: plugin manifests, diff handlers, review channels and quorum files in a project .ta directory.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
