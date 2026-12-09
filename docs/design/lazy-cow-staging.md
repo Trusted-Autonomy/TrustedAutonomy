@@ -107,9 +107,14 @@ timestamps all have zero nanoseconds, i.e. HFS+/FAT) before taking the
 baseline, and any entry whose timestamp is still within a tick of the capture
 time is marked racy and always compared by content.
 
-Platforms without `ctime` in `std` (Windows) do not trust fingerprints: every
-staging file is compared by content (the cost of the full-copy diff), while
-deletions are still taken from the baseline.
+Platforms without `ctime` in `std` (Windows) do not trust fingerprints, because a
+modification time can be set from user space. There the baseline records a
+SHA-256 of every staging file instead, taken right after population, and a file is
+"untouched" when its size and content hash still match. Reading each file once at
+goal start is the price; the diff then opens only files whose content changed, and
+an edit made in the source tree after the goal began is never mistaken for an agent
+change. A file whose hash could not be recorded is compared with the source by
+content, and deletions are taken from the baseline as everywhere else.
 
 ### Diff
 

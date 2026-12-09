@@ -521,6 +521,10 @@ pub struct Fingerprint {
     /// Timestamp within one tick of the capture time: never trusted.
     #[serde(rename = "r", default, skip_serializing_if = "is_false")]
     pub racy: bool,
+    /// SHA-256 of the file's content (hex), recorded only where the metadata cannot
+    /// vouch for "unchanged" (`StagingBaseline::trust_stat` is false: Windows).
+    #[serde(rename = "h", default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
 }
 
 impl Fingerprint {
@@ -541,6 +545,7 @@ impl Fingerprint {
                 mode: md.mode(),
                 link,
                 racy: false,
+                hash: None,
             }
         }
         #[cfg(not(unix))]
@@ -564,6 +569,7 @@ impl Fingerprint {
                 mode: 0,
                 link,
                 racy: false,
+                hash: None,
             }
         }
     }
@@ -593,7 +599,8 @@ pub struct StagingBaseline {
     /// When the baseline was captured (ns since the epoch).
     pub captured_ns: i64,
     /// Whether fingerprints may be used to skip content comparison.
-    /// False where `std` offers no change time (Windows).
+    /// False where `std` offers no change time (Windows); the baseline then
+    /// carries a content hash per file instead (`Fingerprint::hash`).
     pub trust_stat: bool,
     /// Staging-relative path (forward slashes) to fingerprint.
     pub files: BTreeMap<String, Fingerprint>,
@@ -758,11 +765,29 @@ fn timestamp_tick(dir: &Path) -> Duration {
 
 impl StagingBaseline {
     /// Capture the baseline of the freshly populated `staging_dir`.
+    ///
+    /// Where `std` offers no inode change time (Windows) a modification time cannot
+    /// prove a file untouched (user space can set it), so each file's content is
+    /// hashed here instead: right after population, before the agent runs. The
+    /// diff then recognises an untouched file by its hash and never compares it
+    /// with a source tree that may have moved on.
     pub fn capture(
         staging_dir: &Path,
         excludes: &ExcludePatterns,
         mechanism: &str,
         report: &mut LazyReport,
+    ) -> Result<Self, WorkspaceError> {
+        Self::capture_with(staging_dir, excludes, mechanism, report, cfg!(unix))
+    }
+
+    /// [`Self::capture`] with the stat-trust decision made by the caller (tests
+    /// exercise the content-hash path on every host).
+    pub(crate) fn capture_with(
+        staging_dir: &Path,
+        excludes: &ExcludePatterns,
+        mechanism: &str,
+        report: &mut LazyReport,
+        trust_stat: bool,
     ) -> Result<Self, WorkspaceError> {
         let tick = wait_for_tick(staging_dir);
         report.tick_wait = tick;
@@ -771,10 +796,21 @@ impl StagingBaseline {
         let captured_ns = now_ns();
         let window = tick.as_nanos() as i64;
         let mut bytes = 0u64;
-        for fp in files.values_mut() {
+        for (rel, fp) in files.iter_mut() {
             bytes += fp.size;
             if captured_ns - fp.newest_ns() < window {
                 fp.racy = true;
+            }
+            if !trust_stat && fp.kind == EntryKind::File {
+                match hash_file(&staging_dir.join(rel)) {
+                    Ok(hash) => fp.hash = Some(hash),
+                    Err(e) => tracing::warn!(
+                        path = %rel,
+                        error = %e,
+                        "cannot hash a staged file for the baseline; if the agent leaves it \
+                         alone the diff will compare it with the source tree instead"
+                    ),
+                }
             }
         }
         report.baseline_files = files.len();
@@ -784,7 +820,7 @@ impl StagingBaseline {
             version: BASELINE_VERSION,
             mechanism: mechanism.to_string(),
             captured_ns,
-            trust_stat: cfg!(unix),
+            trust_stat,
             files,
         })
     }
@@ -820,22 +856,34 @@ impl StagingBaseline {
         Ok(Some(baseline))
     }
 
-    /// True when `current` proves the file is exactly as it was at baseline time.
-    pub fn is_unchanged(&self, rel: &str, current: &Fingerprint) -> bool {
-        if !self.trust_stat {
+    /// True when `current` (the metadata of `rel` in `staging_dir`) proves the file
+    /// is exactly as it was at baseline time. Where the metadata is not trusted the
+    /// file's content hash decides instead; a file without a recorded hash is never
+    /// vouched for.
+    pub fn is_unchanged(&self, staging_dir: &Path, rel: &str, current: &Fingerprint) -> bool {
+        let Some(base) = self.files.get(rel) else {
             return false;
+        };
+        if self.trust_stat {
+            return !base.racy && base.same_as(current);
         }
-        match self.files.get(rel) {
-            Some(base) => !base.racy && base.same_as(current),
+        match &base.hash {
+            Some(hash) => {
+                base.kind == EntryKind::File
+                    && current.kind == EntryKind::File
+                    && base.size == current.size
+                    && hash_file(&staging_dir.join(rel)).is_ok_and(|now| now == *hash)
+            }
             None => false,
         }
     }
 
-    /// Fingerprint check against the file on disk: `Some(true)` unchanged,
-    /// `Some(false)` written or deleted, `None` when it cannot be decided
-    /// (path not in the baseline or fingerprints untrusted).
+    /// Check against the file on disk: `Some(true)` unchanged, `Some(false)`
+    /// written or deleted, `None` when it cannot be decided (path not in the
+    /// baseline, or neither trusted metadata nor a content hash to compare).
     pub fn file_unchanged(&self, staging_dir: &Path, rel: &str) -> Option<bool> {
-        if !self.trust_stat || !self.files.contains_key(rel) {
+        let base = self.files.get(rel)?;
+        if !self.trust_stat && base.hash.is_none() {
             return None;
         }
         let abs = staging_dir.join(rel);
@@ -850,8 +898,21 @@ impl StagingBaseline {
             None
         };
         let current = Fingerprint::from_metadata(&md, link);
-        Some(self.is_unchanged(rel, &current))
+        Some(self.is_unchanged(staging_dir, rel, &current))
     }
+}
+
+/// SHA-256 of a file's content, streamed, as lowercase hex.
+fn hash_file(path: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher)?;
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// Marker guard: present from before population until the baseline is saved.
@@ -926,5 +987,59 @@ mod tests {
         let mut b = a.clone();
         b.racy = true;
         assert!(a.same_as(&b));
+    }
+
+    fn staged(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        for (rel, body) in files {
+            let path = staging.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        (tmp, staging)
+    }
+
+    fn untrusted_baseline(staging: &Path) -> StagingBaseline {
+        let mut report = LazyReport::default();
+        StagingBaseline::capture_with(
+            staging,
+            &ExcludePatterns::defaults(),
+            "test",
+            &mut report,
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn untrusted_metadata_falls_back_to_a_content_hash() {
+        let (_tmp, staging) = staged(&[("a.txt", "alpha\n"), ("sub/b.txt", "bravo\n")]);
+        let baseline = untrusted_baseline(&staging);
+        assert!(!baseline.trust_stat);
+        assert!(baseline.files.values().all(|f| f.hash.is_some()));
+
+        // Untouched: vouched for, whatever its timestamps say.
+        assert_eq!(baseline.file_unchanged(&staging, "a.txt"), Some(true));
+        // Rewritten with different content of the same size: detected.
+        fs::write(staging.join("a.txt"), "ALPHA\n").unwrap();
+        assert_eq!(baseline.file_unchanged(&staging, "a.txt"), Some(false));
+        // Rewritten with identical content: still the untouched file.
+        fs::write(staging.join("sub/b.txt"), "bravo\n").unwrap();
+        assert_eq!(baseline.file_unchanged(&staging, "sub/b.txt"), Some(true));
+        // Deleted, and not in the baseline at all.
+        fs::remove_file(staging.join("sub/b.txt")).unwrap();
+        assert_eq!(baseline.file_unchanged(&staging, "sub/b.txt"), Some(false));
+        assert_eq!(baseline.file_unchanged(&staging, "new.txt"), None);
+    }
+
+    #[test]
+    fn an_untrusted_baseline_without_hashes_vouches_for_nothing() {
+        let (_tmp, staging) = staged(&[("a.txt", "alpha\n")]);
+        let mut baseline = untrusted_baseline(&staging);
+        for f in baseline.files.values_mut() {
+            f.hash = None;
+        }
+        assert_eq!(baseline.file_unchanged(&staging, "a.txt"), None);
     }
 }

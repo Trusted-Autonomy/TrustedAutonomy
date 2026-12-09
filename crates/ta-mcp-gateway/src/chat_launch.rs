@@ -342,7 +342,8 @@ pub fn project_lists(project_root: &Path) -> Result<(Vec<String>, Vec<String>), 
     let workflow = ta_submit::WorkflowConfig::load(&workflow_toml).map_err(|e| {
         GatewayError::Other(format!(
             "could not read [chat.read] allow/deny: {} did not parse: {e}. Fix the TOML and \
-             re-launch.",
+             re-launch (a Windows path must sit in single quotes, 'C:\\Users\\me\\notes', or \
+             have every backslash doubled).",
             workflow_toml.display()
         ))
     })?;
@@ -537,8 +538,15 @@ mod tests {
 
     fn read_access() -> ta_policy::ChatReadAccess {
         use ta_policy::read_policy::{ReadRule, RuleKind};
+        // The grant's project root must be absolute on the host (`/work/proj` has no
+        // drive on Windows).
+        let project_root = if cfg!(windows) {
+            PathBuf::from(r"C:\work\proj")
+        } else {
+            PathBuf::from("/work/proj")
+        };
         ta_policy::ChatReadAccess {
-            project_root: Some(PathBuf::from("/work/proj")),
+            project_root: Some(project_root),
             allow: vec![ReadRule {
                 kind: RuleKind::Path,
                 pattern: "/work/other".to_string(),
@@ -601,7 +609,7 @@ mod tests {
         assert!(p.allow.is_empty() && p.deny.is_empty());
         std::fs::create_dir_all(main.join(".ta")).unwrap();
         wf(&format!(
-            "[chat]\nreadable_projects = [\"{}\"]\n[chat.read]\nallow = [\"{}\"]\ndeny = [\"{}\"]\n",
+            "[chat]\nreadable_projects = ['{}']\n[chat.read]\nallow = ['{}']\ndeny = ['{}']\n",
             alias.display(),
             notes.display(),
             notes.join("private").display()

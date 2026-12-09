@@ -137,6 +137,16 @@ pub fn path_within(path: &Path, base: &Path, case_insensitive: bool) -> bool {
     true
 }
 
+/// True when `text` has a `..` component. Checked on what the user or agent WROTE,
+/// before any `join`: on Windows, joining onto a `\\?\` verbatim path (what
+/// `canonicalize` returns) silently collapses `..`, so the component would be gone
+/// by the time the joined path is inspected.
+fn has_parent_dir(text: &str) -> bool {
+    Path::new(text)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+}
+
 /// The policy-engine resource URI for a chat read of the absolute `path`.
 pub fn read_resource(path: &Path) -> String {
     format!(
@@ -467,6 +477,11 @@ fn registered_project_path(
             )
         })?;
     if let Some(rest) = path.strip_prefix("~/") {
+        if has_parent_dir(rest) {
+            return Err(format!(
+                "registered path '{path}' contains `..`, which is refused; write the real path"
+            ));
+        }
         return home
             .map(|h| h.join(rest))
             .ok_or_else(|| format!("registered path '{path}' needs HOME, which is not set"));
@@ -796,6 +811,11 @@ fn resolve_one(
     existing: &[ReadRule],
 ) -> Result<ReadRule, ResolveFailure> {
     let ci = filesystem_is_case_insensitive();
+    if has_parent_dir(entry) {
+        return Err(ResolveFailure::Refused(
+            "it contains `..`, which is refused; write the real path".to_string(),
+        ));
+    }
     let is_path_like =
         entry.contains(['/', '\\']) || has_glob_chars(entry) || entry.starts_with('.');
     let mut registered = false;
@@ -1309,6 +1329,17 @@ impl ReadPolicy {
         if trimmed.contains('\0') {
             return Err(refuse("the path contains a NUL byte.".to_string()));
         }
+        if has_parent_dir(trimmed) {
+            return Err(Refusal {
+                code: RefusalCode::Traversal,
+                resolved: PathBuf::from(trimmed),
+                rule: None,
+                message: format!(
+                    "'{}' is refused: it contains `..`. Pass the real path of the file.",
+                    display_path(Path::new(trimmed))
+                ),
+            });
+        }
         if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
             let home = home.ok_or_else(|| {
                 refuse(format!(
@@ -1575,13 +1606,23 @@ mod tests {
     fn dotdot_is_refused_even_when_it_lands_in_an_allowed_root() {
         let f = fx();
         let p = policy(&f, &["~/notes"], &[]);
-        let sneaky = f.home.join("notes/../notes/a.md");
+        // Built as text: `Path::join` onto a canonical Windows (`\\?\`) path would
+        // collapse the `..` before `decide` could see it.
+        let sneaky = PathBuf::from(format!("{}/notes/../notes/a.md", display_path(&f.home)));
         match p.decide(&sneaky) {
             Verdict::Denied(r) => assert_eq!(r.code, RefusalCode::Traversal),
             other => panic!("{other:?}"),
         }
-        let sneaky = f.project.join("src/../../outside/z.md");
+        let sneaky = PathBuf::from(format!(
+            "{}/src/../../outside/z.md",
+            display_path(&f.project)
+        ));
         assert!(!p.decide(&sneaky).is_allowed());
+        // The same request as an agent writes it, relative to a canonical root.
+        match p.decide_requested(&f.home, Some(&f.home), "notes/../notes/a.md") {
+            Verdict::Denied(r) => assert_eq!(r.code, RefusalCode::Traversal),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[cfg(unix)]

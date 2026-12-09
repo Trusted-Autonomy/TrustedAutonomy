@@ -1082,7 +1082,13 @@ mod tests {
             "{err}"
         );
         assert!(
-            err.contains(&dir.path().join(".ta/workflow.toml").display().to_string()),
+            err.contains(
+                &dir.path()
+                    .join(".ta")
+                    .join("workflow.toml")
+                    .display()
+                    .to_string()
+            ),
             "must name the SOURCE root path it looked at: {err}"
         );
     }

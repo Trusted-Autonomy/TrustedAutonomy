@@ -918,7 +918,7 @@ impl OverlayWorkspace {
 
         for (path, fingerprint) in &current {
             if should_skip_for_diff(path, &self.excludes)
-                || baseline.is_unchanged(path, fingerprint)
+                || baseline.is_unchanged(&self.staging_dir, path, fingerprint)
             {
                 continue;
             }

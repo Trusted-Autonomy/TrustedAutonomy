@@ -1412,6 +1412,27 @@ mod tests {
 
     // ── Verification commands: lock, timeout, sandbox ───────────────────────
 
+    /// A shell command that creates `started` in its working directory (the
+    /// staging copy) and then runs `unix_rest` under `sh -c` or `win_rest` under
+    /// `cmd.exe /C` (the shell the verifier uses on each host). `ping -n N`
+    /// stands in for `sleep N-1`: `timeout` refuses redirected stdin.
+    fn started_then(unix_rest: &str, win_rest: &str) -> String {
+        if cfg!(windows) {
+            format!("type nul > started && {win_rest}")
+        } else {
+            format!("touch started; {unix_rest}")
+        }
+    }
+
+    /// A command that creates the file `path` and exits 0.
+    fn touch_command(path: &std::path::Path) -> String {
+        if cfg!(windows) {
+            format!("type nul > \"{}\"", path.display())
+        } else {
+            format!("touch {}", path.display())
+        }
+    }
+
     /// Submit a draft under auto-approve with `require_tests_pass` and the given
     /// conditions applied. `on_started` runs on the calling thread once the
     /// test command has created `<workspace>/started`, while submit is still
@@ -1503,7 +1524,7 @@ mod tests {
         let lock_was_free = std::sync::atomic::AtomicBool::new(false);
         let response = submit_with_verification(
             |c| {
-                c.test_command = "touch started; sleep 2".to_string();
+                c.test_command = started_then("sleep 2", "ping -n 3 127.0.0.1 >nul");
                 c.verify_unsandboxed = true;
             },
             |state| {
@@ -1526,7 +1547,7 @@ mod tests {
         let started = std::time::Instant::now();
         let response = submit_with_verification(
             |c| {
-                c.test_command = "touch started; sleep 30".to_string();
+                c.test_command = started_then("sleep 30", "ping -n 31 127.0.0.1 >nul");
                 c.verify_unsandboxed = true;
                 c.verify_idle_timeout_secs = 1;
             },
@@ -1544,8 +1565,10 @@ mod tests {
         let started = std::time::Instant::now();
         let response = submit_with_verification(
             |c| {
-                c.test_command =
-                    "touch started; while true; do echo busy; sleep 0.1; done".to_string();
+                c.test_command = started_then(
+                    "while true; do echo busy; sleep 0.1; done",
+                    "for /L %i in (1,1,1000) do (@echo busy & @ping -n 2 127.0.0.1 >nul)",
+                );
                 c.verify_unsandboxed = true;
                 c.verify_idle_timeout_secs = 60;
                 c.verify_max_secs = 1;
@@ -1563,7 +1586,11 @@ mod tests {
     fn failing_verification_command_declines_auto_approve() {
         let response = submit_with_verification(
             |c| {
-                c.test_command = "echo broken-test-output; exit 1".to_string();
+                c.test_command = if cfg!(windows) {
+                    "echo broken-test-output & exit 1".to_string()
+                } else {
+                    "echo broken-test-output; exit 1".to_string()
+                };
                 c.verify_unsandboxed = true;
             },
             |_| {},
@@ -1592,7 +1619,11 @@ mod tests {
             user_home: None,
             env: std::collections::HashMap::from([(
                 "PATH".to_string(),
-                "/usr/bin:/bin".to_string(),
+                if cfg!(windows) {
+                    std::env::var("PATH").unwrap_or_default()
+                } else {
+                    "/usr/bin:/bin".to_string()
+                },
             )]),
             goal_id: "g1".to_string(),
         }
@@ -1603,7 +1634,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
         let plan = plan_for(dir.path(), |c| {
-            c.test_command = format!("touch {}", marker.display());
+            c.test_command = touch_command(&marker);
         });
         let err = run_verification(&plan, ta_runtime::SandboxProvider::None).unwrap_err();
         assert!(err.contains("no usable OS sandbox"), "{err}");
@@ -1616,7 +1647,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
         let plan = plan_for(dir.path(), |c| {
-            c.test_command = format!("touch {}", marker.display());
+            c.test_command = touch_command(&marker);
             c.verify_unsandboxed = true;
         });
         let reasons = run_verification(&plan, ta_runtime::SandboxProvider::None).unwrap();

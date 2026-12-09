@@ -314,9 +314,19 @@ mod tests {
         }
     }
 
+    /// An absolute project root on every host (`/work/proj` has no drive on Windows,
+    /// where `from_scopes` rightly refuses it as relative).
+    fn project_root() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\work\proj")
+        } else {
+            PathBuf::from("/work/proj")
+        }
+    }
+
     fn cos_access() -> ChatReadAccess {
         ChatReadAccess {
-            project_root: Some(PathBuf::from("/work/proj")),
+            project_root: Some(project_root()),
             allow: vec![rule("/work/notes", "~/notes", Some("notes"))],
             deny: vec![rule("/work/notes/private", "~/notes/private", None)],
             tools: vec!["ta_wayfinder_task_list".to_string()],
@@ -516,7 +526,7 @@ mod tests {
     fn malformed_labels_and_tool_names_are_refused_at_compile_time() {
         for bad in ["a/b", "a*", "..", "x,y"] {
             let access = ChatReadAccess {
-                project_root: Some(PathBuf::from("/work/proj")),
+                project_root: Some(project_root()),
                 allow: vec![rule("/work/x", "x", Some(bad))],
                 ..Default::default()
             };

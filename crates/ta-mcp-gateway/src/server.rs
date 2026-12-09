@@ -4733,15 +4733,24 @@ mod tests {
 
         std::fs::remove_file(project.path().join("PLAN.md")).unwrap();
         let missing = plan(&server);
-        assert!(
-            missing.contains(&project.path().join("PLAN.md").display().to_string()),
+        // The reply is JSON, so compare decoded fields (a Windows path is escaped in
+        // the raw text). The gateway reports the canonical root, without a `\\?\` prefix.
+        let reply: serde_json::Value = serde_json::from_str(&missing).unwrap();
+        let canonical = std::fs::canonicalize(project.path()).unwrap();
+        let looked_at = ta_policy::read_policy::display_path(&canonical.join("PLAN.md"));
+        assert_eq!(
+            reply["looked_at"].as_str(),
+            Some(looked_at.as_str()),
             "must name the path it looked at: {missing}"
         );
-        assert!(
-            missing.contains(&session_dir.path().display().to_string()),
+        assert_eq!(
+            reply["workspace_root"].as_str(),
+            Some(session_dir.path().display().to_string().as_str()),
             "must name the workspace root it did NOT use: {missing}"
         );
-        assert!(missing.contains("project root"), "{missing}");
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains(&looked_at), "{message}");
+        assert!(message.contains("project root"), "{missing}");
     }
 
     /// Without a grant the CoS gets the refusal, with the remedy; with one
@@ -4814,7 +4823,8 @@ mod tests {
             refused.contains(
                 &project
                     .path()
-                    .join(".ta/workflow.toml")
+                    .join(".ta")
+                    .join("workflow.toml")
                     .display()
                     .to_string()
             ),

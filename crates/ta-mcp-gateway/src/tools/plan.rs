@@ -8,6 +8,7 @@ use rmcp::ErrorData as McpError;
 
 use ta_changeset::interaction::InteractionRequest;
 use ta_goal::TaEvent;
+use ta_policy::read_policy::display_path;
 
 use crate::server::{GatewayState, PlanStatusParams, PlanToolParams};
 use crate::validation::{parse_uuid, validate_goal_exists};
@@ -273,13 +274,13 @@ pub fn handle_plan_status(
                  plan from the project root, not from the goal's staging copy, so this means \
                  the project root has no PLAN.md there. Create PLAN.md at that path, or check \
                  that the agent was launched from the right project (workspace {}).",
-                plan_path.display(),
-                project_root.display(),
-                state.config.workspace_root.display()
+                display_path(&plan_path),
+                display_path(&project_root),
+                display_path(&state.config.workspace_root)
             ),
-            "looked_at": plan_path.display().to_string(),
-            "project_root": project_root.display().to_string(),
-            "workspace_root": state.config.workspace_root.display().to_string(),
+            "looked_at": display_path(&plan_path),
+            "project_root": display_path(&project_root),
+            "workspace_root": display_path(&state.config.workspace_root),
         });
         return Ok(CallToolResult::success(vec![
             Content::json(response).map_err(|e| McpError::internal_error(e.to_string(), None))?
