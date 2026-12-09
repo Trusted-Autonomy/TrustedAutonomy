@@ -64,7 +64,7 @@ The `FileVault` backend stores tokens alongside credentials and prunes expired t
 **What is committed to VCS:** nothing credential-related. `.ta/credentials.json` is gitignored. Agents work from session tokens, not raw secrets.
 
 **Security gaps (TA local vault):**
-- `credentials.json` is plaintext JSON with `0600` permissions. If the host is compromised (another process running as the same user), secrets are readable. At-rest encryption (`age`) is planned.
+- `credentials.json` is encrypted at rest with `age`; the key lives in the OS keychain or an owner-only key file (see `docs/security/KEY-CUSTODY.md`). A file that is not `age` ciphertext is refused, never read or converted. If the host is compromised (another process running as the same user), the key and the decrypted secrets are readable by that process.
 - Session tokens are stored in the same file as credentials. Separate token storage would reduce the blast radius of a token leak.
 - No credential rotation enforcement. The vault does not expire stored credentials, only issued tokens. Credential lifetime is human-managed.
 
