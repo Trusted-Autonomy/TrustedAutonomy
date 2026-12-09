@@ -7114,8 +7114,17 @@ fn load_vault_credentials(
 
     let mut cred_config = ta_credentials::CredentialsConfig::for_project(project_root);
     cred_config.use_keychain = use_keychain;
-    let Ok(vault) = ta_credentials::FileVault::open(&cred_config) else {
-        return Vec::new();
+    let vault = match ta_credentials::FileVault::open(&cred_config) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                project = %project_root.display(),
+                error = %e,
+                "credential vault could not be opened; the agent gets no vault credentials. \
+                 Run `ta credentials list` to see the error and how to recover"
+            );
+            return Vec::new();
+        }
     };
     let Ok(summaries) = vault.list() else {
         return Vec::new();
@@ -7588,8 +7597,10 @@ fn launch_agent_via_runtime(
     };
 
     // Apply the sandbox policy compiled above (v0.17.12.6): the provider wraps
-    // the spawn in sandbox-exec (macOS) or bwrap (Linux); on Windows, Job Objects
-    // are applied post-spawn via `sandbox_policy.post_spawn_apply()` (v0.16.4).
+    // the spawn in sandbox-exec (macOS) or bwrap (Linux); on Windows an AppContainer
+    // launch creates the process suspended and joins its Job Object before it runs,
+    // and only the Job-Object-only provider is applied post-spawn via
+    // `sandbox_policy.post_spawn_apply()` (v0.16.4).
     let mut sandbox_policy: Option<ta_runtime::SandboxPolicy> = sandbox_plan
         .as_ref()
         .filter(|p| p.wraps)
@@ -7605,8 +7616,10 @@ fn launch_agent_via_runtime(
         }
     }
 
-    // Resolve the runtime (default: "process").
-    let registry = RuntimeRegistry::new();
+    // Resolve the runtime (default: "process"). Calls to a runtime plugin use the
+    // deadlines from the agent's `runtime.plugin_timeouts`.
+    let registry =
+        RuntimeRegistry::new().with_plugin_timeouts(config.runtime.plugin_timeouts.clone());
     let runtime = match registry.resolve(&config.runtime.name) {
         Ok(rt) => rt,
         Err(e) => {
@@ -7675,8 +7688,9 @@ fn launch_agent_via_runtime(
     };
 
     // Apply the sandbox policy compiled above (v0.17.12.6): the provider wraps
-    // the spawn in sandbox-exec (macOS) or bwrap (Linux); on Windows, Job Objects
-    // are applied post-spawn via `sandbox_policy.post_spawn_apply()` (v0.16.4).
+    // the spawn in sandbox-exec (macOS) or bwrap (Linux); on Windows an AppContainer
+    // launch joins its Job Object before the process runs, and only the Job-Object-only
+    // provider is applied post-spawn via `sandbox_policy.post_spawn_apply()` (v0.16.4).
     // This runs AFTER the AppContainer pre-spawn step so a downgrade to a Job
     // Object is reflected in the request (no relay wrapper without a container).
     let request = match &sandbox_policy {
