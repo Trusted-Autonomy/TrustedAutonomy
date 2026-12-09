@@ -42,8 +42,8 @@ pub use alignment::{
 };
 pub use business_budget::{
     check_budget, ledger_running_total, outstanding_reservations, read_ledger_entries,
-    record_ledger_spend, reserve, BudgetCheckResult, BudgetGuardrails, BudgetLedgerEntry,
-    BudgetReservation, LedgerEntryKind, ReserveOutcome,
+    record_ledger_spend, reserve, team_session_ledger_path, BudgetCheckResult, BudgetGuardrails,
+    BudgetLedgerEntry, BudgetReservation, LedgerEntryKind, ReserveOutcome,
 };
 pub use capability::{CapabilityGrant, CapabilityManifest};
 pub use chat_manifest::{

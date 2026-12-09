@@ -3740,6 +3740,14 @@ pub fn execute(
             updated_goal.workflow = Some(tag.to_string());
         }
 
+        // The team session this role launch belongs to (`--team-session-id`).
+        // Recorded once, here in the operator's goal store: the MCP gateway
+        // reads it to look up the goal's business-metric budget, so a reused
+        // goal (`--goal-id`) keeps the session it was created for.
+        if updated_goal.team_session_id.is_none() {
+            updated_goal.team_session_id = team_session_id.map(str::to_string);
+        }
+
         // What this launch asked of the model (tier/effort/concrete model, and
         // whether the effort reached the agent). Read by `ta goal status` and
         // `ta cost report --group-by tier,effort`.

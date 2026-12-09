@@ -443,6 +443,7 @@ fn start(
             per_action_max_pct: b.per_action_max_pct,
             soft_threshold_pct: b.soft_threshold_pct,
             objective: b.objective,
+            amount_field: b.amount_field,
         }
     });
 
@@ -658,7 +659,7 @@ fn format_budget_status(
 }
 
 fn budget_ledger_path(project_root: &Path, session_id: &str) -> std::path::PathBuf {
-    session_dir(project_root, session_id).join("budget-ledger.jsonl")
+    ta_policy::business_budget::team_session_ledger_path(project_root, session_id)
 }
 
 #[cfg(test)]
@@ -709,6 +710,7 @@ budget:
   per_action_max_pct: 10.0
   soft_threshold_pct: 80.0
   objective: "generate income > 2x within 6 months after fees"
+  amount_field: /notional_usd
 "#,
         )
         .unwrap();
@@ -991,6 +993,7 @@ budget:
         assert_eq!(budget.total, 1000.0);
         assert_eq!(budget.per_action_max_pct, Some(10.0));
         assert_eq!(budget.soft_threshold_pct, Some(80.0));
+        assert_eq!(budget.amount_field.as_deref(), Some("/notional_usd"));
     }
 
     #[test]
@@ -1083,6 +1086,7 @@ budget:
             per_action_max_pct: Some(10.0),
             soft_threshold_pct: Some(80.0),
             objective: None,
+            amount_field: None,
         });
 
         let lines = format_budget_status(&budget, 250.0, Some(50_000));
@@ -1099,6 +1103,7 @@ budget:
             per_action_max_pct: Some(10.0),
             soft_threshold_pct: Some(80.0),
             objective: None,
+            amount_field: None,
         });
 
         let lines = format_budget_status(&budget, 850.0, None);

@@ -556,6 +556,15 @@ pub struct GoalRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_failure: Option<crate::launch_failure::LaunchFailure>,
 
+    /// The team session this goal was launched for (`ta run --team-session-id`),
+    /// stamped once by `ta run` in the operator's own goal store and never
+    /// changed. The MCP gateway reads it to find the session whose workflow
+    /// declares this goal's business-metric budget: the budget's source is this
+    /// record plus the session's `state.json`, never anything the agent says.
+    /// `None` for a goal that is not a team-session role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_session_id: Option<String>,
+
     /// Memory entry IDs written during this goal run (v0.15.13.2).
     ///
     /// Populated by `ta draft build` when it detects an empty overlay diff but
@@ -984,6 +993,7 @@ impl GoalRun {
             request_provenance: None,
             candidate_id: None,
             launch_failure: None,
+            team_session_id: None,
             memory_entries_created: Vec::new(),
             created_at: now,
             updated_at: now,
@@ -1096,6 +1106,16 @@ mod tests {
         gr.origin = Some("cos".to_string());
         let loaded: GoalRun = serde_json::from_str(&serde_json::to_string(&gr).unwrap()).unwrap();
         assert_eq!(loaded.origin.as_deref(), Some("cos"));
+    }
+
+    #[test]
+    fn team_session_id_round_trips_and_is_absent_when_unset() {
+        let mut gr = test_goal_run();
+        let json = serde_json::to_string(&gr).unwrap();
+        assert!(!json.contains("team_session_id"), "{json}");
+        gr.team_session_id = Some("desk-1".to_string());
+        let loaded: GoalRun = serde_json::from_str(&serde_json::to_string(&gr).unwrap()).unwrap();
+        assert_eq!(loaded.team_session_id.as_deref(), Some("desk-1"));
     }
 
     #[test]

@@ -141,6 +141,13 @@ pub struct WorkflowBudget {
     /// > 2x within 6 months after fees") — carried into role context.
     #[serde(default)]
     pub objective: Option<String>,
+    /// JSON pointer (RFC 6901, e.g. `/amount`) into a `ta_external_action`
+    /// payload that names the number the action spends, in `metric` units.
+    /// When set, the gateway takes the amount from the payload instead of the
+    /// agent's declaration and refuses a call whose declared amount differs.
+    /// Leave it unset when the action payload does not carry its cost.
+    #[serde(default)]
+    pub amount_field: Option<String>,
 }
 
 /// A single stage in the workflow.
@@ -408,6 +415,27 @@ budget:
         assert_eq!(budget.per_action_max_pct, None);
         assert_eq!(budget.soft_threshold_pct, None);
         assert_eq!(budget.objective, None);
+    }
+
+    #[test]
+    fn parse_workflow_yaml_with_budget_amount_field() {
+        let yaml = r#"
+name: trading-desk
+stages:
+  - name: trade
+    roles: [trader]
+roles:
+  trader:
+    agent: claude-code
+    prompt: "Execute trades"
+budget:
+  metric: usd
+  total: 500.0
+  amount_field: /order/notional_usd
+"#;
+        let def = WorkflowDefinition::from_yaml(yaml).unwrap();
+        let budget = def.budget.expect("budget should be parsed");
+        assert_eq!(budget.amount_field.as_deref(), Some("/order/notional_usd"));
     }
 
     #[test]

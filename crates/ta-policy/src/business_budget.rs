@@ -75,6 +75,28 @@ pub struct BudgetGuardrails {
     /// Human-readable objective this budget serves.
     #[serde(default)]
     pub objective: Option<String>,
+    /// JSON pointer (RFC 6901, e.g. `/amount`) into an action's payload that
+    /// names the number the action spends, in `metric` units. When set, the
+    /// gateway reads the amount from the payload of a `ta_external_action`
+    /// call instead of trusting the amount the agent declares, and refuses
+    /// the call when the two differ. Leave it unset for an action type whose
+    /// payload does not carry its cost; the amount is then the agent's own
+    /// declaration.
+    #[serde(default)]
+    pub amount_field: Option<String>,
+}
+
+/// Where a team session's budget ledger lives, relative to the real project
+/// root: `.ta/team-sessions/<session_id>/budget-ledger.jsonl`. The gateway
+/// computes this itself from the session that owns the calling goal and never
+/// takes a path from an agent; the daemon uses the same function to render the
+/// running total into a role's context.
+pub fn team_session_ledger_path(project_root: &Path, session_id: &str) -> PathBuf {
+    project_root
+        .join(".ta")
+        .join("team-sessions")
+        .join(session_id)
+        .join("budget-ledger.jsonl")
 }
 
 /// What a ledger entry records.
@@ -706,6 +728,7 @@ mod tests {
             per_action_max_pct: Some(10.0),
             soft_threshold_pct: Some(80.0),
             objective: Some("generate income > 2x within 6 months after fees".to_string()),
+            amount_field: None,
         }
     }
 
@@ -754,6 +777,7 @@ mod tests {
             per_action_max_pct: None,
             soft_threshold_pct: None,
             objective: None,
+            amount_field: None,
         };
         assert_eq!(check_budget(&g, 0.0, 999.0), BudgetCheckResult::Ok);
         assert!(check_budget(&g, 0.0, 1001.0).is_hard_limit_exceeded());
@@ -840,6 +864,7 @@ mod tests {
             per_action_max_pct: None,
             soft_threshold_pct: None,
             objective: None,
+            amount_field: None,
         }
     }
 
@@ -1180,6 +1205,29 @@ mod tests {
         let entries = read_ledger_entries(&log_path);
         assert_eq!(entries.len(), 3, "the partial line is skipped, not merged");
         assert_eq!(ledger_running_total(&log_path), 125.0);
+    }
+
+    #[test]
+    fn the_session_ledger_path_is_computed_under_the_session_state_directory() {
+        let path = team_session_ledger_path(Path::new("/proj"), "desk-1");
+        assert_eq!(
+            path,
+            Path::new("/proj")
+                .join(".ta")
+                .join("team-sessions")
+                .join("desk-1")
+                .join("budget-ledger.jsonl")
+        );
+    }
+
+    #[test]
+    fn guardrails_without_amount_field_still_deserialize() {
+        let g: BudgetGuardrails = serde_json::from_str(r#"{"metric":"usd","total":10.0}"#).unwrap();
+        assert_eq!(g.amount_field, None);
+        let g: BudgetGuardrails =
+            serde_json::from_str(r#"{"metric":"usd","total":10.0,"amount_field":"/amount"}"#)
+                .unwrap();
+        assert_eq!(g.amount_field.as_deref(), Some("/amount"));
     }
 
     #[test]

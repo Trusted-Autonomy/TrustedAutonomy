@@ -887,6 +887,7 @@ mod tests {
             request_provenance: None,
             candidate_id: None,
             launch_failure: None,
+            team_session_id: None,
             parent_goal_id: None,
             source_snapshot: None,
             is_macro: false,
