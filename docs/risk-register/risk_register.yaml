@@ -2,7 +2,10 @@
 # One row per risk. `score` is likelihood x impact on 1 to 4 scales, written by the reviewer, not the owner.
 #   impact 1 minor, 2 moderate, 3 serious (a control is weakened), 4 a core promise breaks
 #   likelihood 1 needs unusual conditions, 2 needs a specific setup, 3 common use reaches it, 4 certain
-# status is `open` everywhere: no row has a covering test mapped, and no claim here is evidence of safety.
+# status: `open` = nothing on the hardening branch addresses the row; `partial` = part of the row's claim was
+# changed in code (see `mitigations`, each names the commit); `covered` is not used because no row has a
+# `cargo:` test id mapped (the tests named in `mitigations` are inline Rust tests). Reconciled 2026-12-08
+# against the hardening branch; see REVIEW.md. No claim here is evidence of safety.
 # Scope: 10 of 60 components (about 13 percent of lines) were read; see REVIEW.md. This file is not a
 # compliance, certification or legal statement.
 - id: SEC-01
@@ -45,7 +48,9 @@
   likelihood: 3
   impact: 3
   score: 9
-  status: open
+  status: partial
+  mitigations:
+  - 'commit 80d176b842: build_validator_context and build_opinion_context in human_verify.rs now fence the agent question, context and opinion text as untrusted data with a size cap (test reviewer_prompts_fence_agent_supplied_text). Not changed: extract_marker_json still takes the first matching line; build_supervisor_prompt and DraftSummary::render_markdown still embed agent-written text unfenced.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -87,7 +92,9 @@
   likelihood: 3
   impact: 3
   score: 9
-  status: open
+  status: partial
+  mitigations:
+  - 'commits f127abd91d, 223a1da742, 16ce4268f5: negative and non-finite amounts are refused in check_budget and record_ledger_spend; business_budget::reserve takes the ledger lock and re-reads it, and dispatch_auto_action_with_pipeline and handle_human_verify_with_pipeline reserve before running and then commit or release; an unreadable ledger makes reserve refuse. Not changed: the guardrails, amount and ledger path still come from the calling agent''s params and the agent can omit them; a human-approved escalation releases its reservation and records no spend.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -136,6 +143,8 @@
   impact: 3
   score: 9
   status: open
+  mitigations:
+  - 'commits 8494a1626a, 45bc293882: FsMediator now validates paths, staging refs and content. This hardens the component but does not wire it: the crate still has no non-test caller. ta-sandbox still has no dependent crate. Correction: AccessFilter::tighten has a production caller (auto_approve.rs, per-agent override merge), so that citation no longer fits the row.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -202,7 +211,9 @@
   likelihood: 2
   impact: 3
   score: 6
-  status: open
+  status: partial
+  mitigations:
+  - 'commits c8583e1b30, b854e10a60: resolve_workload_context takes the calling goal id and looks up that goal''s own routing decision (unknown goal gets the restrictive tier); the gateway reads the launch goal id from TA_GOAL_ID. Not changed: wayfinder_task capture still accepts any goal id that parses as a UUID, and omitting the goal id in handle_external_action still skips the per-goal rate limit.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -267,7 +278,9 @@
   likelihood: 2
   impact: 3
   score: 6
-  status: open
+  status: partial
+  mitigations:
+  - 'commit 284def9f94: the lines-changed limit is now measured (measure_lines_changed in tools/draft.rs) instead of 0. Commits 49f8c69052, 6edd2ab562, bf0f4acf54: verification commands run in the OS sandbox with an idle timeout and outside the gateway lock, and a per-agent override keeps the project''s own test and lint commands. Not changed: the agent still authors the code those checks run, auto-apply still copies live staging files, assess_risk still reads paths only, and a constitution approve result still skips the baseline size and path checks. Sandbox paths on Linux and Windows were not run.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -384,7 +397,9 @@
   likelihood: 2
   impact: 3
   score: 6
-  status: open
+  status: partial
+  mitigations:
+  - 'commits 445ce17ed5 (Posture::parse and Posture::resolve fail closed to strict), 231182241b (an unreadable connectors file withholds every credential), 405a5af7fa and f65e4ea8e4 (a deny glob that does not compile denies; disjoint allow lists deny), 38b4e83220 (review and block patterns). Not changed: policy structs still ignore unknown keys, and enabling auto-approval with only the on switch still approves any draft.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -455,7 +470,9 @@
   likelihood: 2
   impact: 3
   score: 6
-  status: open
+  status: partial
+  mitigations:
+  - 'commits f8f916620d (audit and attestation key files created owner-only via write_new_private), 1e1e4a692f (fallback vault key created owner-only from the first byte), a8aa17946e (verify-attestation no longer creates a key). The permission window described in the row is closed in code on unix; not run on Windows. The attestation key is still stored in the project tree.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -545,7 +562,9 @@
   likelihood: 2
   impact: 3
   score: 6
-  status: open
+  status: partial
+  mitigations:
+  - 'commit a9e0543b36: StagingWorkspace::diff_file compares bytes, so an edit in invalid UTF-8 now reports a change. Not changed: OverlayWorkspace::compare_staged_file still shows a file with a NUL byte in its first 8 KB as a byte count only.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -596,7 +615,9 @@
   likelihood: 3
   impact: 2
   score: 6
-  status: open
+  status: partial
+  mitigations:
+  - 'commit c59f56fb01: is_secret_key now covers camelCase and *_token style names and SECRET_PREFIXES covers more token prefixes (tests camel_case_and_common_token_key_names_are_redacted, more_credential_shapes_in_text_are_redacted). Not changed: the apply-time scan in ta-changeset secret_scan.rs (one match per line, doc-example downgrade, no hex or short generic secrets).'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -662,7 +683,9 @@
   likelihood: 1
   impact: 3
   score: 3
-  status: open
+  status: partial
+  mitigations:
+  - 'commit d36f9e98cc: Catalog::load_from applies a project override of an agent framework''s verify and login settings only after the user approves that exact content (ta agent-login approve-overrides). Not changed: plugin manifests, diff handlers, review channels and quorum files in a project .ta directory.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -773,7 +796,9 @@
   likelihood: 1
   impact: 3
   score: 3
-  status: open
+  status: partial
+  mitigations:
+  - 'commit 46cd9611fc: FileVault::save writes a uniquely named owner-only temp file, syncs it and renames it over the vault. Not changed: the vault is still read, modified and rewritten without a lock, and OutcomeKeyStore::save and daemon_tokens::save_file still use fixed temp names with no lock.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -829,7 +854,9 @@
   likelihood: 1
   impact: 3
   score: 3
-  status: open
+  status: partial
+  mitigations:
+  - 'commit 4f5ac4eae8: verification now fails closed (non-zero exit) when checkpoints exist and the audit key cannot be used, with --skip-checkpoints as the explicit opt-out (CheckpointSink::access_for_project). Commit 7b1b4ab9f4: appends are serialised and chain state advances only after a successful write. Not changed: entries after the last checkpoint and removal of trailing entries are still not detected, checkpoints are still every tenth entry, and an unsigned project has none.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -862,7 +889,9 @@
   likelihood: 1
   impact: 3
   score: 3
-  status: open
+  status: partial
+  mitigations:
+  - 'commit f43f1ac82d: windows_check loads ProjectedFSLib.dll with LOAD_LIBRARY_SEARCH_SYSTEM32. Only type-checked for the Windows target; never run on a Windows host and no test exists.'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:

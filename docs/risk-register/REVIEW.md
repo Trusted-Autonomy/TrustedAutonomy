@@ -1,6 +1,6 @@
 # Review notes for the Trusted Autonomy risk register draft
 
-**Plain version.** `risk_register.yaml` in this folder is a draft list of 24 risks in Trusted
+**Plain version.** `risk_register.yaml` in this folder is a draft list of 26 risks in Trusted
 Autonomy (TA), made by a model and then checked claim by claim against the source by a second AI
 agent. It has not been confirmed by a maintainer. Nothing in it is evidence that TA is safe or
 unsafe, and it is not a compliance, certification or legal statement. It covers about 13 percent of
@@ -9,6 +9,74 @@ the code (below). A risk missing from it is not a finding of safety.
 Written 2026-12-06 from TA `main` at `81194e8`. Dates and commit are the only facts about the
 code state; re-run before relying on a line number.
 
+## Reconciliation with the hardening branch
+
+Reconciled 2026-12-08 against the commits after `81194e8` on this branch (`git log 81194e8..HEAD`),
+by re-reading each cited function in the current tree. The register's `status` and `mitigations`
+fields carry the result; `status: covered` is not used because no row has a mapped test.
+
+**What the hardening commits changed.** Budget checks refuse negative and non-finite amounts and
+reserve spend under a ledger lock. Reviewer prompts fence agent-written text. The auto-approve
+size limit is measured, and its test and lint commands run in an OS sandbox with an idle timeout.
+Key and vault files are created owner-only, and the vault is replaced atomically. Posture, the
+connectors file and deny globs fail closed. Audit verification fails closed when its signing key
+is unusable, and audit appends are serialised. The security tier is looked up per goal. Project
+overrides of agent-framework login settings need the user's approval. Several path, symlink and
+byte-comparison defects in staging and the mediator were corrected.
+
+**What remains open.** 14 of the 26 rows are untouched and 12 are partly changed; none is closed.
+Still open in the code: the budget limits and amount still come from the calling agent; the
+gateway still treats a "require approval" result as allowed in its shared policy helper; some
+documented policy-document controls have no caller that enforces them; the supervisor prompt, the
+marker-line parser, the renderers and the apply-time secret scan are unchanged; the plugin,
+workflow and registry install paths and the wiki cache path handling are unchanged; audit tail
+truncation after the last checkpoint is still not detected; a same-user agent can still read the
+human credential. Open owner decisions that these rows depend on: whether the budget guardrails
+should come from the server, whether policy-document controls should be enforced or removed from
+the documentation, and whether `ta-sandbox` and `ta-mediation` should be wired in or removed.
+
+**What was not verified.** The fixes were checked by per-crate tests on macOS. The Linux sandbox
+path, the Windows sandbox, Windows file locking and the Windows DLL search change were not run.
+Rows `SEC-12` and `SEC-23` have their described defect closed in code but carry `partial` for
+that reason. Line numbers inside `reviewer_notes` were written against `81194e8` and are not
+updated; they are stale for every file changed since (use the function names).
+
+**Nothing in this reconciliation is evidence that TA is safe.** A row marked `partial` still has
+the remaining exposure written in its `mitigations`; an `open` row has no change. The register
+still covers 10 of 60 components, and a row missing from it is not a finding of safety.
+
+| Row | Status | Commits | What remains |
+|---|---|---|---|
+| `SEC-01` | open | none | same-user agent reads the human credential; documented as a speed bump |
+| `SEC-02` | partial | 80d176b842 | marker-line parser, supervisor prompt and advisor summary text are unfenced |
+| `SEC-03` | partial | f127abd91d, 223a1da742, 16ce4268f5 | guardrails, amount and ledger path are agent-supplied; human-approved escalations record no spend |
+| `PROC-01` | open | 8494a1626a, 45bc293882 (component hardening only) | `ta-sandbox` and `FsMediator` still have no production caller; the `AccessFilter::tighten` citation is no longer accurate (it has a caller in `auto_approve.rs`); the governed-path snapshot and rollback functions still have no caller outside their crate |
+| `SEC-04` | open | none | first match in a layer still decides |
+| `SEC-05` | partial | c8583e1b30, b854e10a60 | proposals attach to any UUID goal id; omitting the goal id skips the rate limit |
+| `SEC-06` | open | none | unreadable key or secret file still read as absent (`read_trimmed`) |
+| `SEC-07` | partial | 284def9f94, 49f8c69052, 6edd2ab562, bf0f4acf54 | agent authors the checked code; auto-apply copies live staging; risk score reads paths only; constitution approve skips baseline checks |
+| `SEC-08` | open | none | `WikiCache::page_path` and related joins unchanged |
+| `SEC-09` | open | none | install paths unchanged |
+| `SEC-10` | partial | 445ce17ed5, 231182241b, 405a5af7fa, f65e4ea8e4, 38b4e83220 | unknown policy keys still ignored; auto-approval with only the on switch still approves any draft |
+| `SEC-11` | open | none | renderers unchanged |
+| `SEC-12` | partial | f8f916620d, 1e1e4a692f, a8aa17946e | window closed in code on unix, not run on Windows; attestation key still in the project tree |
+| `SEC-13` | open | none | staging symlink and excluded-directory behaviour unchanged (80a1dfb18b changes only build-cache alias matching) |
+| `SEC-14` | open | none | read-sandbox gaps unchanged |
+| `SEC-15` | partial | a9e0543b36 | NUL-byte files are still shown as a byte count |
+| `SEC-16` | open | none | wiki URL and token handling unchanged |
+| `SEC-17` | partial | c59f56fb01 | apply-time secret scan unchanged |
+| `AUD-01` | open | none | external action still runs before its log entry; failed write still a warning |
+| `SEC-18` | partial | d36f9e98cc | plugin, diff-handler, channel and quorum files unchanged |
+| `SEC-19` | open | none | missing snapshot still disables conflict checks (d5e5a42f76 changes only how the snapshot walks symlinks) |
+| `SEC-20` | open | none | latent helpers unchanged |
+| `SEC-21` | partial | 46cd9611fc | no lock on the vault; fixed temp names for outcome keys and daemon tokens |
+| `SEC-22` | open | none | supervisor still runs in the staging copy |
+| `AUD-02` | partial | 4f5ac4eae8, 7b1b4ab9f4 | tail truncation after the last checkpoint; unsigned default |
+| `SEC-23` | partial | f43f1ac82d | defect closed in code; never run on a Windows host |
+
+The citation check was re-run on the current tree: 143 of 143 `file::function` citations still
+resolve (name match only). `rr register render` loads and renders the register without error.
+
 ## What was done
 
 | Step | Tool | Result |
@@ -16,7 +84,7 @@ code state; re-run before relying on a line number.
 | 1. Draft | `rr draft run --provider claude-cli`, 10 crates, brief `riskrated.context.yaml` (written from TA's mission and constitution documents, not yet confirmed by a maintainer) | 60 requests, 211 proposals kept, 5 rejected by the tool's own checks (a quoted line was not in the file) |
 | 2. Mechanical check | built into `rr draft` | every proposal's file, function and quoted lines exist; this proves the quote is real, not that the reading is right |
 | 3. Independent read | five AI agents, each reading the code of its proposals and looking for guards in callers | 109 proposals with impact 3 or 4 checked: 33 confirmed, 49 partial (true but narrower or mitigated), 27 not confirmed |
-| 4. Consolidation | by the reviewing agent | 76 of the 82 confirmed or partial proposals, plus 11 not-confirmed ones used as evidence in two rows (`PROC-01` and the latent-defect row), became 24 rows; duplicates merged, ratings taken from the independent read. The other 6 are listed below |
+| 4. Consolidation | by the reviewing agent | 76 of the 82 confirmed or partial proposals, plus 11 not-confirmed ones used as evidence in two rows (`PROC-01` and the latent-defect row), became 26 rows; duplicates merged, ratings taken from the independent read. The other 6 are listed below |
 | 5. Citation check | script: every `file::function` citation has its file and the function name | 143 of 143 resolve (this is a name match, not a trace run) |
 
 About a quarter of the checked proposals (27 of 109) did not survive the independent read. Most
@@ -34,7 +102,7 @@ second read; do not publish step 1 output alone.
   boundary).
 * 102 proposals with impact 1 or 2 were not independently read. They are in the draft file under
   `.riskrated/drafts/` (not committed) and are not in the register.
-* No test is mapped to any row, so every row is `open`. Rust inline tests have no `cargo:` ids
+* No test is mapped to any row, so no row is `covered`. Rust inline tests have no `cargo:` ids
   yet.
 
 ## Decisions a maintainer must make
@@ -91,7 +159,7 @@ These are listed so nobody re-raises them without new evidence. "Latent" means t
 
 ## Not wired into CI
 
-The register is not part of any pipeline. `rr ci` can gate on it later, but every row is `open`
+The register is not part of any pipeline. `rr ci` can gate on it later, but every row is `open` or `partial`
 with no mapped tests, so a gate would fail on every row at or above the threshold in
 `riskrated.toml` (9 on these 1 to 4 scales). Map tests first, or accept the rows by name with the
 ratchet.
