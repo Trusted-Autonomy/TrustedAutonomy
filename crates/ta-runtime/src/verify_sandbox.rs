@@ -123,6 +123,12 @@ const WINDOWS_ENV_MACHINE: &[&str] = &[
     "ProgramFiles(x86)",
     "ProgramW6432",
     "ProgramData",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "COMPUTERNAME",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
     "CommonProgramFiles",
     "CommonProgramFiles(x86)",
     "CommonProgramW6432",
@@ -2017,7 +2023,10 @@ mod tests {
         #[cfg(unix)]
         let cmd = "i=0; while [ $i -lt 12 ]; do echo tick-$i; sleep 0.2; i=$((i+1)); done";
         #[cfg(windows)]
-        let cmd = "for /L %i in (0,1,11) do @(echo tick-%i & ping -n 1 -w 200 192.0.2.1 >nul)";
+        // `ping` to an unreachable address is the delay and returns 1, so the command
+        // ends with an explicit success: only its output decides this test.
+        let cmd = "(for /L %i in (0,1,11) do @(echo tick-%i & ping -n 1 -w 200 192.0.2.1 >nul)) \
+                   & exit /b 0";
         let out = run_unsandboxed(&shell_request(&w, cmd, 1));
         match out {
             VerifyOutcome::Passed { output_tail } => assert!(output_tail.contains("tick-11")),
@@ -2033,8 +2042,8 @@ mod tests {
         let cmd = "mkdir -p target; i=0; while [ $i -lt 12 ]; do echo x >> target/artifact; \
                    sleep 0.2; i=$((i+1)); done";
         #[cfg(windows)]
-        let cmd = "(if not exist target mkdir target) & for /L %i in (0,1,11) do \
-                   @(echo x>>target\\artifact & ping -n 1 -w 200 192.0.2.1 >nul)";
+        let cmd = "(if not exist target mkdir target) & (for /L %i in (0,1,11) do \
+                   @(echo x>>target\\artifact & ping -n 1 -w 200 192.0.2.1 >nul)) & exit /b 0";
         let out = run_unsandboxed(&shell_request(&w, cmd, 1));
         assert!(
             out.passed(),

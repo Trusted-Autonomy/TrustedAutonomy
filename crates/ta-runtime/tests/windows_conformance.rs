@@ -538,14 +538,14 @@ fn len(file: &Path) -> u64 {
 }
 
 /// A background `cmd.exe` that appends to `file` (in the working directory, which is
-/// the staging root) about once a second, as a `start /b` fragment. Plain `cmd.exe`
-/// and `ping` (the delay) so the test does not depend on how long PowerShell takes to
-/// start in the container.
+/// the staging root) in a loop until it is killed, as a `start /b` fragment. Only
+/// `cmd.exe` built-ins: inside the container `ping` cannot reach the IP driver and
+/// fails at once ("Access is denied" / "Unable to contact IP driver"), `timeout`
+/// refuses redirected input, and PowerShell is slow to start, so none of them can
+/// be the delay. A tight loop is dead-simple to check: it grows the file quickly
+/// while alive and not at all once it is killed.
 fn heartbeat_child(file: &str) -> String {
-    format!(
-        "start \"\" /b cmd /d /c \"for /L %i in (1,1,100000) do @(echo x>>{file} & \
-         ping -n 2 127.0.0.1 >nul)\""
-    )
+    format!("start \"\" /b cmd /d /c \"for /L %i in (1,1,100000000) do @echo x>>{file}\"")
 }
 
 #[test]
@@ -553,9 +553,9 @@ fn verify_idle_timeout_kills_a_child_the_command_started() {
     let w = verify_world();
     let heartbeat = w.staging.join("hb-idle.txt");
     // The heartbeat is in the staging root, which is not a watched directory, so it
-    // does not count as progress; the main command is silent (`ping` is the sleep).
+    // does not count as progress; the main command is silent (a long empty loop).
     let cmd = format!(
-        "{} && ping -n 121 127.0.0.1 >nul",
+        "{} && for /L %i in (1,1,200000000) do @rem",
         heartbeat_child("hb-idle.txt")
     );
     let Some(out) = verify(&w, &cmd, secs(10)) else {
@@ -584,7 +584,7 @@ fn verify_completion_kills_a_child_the_command_left_running() {
     let cmd = format!(
         "{} && {}",
         heartbeat_child("hb-done.txt"),
-        "for /L %i in (1,1,120) do @(if not exist hb-done.txt ping -n 2 127.0.0.1 >nul)"
+        "for /L %i in (1,1,5000000) do @if exist hb-done.txt exit /b 0"
     );
     let Some(out) = verify(&w, &cmd, secs(60)) else {
         return;
@@ -647,23 +647,153 @@ fn verify_environment_is_scrubbed_and_home_is_private() {
     );
 }
 
+/// A PowerShell script that reports on how PowerShell sees itself WITHOUT calling a
+/// single cmdlet from `Microsoft.PowerShell.Utility` (only language features, .NET
+/// calls and the `Core` cmdlets `Import-Module`, `Get-Command`, `Get-Module`), so it
+/// still prints when the Utility cmdlets are missing. Single quotes only (it goes
+/// inside `cmd.exe` double quotes); one `P` call per line of output.
+const POWERSHELL_PROBE: &str = "function P($s){[Console]::WriteLine($s)}; \
+    P ('ver=' + $PSVersionTable.PSVersion + ' home=' + $PSHOME + ' x64=' + [Environment]::Is64BitProcess); \
+    $k=@(); foreach($e in [Environment]::GetEnvironmentVariables().Keys){$k+=$e}; \
+    [Array]::Sort($k); P ('env=' + [String]::Join(',',$k)); \
+    P ('PSModulePath=' + [Environment]::GetEnvironmentVariable('PSModulePath')); \
+    P ('LocalAppData=' + [Environment]::GetFolderPath('LocalApplicationData') + ' Docs=' + [Environment]::GetFolderPath('MyDocuments')); \
+    $d=$PSHOME + '\\Modules\\Microsoft.PowerShell.Utility'; \
+    P ('moddir=' + [IO.Directory]::Exists($d)); \
+    try { $t=[IO.File]::ReadAllText($d + '\\Microsoft.PowerShell.Utility.psd1'); \
+      P ('psd1=' + $t.Length + ' ' + $t.Substring(0,[Math]::Min(120,$t.Length)).Replace([Environment]::NewLine,' ')) } \
+    catch { P ('psd1 read failed: ' + $_.Exception.Message) }; \
+    try { Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; P 'import ok' } \
+    catch { P ('import failed: ' + $_.Exception.Message) }; \
+    try { P ('write-output found=' + [bool](Get-Command Write-Output -ErrorAction SilentlyContinue) \
+      + ' modules=' + @(Get-Module -ListAvailable).Count) } \
+    catch { P ('get-command failed: ' + $_.Exception.Message) }";
+
+/// `set` commands (joined with `&&`, ending in `&& `) that give the command the
+/// host's value of each of `names` that has one `cmd.exe` can carry unchanged.
+fn set_from_host(names: &[&str]) -> String {
+    let mut out = String::new();
+    for name in names {
+        if let Ok(value) = std::env::var(name) {
+            if !value.contains(['"', '%', '!', '\r', '\n']) {
+                out.push_str(&format!("set \"{name}={value}\" && "));
+            }
+        }
+    }
+    out
+}
+
+/// The whole host environment (but PATH, and anything that looks like a secret) as
+/// `set` commands, capped so the command line stays below the `cmd.exe` limit.
+fn set_whole_host_environment() -> String {
+    let mut names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
+    names.sort();
+    let mut out = String::new();
+    for name in names {
+        let upper = name.to_uppercase();
+        let secretish = ["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL"]
+            .iter()
+            .any(|s| upper.contains(s));
+        if secretish || upper == "PATH" || name.is_empty() || name.contains(['=', '"']) {
+            continue;
+        }
+        let part = set_from_host(&[name.as_str()]);
+        if out.len() + part.len() < 5000 {
+            out.push_str(&part);
+        }
+    }
+    out
+}
+
+/// Run the probe under `label`, with `before` (a `set ... && ` prefix) and PowerShell
+/// options `options`, and describe the outcome for a failure message.
+fn powershell_probe_run(w: &VerifyWorld, label: &str, before: &str, options: &str) -> String {
+    let started = std::time::Instant::now();
+    let command = format!(
+        "{before}powershell.exe -NoProfile -NonInteractive {options} -Command \"{POWERSHELL_PROBE}\""
+    );
+    let out = match verify(w, &command, secs(150)) {
+        Some(out) => format!("{out:?}"),
+        None => "(no container)".to_string(),
+    };
+    format!(
+        "=== {label} ({:.1}s)\n{out}\n",
+        started.elapsed().as_secs_f32()
+    )
+}
+
+/// Everything that could explain missing cmdlets, gathered only after a failure
+/// (it runs PowerShell several times): the probe as the sandbox runs it, then with
+/// one environment change at a time.
+fn powershell_diagnostics(w: &VerifyWorld) -> String {
+    let machine = [
+        "ALLUSERSPROFILE",
+        "PUBLIC",
+        "COMPUTERNAME",
+        "USERNAME",
+        "USERDOMAIN",
+        "PROCESSOR_IDENTIFIER",
+        "PROCESSOR_LEVEL",
+        "PROCESSOR_REVISION",
+        "LOGONSERVER",
+        "SESSIONNAME",
+    ];
+    let user_dirs = ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME"];
+    let mut report = String::new();
+    report += &powershell_probe_run(w, "as the sandbox runs it", "", "");
+    report += &powershell_probe_run(w, "PSModulePath unset", "set \"PSModulePath=\" && ", "");
+    report += &powershell_probe_run(w, "-ExecutionPolicy Bypass", "", "-ExecutionPolicy Bypass");
+    report += &powershell_probe_run(
+        w,
+        "host PSModulePath",
+        &set_from_host(&["PSModulePath"]),
+        "",
+    );
+    report += &powershell_probe_run(
+        w,
+        "machine variables from host",
+        &set_from_host(&machine),
+        "",
+    );
+    report += &powershell_probe_run(w, "host user directories", &set_from_host(&user_dirs), "");
+    report += &powershell_probe_run(
+        w,
+        "working directory C:\\Windows",
+        "cd /d %SystemRoot% && ",
+        "",
+    );
+    report += &powershell_probe_run(
+        w,
+        "whole host environment",
+        &set_whole_host_environment(),
+        "",
+    );
+    report
+}
+
 /// Windows PowerShell must start in the verification container WITH its cmdlets
 /// (they are found through PSModulePath, which the sandbox sets). Other tests use
 /// PowerShell as a control, and some of them (`exit 0`) would pass even when every
 /// cmdlet is missing, so this one runs a cmdlet and a .NET call and checks the output.
+/// When it fails it reruns a cmdlet-free probe under several environments and prints
+/// all of them, so one CI run shows which difference matters.
 #[test]
 fn verify_powershell_runs_cmdlets_in_the_container() {
     let w = verify_world();
     let script = "Write-Output ('cmdlet-' + (Get-Date -Year 2000 -Month 1 -Day 1).Year); \
                   Start-Sleep -Milliseconds 50; \
                   Write-Output ('net-' + [Math]::Abs(-3))";
-    let Some(out) = verify(&w, &ps(script), secs(120)) else {
+    let Some(out) = verify(&w, &ps(script), secs(150)) else {
         return;
     };
-    assert!(out.passed(), "{out:?}");
     let text = tail(&out);
-    assert!(text.contains("cmdlet-2000"), "no cmdlet ran: {text}");
-    assert!(text.contains("net-3"), "{text}");
+    if !(out.passed() && text.contains("cmdlet-2000") && text.contains("net-3")) {
+        panic!(
+            "PowerShell did not run its cmdlets in the verification container: {out:?}\n\n\
+             diagnostics:\n{}",
+            powershell_diagnostics(&w)
+        );
+    }
 }
 
 #[test]
@@ -827,27 +957,31 @@ fn the_agent_sees_the_launchers_environment_and_not_the_parents() {
     std::env::remove_var(canary);
 }
 
-/// Count `ping.exe` processes on the host whose command line holds ` -n <count> `
-/// (a count unique to this test run).
-fn pings_with_count(count: u32) -> usize {
-    let script = format!(
-        "(Get-CimInstance Win32_Process -Filter \"Name='ping.exe'\" | \
-         Where-Object {{ $_.CommandLine -like '* -n {count} *' }} | Measure-Object).Count"
-    );
+/// Run a `Get-CimInstance Win32_Process` query for `cmd.exe` on the host and return
+/// PowerShell's output; the script is the expression after the pipe.
+fn cmd_exe_query(after_pipe: &str) -> String {
+    let script = format!("Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | {after_pipe}");
     let out = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .expect("could not run powershell.exe to list processes");
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .unwrap_or_else(|_| {
-            panic!(
-                "could not read the process count from powershell: stdout {:?}, stderr {:?}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            )
-        })
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Count `cmd.exe` processes on the host whose command line holds `token`.
+fn cmd_exes_with_token(token: &str) -> usize {
+    let text = cmd_exe_query(&format!(
+        "Where-Object {{ $_.CommandLine -like '*{token}*' }} | Measure-Object | \
+         Select-Object -ExpandProperty Count"
+    ));
+    text.parse().unwrap_or_else(|_| {
+        panic!("could not read the process count from powershell: output {text:?}")
+    })
+}
+
+/// Every `cmd.exe` command line on the host, for a failure message.
+fn all_cmd_exe_command_lines() -> String {
+    cmd_exe_query("Select-Object -ExpandProperty CommandLine")
 }
 
 /// Poll `done` until it holds or `patience` has passed: the wait is for a process to
@@ -873,23 +1007,23 @@ fn the_agents_whole_tree_is_in_its_job_from_the_first_instruction_and_dies_with_
     let Some(w) = world("ta-conf-job") else {
         return;
     };
-    // A count only this test run uses, so a parallel ping cannot be mistaken for ours.
-    let count = 2000 + std::process::id() % 5000;
-    // cmd.exe's very first act is to start ping.exe: if cmd.exe were not in the job
-    // before it ran, ping.exe would not inherit membership either.
+    // A loop bound only this test run uses (the token), so another process cannot be
+    // mistaken for ours. The child is `cmd.exe` running a long empty loop: inside the
+    // container `ping` cannot reach the IP driver and ends at once, so it cannot be the
+    // long-lived child; `cmd.exe` and its built-ins are what the container can run.
+    let token = format!("(1,1,{}00000)", 2000 + std::process::id() % 5000);
+    let out_file = w.staging.join("agent-out.txt");
+    // The outer cmd.exe's first act is to start the inner one: if the outer were not in
+    // the job before it ran, the inner would not inherit membership either. The inner
+    // one's output goes to `agent-out.txt`, which a failure prints.
     let request = SpawnRequest {
         command: "cmd.exe".to_string(),
-        args: [
-            "/d",
-            "/c",
-            "ping",
-            "-n",
-            count.to_string().as_str(),
-            "127.0.0.1",
-        ]
-        .iter()
-        .map(|a| a.to_string())
-        .collect(),
+        args: vec![
+            "/d".to_string(),
+            "/s".to_string(),
+            "/c".to_string(),
+            format!("cmd.exe /d /c for /L %i in {token} do @rem 1>agent-out.txt 2>&1"),
+        ],
         env: HashMap::from([(
             "PATH".to_string(),
             format!(r"{0}\System32;{0}", system_root()),
@@ -913,10 +1047,18 @@ fn the_agents_whole_tree_is_in_its_job_from_the_first_instruction_and_dies_with_
         "the agent was not in its Job Object when the launch returned (count {in_job})"
     );
 
-    // Its child joins it: two processes in the job and ping.exe alive on the host.
+    // Its child joins it: both cmd.exe command lines hold the token (the outer one
+    // quotes the inner one's), and the Job Object counts at least two processes.
+    let tree_is_up = wait_until(Duration::from_secs(60), || cmd_exes_with_token(&token) >= 2);
     assert!(
-        wait_until(Duration::from_secs(60), || pings_with_count(count) == 1),
-        "the agent never started its child; cannot check the tree"
+        tree_is_up,
+        "the agent never started its child; cannot check the tree. cmd.exe processes with \
+         the token: {}; Job Object processes: {:?}; what the child wrote:\n{}\nall cmd.exe \
+         command lines:\n{}",
+        cmd_exes_with_token(&token),
+        w.guard.job_active_processes(),
+        std::fs::read_to_string(&out_file).unwrap_or_else(|e| format!("(no file: {e})")),
+        all_cmd_exe_command_lines()
     );
     assert!(
         w.guard.job_active_processes().unwrap() >= 2,
@@ -927,8 +1069,10 @@ fn the_agents_whole_tree_is_in_its_job_from_the_first_instruction_and_dies_with_
     let World { guard, _root, .. } = w;
     drop(guard);
     assert!(
-        wait_until(Duration::from_secs(30), || pings_with_count(count) == 0),
-        "the agent's child outlived the guard: the process tree was not in the Job Object"
+        wait_until(Duration::from_secs(30), || cmd_exes_with_token(&token) == 0),
+        "the agent's child outlived the guard: the process tree was not in the Job Object \
+         (cmd.exe command lines:\n{})",
+        all_cmd_exe_command_lines()
     );
     let _ = handle.stop();
 }
