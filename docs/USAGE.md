@@ -2354,7 +2354,7 @@ ta agent new --template openai-compat # Any OpenAI-compatible endpoint
 ta agent new --template custom-script # Shell script agent
 ```
 
-Or create a TOML manifest manually in `.ta/agents/` (project-level) or `~/.config/ta/agents/` (user-level):
+Or create a TOML manifest manually in `.ta/agents/` (project-level) or `~/.config/ta/agents/` (user-level). If a project manifest and a user-level manifest have the same `name`, the user-level one wins and TA logs a warning naming both files, so a repository cannot replace an agent you installed. A manifest's `inherit:` may name a file in the manifest's own directory (or below it) or in `~/.config/ta/agents/`; any other path is refused:
 
 ```toml
 # ~/.config/ta/agents/my-agent.toml
@@ -8616,7 +8616,7 @@ By default, TA launches agents as bare OS child processes. The **runtime adapter
 
 #### Selecting a runtime in agent config
 
-Add a `runtime` field to your agent YAML file:
+Add a `runtime` block to your agent YAML file. `name` selects the runtime; it defaults to `process`:
 
 ```yaml
 # agents/claude.yaml
@@ -8624,14 +8624,15 @@ command: claude
 args: ["--output-format", "stream-json"]
 
 # Use the default bare-process runtime (no extra config needed)
-runtime: process
+runtime:
+  name: process
 
-# Or specify a container runtime (requires ta-runtime-oci plugin)
-runtime: oci
-runtime_options:
-  image: "ghcr.io/myorg/agent-sandbox:latest"
-  pull_policy: if_not_present
+# Or specify a container runtime (requires a ta-runtime-oci plugin on your $PATH)
+runtime:
+  name: oci
 ```
+
+The block also accepts `options` (reserved: TA does not pass it to a plugin yet) and `plugin_timeouts` (see "Plugin timeouts" below).
 
 #### Built-in runtimes
 
@@ -8643,7 +8644,34 @@ runtime_options:
 
 External runtimes are provided as plugin binaries named `ta-runtime-<name>`. TA finds them in the directories on your `$PATH`. It does not look inside the project (such as `.ta/plugins/`) for an executable to launch, so a cloned repository cannot supply a runtime; install the binary yourself, for example into `~/.local/bin`.
 
-The plugin binary speaks a JSON-over-stdio protocol. See `crates/ta-runtime/src/plugin.rs` for the protocol specification.
+The plugin binary speaks a JSON-over-stdio protocol. See [PLUGIN-AUTHORING.md](PLUGIN-AUTHORING.md), "Runtime Plugins", for the protocol, the optional `heartbeat` notification, and a worked example.
+
+TA removes `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT` and every `DYLD_*` variable from the plugin's environment and from the environment it passes on for the agent.
+
+#### Plugin timeouts
+
+Calls to a runtime plugin are bounded by silence, not by wall-clock time, so a slow image pull is not cut off while the plugin is still working. A response, a `heartbeat` notification or any output on the plugin's stderr counts as progress and restarts the idle timer. A call fails only when the plugin has been silent for the method's idle limit, or has been running for the absolute limit. TA then kills the plugin and everything it started and reports which limit fired.
+
+Set the limits in the agent's `runtime:` block. Every key is optional and is a whole number of seconds (at least 1):
+
+```yaml
+runtime:
+  name: oci
+  plugin_timeouts:
+    handshake_idle_secs: 30     # silence allowed while the plugin starts (default 30)
+    spawn_idle_secs: 600        # silence allowed while it starts the agent (default 600)
+    call_idle_secs: 60          # silence allowed for status, stop and other calls (default 60)
+    shutdown_grace_secs: 10     # silence allowed at shutdown, then time to exit (default 10)
+    max_call_secs: 3600         # absolute limit for any one call (default 3600)
+```
+
+A timeout error names the plugin, the method, the idle time and the key to change, for example:
+
+```
+runtime plugin 'oci' made no progress on 'spawn' for 600s (the idle limit: no response, heartbeat or stderr output). TA killed the plugin and everything it started. If this step is legitimately quiet, raise `runtime.plugin_timeouts.spawn_idle_secs` (now 600s) in the agent's `runtime:` block, or have the plugin send heartbeat notifications while it works.
+```
+
+Plugins that never send a heartbeat keep working under the defaults.
 
 #### Runtime lifecycle events
 

@@ -1,6 +1,6 @@
 # Plugin Authoring Quickstart
 
-> **Note:** This guide covers **Channel/Listener**-category plugins specifically (long-running delivery adapters). For the **Plugin** category (VCS/messaging/social/agent/tool/db/release — call/response, `plugin.toml`, `.ta/plugins/<kind>/<name>/`), see `docs/USAGE.md` → "Authoring a Plugin".
+> **Note:** This guide covers **Channel/Listener**-category plugins specifically (long-running delivery adapters), plus the runtime-plugin protocol in "Runtime Plugins (`ta-runtime-<name>`)" below. For the **Plugin** category (VCS/messaging/social/agent/tool/db/release — call/response, `plugin.toml`, `.ta/plugins/<kind>/<name>/`), see `docs/USAGE.md` → "Authoring a Plugin".
 
 This guide walks you through building a TA channel plugin from scratch. By the end you will have a working plugin that delivers agent questions to an external service and integrates with the TA review workflow.
 
@@ -651,6 +651,126 @@ The `github:` source scheme uses the same tarball naming convention, so no regis
 ### SHA-256 checksums
 
 Include a `.sha256` file alongside each tarball for integrity verification. The release workflow above generates these automatically using `sha256sum`.
+
+## Runtime Plugins (`ta-runtime-<name>`)
+
+A runtime plugin is a different kind of plugin from a channel plugin: it launches the agent process itself inside a custom environment (a container, a VM, a remote host). TA starts the plugin executable once per goal, keeps it running, and talks to it over its stdin and stdout. This section is the protocol reference. The reference implementation of the TA side is `crates/ta-runtime/src/plugin.rs`.
+
+An agent selects a runtime plugin with `runtime.name` in its agent YAML. TA looks for an executable named `ta-runtime-<name>` on your `$PATH`. It never searches the project, so a cloned repository cannot supply a runtime.
+
+### Message format
+
+Both directions use newline-delimited JSON: one JSON object per line, UTF-8, at most 4 MiB per line.
+
+TA sends **requests**; the plugin answers each with exactly one **response**:
+
+```
+TA -> plugin:  {"method":"status","params":{"agent_id":"a1"}}
+plugin -> TA:  {"ok":true,"result":{"state":"running","exit_code":null}}
+           or  {"ok":false,"error":"no such agent: a1"}
+```
+
+TA has one request outstanding at a time and calls are strictly ordered. A response with `"ok":false` fails that call only; the session stays usable.
+
+While a request is outstanding the plugin may send **notifications**: JSON objects with a `method` and no `ok`. They need no reply. TA defines one:
+
+```
+plugin -> TA:  {"method":"heartbeat","params":{"message":"pulling layer 3/8"}}
+```
+
+`params.message` is optional; TA shows the last one in a timeout error. A notification with any other `method` is ignored but still counts as progress, so a plugin written against a newer protocol keeps working with an older TA.
+
+**stdout is for protocol messages only.** Write logs to stderr; TA prints each stderr line prefixed with `[runtime plugin <name>]`. A stdout line that is not a response or a notification (for example a stray `print` or a progress bar) stops the plugin and fails the call, because TA can no longer trust the stream. Blank lines are ignored.
+
+### Methods
+
+| Method | When | `params` | `result` |
+|--------|------|----------|----------|
+| `handshake` | First call | `protocol_version` (1), `ta_version`, `heartbeat` (`true`: TA understands heartbeats), `idle_limits_secs` (`{"spawn":N,"call":N}`, the limits in force) | `protocol_version` (must be 1), `plugin_version`, `capabilities` (list of strings) |
+| `spawn` | Start an agent | `agent_id`, `command`, `args`, `env`, `working_dir`, `stdin_mode`, `stdout_mode`, `options` | `agent_id`, `pid` (or `null`), `transport` (`{"type":"stdio"}`, `{"type":"unix","path":...}` or `{"type":"tcp","host":...,"port":...,"tls":...}`) |
+| `status` | Polled about every 500 ms while TA waits for the agent | `agent_id` | `state` (`running`, `exited` or `unknown`), `exit_code` |
+| `stop` | Stop an agent | `agent_id`, `grace_secs` | `{}` |
+| `shutdown` | End of the session | `{}` | `{}`; the plugin exits after replying |
+
+Details that matter:
+
+- **Exit codes.** When `state` is `exited`, `exit_code` is required: TA does not guess a code for an agent that may have failed. Report `128 + signal` for an agent killed by a signal. Codes are taken modulo 256 on Unix.
+- **`unknown`.** Report it only briefly. If a plugin reports `unknown` for longer than `call_idle_secs`, TA stops waiting and returns an error.
+- **`env`.** TA removes `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT` and every `DYLD_*` variable from `spawn.env` and from the environment the plugin itself starts with. Do not re-add them for the agent.
+- **`options`.** Reserved. TA currently sends `{}`.
+- **Exit on stdin EOF.** TA ends a session by sending `shutdown` and then closing the plugin's stdin. A plugin must exit when its stdin reaches end-of-file, even without a `shutdown`. The plugin runs in its own process group (Unix), so a Ctrl-C in the terminal does not reach it directly.
+
+### Deadlines: progress, not wall-clock time
+
+A step like pulling an image can legitimately take many minutes, so TA does not put a fixed wall-clock limit on a call. It limits **silence**. A call fails only when the plugin has shown no progress for the method's idle limit, or has been running for the absolute limit.
+
+Progress is any of:
+
+- a response or a notification (including `heartbeat`) on stdout,
+- any output on stderr.
+
+Each one restarts the idle timer. Blank stdout lines do not.
+
+| Method | Idle limit (config key) | Default |
+|--------|-------------------------|---------|
+| `handshake` | `handshake_idle_secs` | 30 s |
+| `spawn` | `spawn_idle_secs` | 600 s |
+| `status`, `stop`, any other | `call_idle_secs` | 60 s |
+| `shutdown` | `shutdown_grace_secs` (also how long the plugin then has to exit) | 10 s |
+| every method, absolute | `max_call_secs` | 3600 s |
+
+Users set these keys under `runtime.plugin_timeouts` in the agent YAML (see [USAGE.md](USAGE.md), "Runtime Adapter"). Every value is a whole number of seconds, at least 1.
+
+When a limit is reached, TA:
+
+1. kills the plugin and everything it started (the whole process group on Unix, `taskkill /T /F` on Windows) and reaps it,
+2. releases the session so nothing else blocks on it,
+3. returns an error naming the plugin, the method, the limit that fired, the config key to change, the last heartbeat message and the last lines of the plugin's stderr.
+
+The session is gone after that: later calls fail at once with "no longer running" and the original reason. One plugin session serves one goal, so a timeout ends that goal's runtime; the goal reports the error and can be started again.
+
+**Plugins that never send a heartbeat still work.** They only have to answer within the idle limit, or write to stderr while they are busy. Send heartbeats when a step is quiet for longer than the limit (an image pull that prints nothing, a VM boot). A heartbeat every 10 seconds or so is plenty; the handshake tells you the limits in force in `idle_limits_secs`.
+
+### Example: a plugin that pulls an image
+
+```python
+#!/usr/bin/env python3
+import json, sys, time
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+def pull_image():
+    for layer in range(1, 9):
+        # Quiet work: tell TA we are alive (it would otherwise give up after spawn_idle_secs).
+        send({"method": "heartbeat", "params": {"message": f"pulling layer {layer}/8"}})
+        time.sleep(30)
+
+for line in sys.stdin:  # EOF on stdin: TA is done with us, so leave the loop and exit
+    request = json.loads(line)
+    method, params = request["method"], request["params"]
+    if method == "handshake":
+        send({"ok": True, "result": {"protocol_version": 1, "plugin_version": "0.1.0", "capabilities": []}})
+    elif method == "spawn":
+        pull_image()
+        send({"ok": True, "result": {"agent_id": params["agent_id"], "pid": None, "transport": {"type": "stdio"}}})
+    elif method == "status":
+        send({"ok": True, "result": {"state": "running", "exit_code": None}})
+    elif method == "stop":
+        send({"ok": True, "result": {}})
+    elif method == "shutdown":
+        send({"ok": True, "result": {}})
+        break
+    else:
+        send({"ok": False, "error": f"unknown method: {method}"})
+```
+
+Try the protocol by hand before wiring it to TA:
+
+```bash
+printf '%s\n' '{"method":"handshake","params":{"protocol_version":1}}' | ./ta-runtime-myruntime
+```
 
 ## Reference
 

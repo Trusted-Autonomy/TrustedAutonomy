@@ -190,3 +190,13 @@ See `crates/ta-extension/src/review_queue.rs` for the full interface.
 Stores audit log records. Default is local JSONL file (`.ta/audit.jsonl`).
 
 See `crates/ta-extension/src/audit.rs` for the full interface.
+
+---
+
+## Runtime plugins (`ta-runtime-<name>`)
+
+A runtime plugin is not a Rust trait. It is a separate executable that TA starts once per goal and talks to over newline-delimited JSON on stdin/stdout, to launch the agent in a container, VM or remote host. The host side implements `RuntimeAdapter` (`crates/ta-runtime/src/adapter.rs`) as `ExternalRuntimeAdapter` (`crates/ta-runtime/src/plugin.rs`).
+
+Calls to the plugin are bounded by silence, not wall-clock time: a response, a `heartbeat` notification or any stderr output restarts the method's idle timer, and a call fails only after the idle limit (per method) or the absolute `max_call_secs` limit, with the plugin and everything it started killed. Plugins that send no heartbeat keep working. The idle limits are the `runtime.plugin_timeouts` keys in the agent YAML.
+
+The message format, the methods, the heartbeat notification, the per-method limits and defaults, and a worked example are in [PLUGIN-AUTHORING.md](PLUGIN-AUTHORING.md), "Runtime Plugins (`ta-runtime-<name>`)".
