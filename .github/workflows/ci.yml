@@ -364,7 +364,7 @@ jobs:
         timeout-minutes: 25
 
       - name: Run tests
-        run: cargo test --workspace -- --test-threads=4
+        run: cargo test --workspace --no-fail-fast -- --test-threads=4
         timeout-minutes: 25
 
       # AppContainer conformance and the Credential Manager / DPAPI probe
@@ -372,6 +372,7 @@ jobs:
       # the step instead of skipping. The FINDING lines record what an
       # AppContainer process can reach; they are uploaded with the job.
       - name: AppContainer conformance and Credential Manager probe
+        if: success() || failure()
         env:
           TA_REQUIRE_SANDBOX_CONFORMANCE: "1"
           TA_WINDOWS_FINDINGS: ${{ runner.temp }}\windows-findings.txt

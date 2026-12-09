@@ -67,8 +67,18 @@ pub enum AgentLoginError {
 }
 
 /// `~/.config/ta/agent-frameworks.toml`: the user's own override file (trusted).
+///
+/// The home directory is `$HOME`, else `%USERPROFILE%`, else the platform's own
+/// answer. On Windows `dirs::home_dir()` ignores both variables, so a process
+/// started with a redirected profile (the hermetic CLI tests) would otherwise read
+/// the real user's file.
 pub fn user_override_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config").join("ta").join(OVERRIDE_FILE_NAME))
+    let home = ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)?;
+    Some(home.join(".config").join("ta").join(OVERRIDE_FILE_NAME))
 }
 
 /// `<project>/.ta/agent-frameworks.toml`: the project's override file.
