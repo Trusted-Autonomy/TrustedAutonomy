@@ -1665,10 +1665,27 @@ done
                 .unwrap()
         }
 
-        /// True while `pid` exists (a zombie counts as existing).
+        /// True while `pid` is a live process. A zombie is dead: an orphan whose
+        /// parent is a container's PID 1 (no init to reap it) stays a zombie forever.
         fn process_exists(pid: libc::pid_t) -> bool {
             // SAFETY: signal 0 only checks that the process exists.
-            unsafe { libc::kill(pid, 0) == 0 }
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return false;
+            }
+            let state = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                // "<pid> (<comm>) <state> ...": the state follows the last ')'.
+                Ok(stat) => stat
+                    .rsplit(')')
+                    .next()
+                    .map(|rest| rest.trim_start().chars().take(1).collect::<String>())
+                    .unwrap_or_default(),
+                Err(_) => std::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", &pid.to_string()])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default(),
+            };
+            !state.starts_with('Z')
         }
 
         /// Wait up to 3s for `pid` to be gone (orphans are reaped by init asynchronously).

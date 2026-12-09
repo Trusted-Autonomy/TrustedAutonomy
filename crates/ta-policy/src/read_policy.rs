@@ -182,7 +182,13 @@ pub fn canonicalize_lenient(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// True when `s` holds a glob wildcard. The `\\?\` / `\\.\` Windows verbatim prefix
+/// is not one: its `?` is part of the path syntax, not a pattern.
 fn has_glob_chars(s: &str) -> bool {
+    let s = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\\.\"))
+        .unwrap_or(s);
     s.contains(['*', '?', '['])
 }
 
@@ -1876,5 +1882,14 @@ mod tests {
         let (state, detail) = resolve_single("unregistered", ListKind::Allow, &e, &policy.allow);
         assert_eq!(state, EntryState::Unresolved);
         assert!(detail.unwrap().contains("unregistered"));
+    }
+
+    #[test]
+    fn a_windows_verbatim_prefix_is_not_a_glob_but_a_real_wildcard_after_it_is() {
+        assert!(!has_glob_chars(r"\\?\C:\Users\me\notes"));
+        assert!(!has_glob_chars(r"\\.\C:\notes"));
+        assert!(has_glob_chars(r"\\?\C:\Users\me\notes\**\*.md"));
+        assert!(has_glob_chars("/home/me/notes/*.md"));
+        assert!(!has_glob_chars("/home/me/notes"));
     }
 }

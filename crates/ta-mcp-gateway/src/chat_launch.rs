@@ -282,7 +282,7 @@ pub fn machine_lists_path(
         Ok(Some(state)) => state.chat_read_path(),
         _ => locator
             .projects_dir()
-            .join("<project-id, assigned on first write>")
+            .join("unassigned-project-id")
             .join(ta_credentials::state::CHAT_READ_FILENAME),
     }
 }
