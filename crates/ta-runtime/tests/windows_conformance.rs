@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use ta_runtime::adapter::{SpawnRequest, StdinMode, StdoutMode};
 use ta_runtime::sandbox_windows::{sandboxed_spawn, WindowsAppContainerGuard};
+use ta_runtime::windows_policy::JobLimits;
 use ta_runtime::BareProcessRuntime;
 
 struct World {
@@ -41,7 +42,14 @@ fn world(name: &str) -> Option<World> {
     let outside = base.join("outside");
     std::fs::create_dir_all(&staging).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
-    match WindowsAppContainerGuard::new(name, &staging, false) {
+    match WindowsAppContainerGuard::new(
+        name,
+        &staging,
+        false,
+        "conformance-goal",
+        &JobLimits::default(),
+        None,
+    ) {
         Ok(guard) => Some(World {
             _root: root,
             staging,
@@ -62,14 +70,25 @@ fn world(name: &str) -> Option<World> {
 
 /// Run `command args` inside the container and return its exit code.
 fn run(w: &World, command: &str, args: &[&str]) -> i32 {
+    run_with_env(w, command, args, HashMap::new(), false)
+}
+
+/// Like [`run`], with the launch request's environment and `clear_env` given.
+fn run_with_env(
+    w: &World,
+    command: &str,
+    args: &[&str],
+    env: HashMap<String, String>,
+    clear_env: bool,
+) -> i32 {
     let request = SpawnRequest {
         command: command.to_string(),
         args: args.iter().map(|a| a.to_string()).collect(),
-        env: HashMap::new(),
+        env,
         working_dir: w.staging.clone(),
         stdin_mode: StdinMode::Null,
         stdout_mode: StdoutMode::Inherited,
-        clear_env: false,
+        clear_env,
     };
     let runtime = BareProcessRuntime::new();
     let mut handle = sandboxed_spawn(&runtime, request, Some(&w.guard))
@@ -665,4 +684,269 @@ fn verify_declines_without_running_when_the_container_cannot_be_set_up() {
         other => panic!("a missing staging directory must decline, not run: {other:?}"),
     }
     assert!(!marker.exists(), "the command ran without a sandbox");
+}
+
+// ── Agent launch: environment, Job Object ordering, staging access ────────────
+//
+// These drive `sandboxed_spawn` with a guard from `WindowsAppContainerGuard::new`, the
+// pair the CLI uses to launch an agent. They check the three launch properties:
+//   * the agent's environment is the launcher's, not the parent's;
+//   * the agent is in its Job Object before it runs a single instruction;
+//   * the staging grant allows create, rename and delete, and only there, and the
+//     grant is gone once the guard is dropped.
+
+/// `cmd.exe /d /c <probe words>`: exit code 0 unless the probe says otherwise.
+fn cmd_probe(w: &World, words: &[&str], env: HashMap<String, String>, clear_env: bool) -> i32 {
+    let mut args = vec!["/d", "/c"];
+    args.extend_from_slice(words);
+    run_with_env(w, "cmd.exe", &args, env, clear_env)
+}
+
+#[test]
+fn the_agent_sees_the_launchers_environment_and_not_the_parents() {
+    let Some(w) = world("ta-conf-env") else {
+        return;
+    };
+    // A canary only this (parent) process has. Built at runtime; not a credential.
+    let canary_name = format!("TA_CONF_CANARY_{}", std::process::id());
+    let canary = canary_name.as_str();
+    std::env::set_var(canary, format!("parent-only-{}", std::process::id()));
+
+    // Control: with historical inheritance (`clear_env` false) the probe CAN see the
+    // canary, so a pass below means the environment was cut and not that the probe is
+    // blind.
+    assert_eq!(
+        cmd_probe(
+            &w,
+            &["if", "not", "defined", canary, "exit", "1"],
+            HashMap::new(),
+            false
+        ),
+        0,
+        "control failed: an inheriting launch does not show the parent's canary to the agent"
+    );
+
+    let requested = HashMap::from([("TA_CONF_REQUESTED".to_string(), "from-launcher".to_string())]);
+    // clear_env: the canary is gone ...
+    assert_eq!(
+        cmd_probe(
+            &w,
+            &["if", "defined", canary, "exit", "1"],
+            requested.clone(),
+            true
+        ),
+        0,
+        "the agent saw the parent's environment variable {canary} although the launch \
+         asked for a cleared environment"
+    );
+    // ... what the launcher passed is there ...
+    assert_eq!(
+        cmd_probe(
+            &w,
+            &["if", "not", "defined", "TA_CONF_REQUESTED", "exit", "1"],
+            requested.clone(),
+            true
+        ),
+        0,
+        "the agent did not get the variable the launcher passed"
+    );
+    // ... and so is the minimal set Windows needs to run programs.
+    assert_eq!(
+        cmd_probe(
+            &w,
+            &["if", "not", "defined", "SystemRoot", "exit", "1"],
+            requested,
+            true
+        ),
+        0,
+        "the cleared environment lacks SystemRoot, which Windows programs need"
+    );
+    std::env::remove_var(canary);
+}
+
+/// Count `ping.exe` processes on the host whose command line holds ` -n <count> `
+/// (a count unique to this test run).
+fn pings_with_count(count: u32) -> usize {
+    let script = format!(
+        "(Get-CimInstance Win32_Process -Filter \"Name='ping.exe'\" | \
+         Where-Object {{ $_.CommandLine -like '* -n {count} *' }} | Measure-Object).Count"
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .expect("could not run powershell.exe to list processes");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| {
+            panic!(
+                "could not read the process count from powershell: stdout {:?}, stderr {:?}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+}
+
+/// Poll `done` until it holds or `patience` has passed: the wait is for a process to
+/// appear or vanish, which gives no progress signal beyond the state itself.
+fn wait_until(patience: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < patience {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    done()
+}
+
+#[test]
+fn the_agents_whole_tree_is_in_its_job_from_the_first_instruction_and_dies_with_it() {
+    let Some(w) = world("ta-conf-job") else {
+        return;
+    };
+    // A count only this test run uses, so a parallel ping cannot be mistaken for ours.
+    let count = 2000 + std::process::id() % 5000;
+    // cmd.exe's very first act is to start ping.exe: if cmd.exe were not in the job
+    // before it ran, ping.exe would not inherit membership either.
+    let request = SpawnRequest {
+        command: "cmd.exe".to_string(),
+        args: [
+            "/d",
+            "/c",
+            "ping",
+            "-n",
+            count.to_string().as_str(),
+            "127.0.0.1",
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect(),
+        env: HashMap::new(),
+        working_dir: w.staging.clone(),
+        stdin_mode: StdinMode::Null,
+        stdout_mode: StdoutMode::Inherited,
+        clear_env: true,
+    };
+    let runtime = BareProcessRuntime::new();
+    let mut handle = sandboxed_spawn(&runtime, request, Some(&w.guard))
+        .unwrap_or_else(|e| panic!("could not start the process tree in the container: {e}"));
+
+    // The moment spawn returns, the agent is already in the job.
+    let in_job = w
+        .guard
+        .job_active_processes()
+        .expect("query the Job Object");
+    assert!(
+        in_job >= 1,
+        "the agent was not in its Job Object when the launch returned (count {in_job})"
+    );
+
+    // Its child joins it: two processes in the job and ping.exe alive on the host.
+    assert!(
+        wait_until(Duration::from_secs(60), || pings_with_count(count) == 1),
+        "the agent never started its child; cannot check the tree"
+    );
+    assert!(
+        w.guard.job_active_processes().unwrap() >= 2,
+        "the agent's child is not in the agent's Job Object"
+    );
+
+    // Dropping the guard closes the job: the whole tree dies, the child included.
+    let World { guard, _root, .. } = w;
+    drop(guard);
+    assert!(
+        wait_until(Duration::from_secs(30), || pings_with_count(count) == 0),
+        "the agent's child outlived the guard: the process tree was not in the Job Object"
+    );
+    let _ = handle.stop();
+}
+
+#[test]
+fn the_agent_can_create_rename_and_delete_in_staging_and_nowhere_else() {
+    let Some(w) = world("ta-conf-rw") else {
+        return;
+    };
+    let inside = plain(&w.staging);
+    let outside = plain(&w.outside);
+
+    // A file the host puts into staging after the grant: it inherits the staging
+    // entry, the case a build tool replacing or removing sources hits.
+    std::fs::write(w.staging.join("host-made.txt"), "from the host").unwrap();
+    // Files outside staging the container must not be able to touch.
+    std::fs::write(w.outside.join("keep.txt"), "keep").unwrap();
+    std::fs::write(w.outside.join("rename-me.txt"), "keep").unwrap();
+
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ \
+         Set-Content -LiteralPath '{inside}\\a.txt' -Value ok; \
+         Rename-Item -LiteralPath '{inside}\\a.txt' -NewName 'b.txt'; \
+         Remove-Item -LiteralPath '{inside}\\b.txt'; \
+         Rename-Item -LiteralPath '{inside}\\host-made.txt' -NewName 'host-renamed.txt'; \
+         Remove-Item -LiteralPath '{inside}\\host-renamed.txt'; \
+         New-Item -ItemType Directory -Path '{inside}\\sub' | Out-Null; \
+         Set-Content -LiteralPath '{inside}\\sub\\x.txt' -Value ok; \
+         Remove-Item -Recurse -LiteralPath '{inside}\\sub'; \
+         exit 0 }} catch {{ Write-Host $_; exit 1 }}"
+    );
+    assert_eq!(
+        powershell(&w, &script),
+        0,
+        "the container could not create, rename and delete files in its staging directory"
+    );
+    for left in ["a.txt", "b.txt", "host-made.txt", "host-renamed.txt", "sub"] {
+        assert!(
+            !w.staging.join(left).exists(),
+            "{left} is still in staging: a create, rename or delete did not happen"
+        );
+    }
+
+    // Outside staging: delete, rename and create are all denied.
+    let denied = format!(
+        "$ErrorActionPreference = 'Stop'; $bad = 0; \
+         try {{ Remove-Item -LiteralPath '{outside}\\keep.txt'; $bad = 1 }} catch {{}}; \
+         try {{ Rename-Item -LiteralPath '{outside}\\rename-me.txt' -NewName 'renamed.txt'; $bad = 1 }} catch {{}}; \
+         try {{ Set-Content -LiteralPath '{outside}\\new.txt' -Value x; $bad = 1 }} catch {{}}; \
+         exit $bad"
+    );
+    assert_eq!(
+        powershell(&w, &denied),
+        0,
+        "the container deleted, renamed or created a file outside its staging directory"
+    );
+    assert!(w.outside.join("keep.txt").exists(), "keep.txt was deleted");
+    assert!(
+        w.outside.join("rename-me.txt").exists(),
+        "rename-me.txt was renamed"
+    );
+    assert!(!w.outside.join("new.txt").exists(), "new.txt was created");
+}
+
+#[test]
+fn the_staging_grant_is_removed_when_the_guard_is_dropped() {
+    let Some(w) = world("ta-conf-teardown") else {
+        return;
+    };
+    let sid = w.guard.sid_string().expect("container SID");
+    let sddl = |dir: &Path| -> String {
+        let script = format!("(Get-Acl -LiteralPath '{}').Sddl", plain(dir));
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .expect("could not run powershell.exe to read the ACL");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    // Control: the grant is there while the guard lives (SDDL shows raw SIDs).
+    let staging = w.staging.clone();
+    assert!(
+        sddl(&staging).contains(&sid),
+        "control failed: the staging ACL does not name the container {sid} while its guard lives"
+    );
+    let World { guard, _root, .. } = w;
+    drop(guard);
+    let after = sddl(&staging);
+    assert!(
+        !after.is_empty() && !after.contains(&sid),
+        "the staging ACL still names the container {sid} after its guard was dropped: {after}"
+    );
 }

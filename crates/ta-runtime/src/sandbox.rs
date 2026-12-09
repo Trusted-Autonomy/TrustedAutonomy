@@ -257,14 +257,16 @@ impl SandboxPolicy {
         }
     }
 
-    /// Set up an AppContainer profile before the agent process is spawned (Windows only).
+    /// Set up the AppContainer profile and the agent's Job Object before the agent
+    /// process is spawned (Windows only).
     ///
     /// Returns `Some(guard)` when the provider is `WindowsAppContainer` and setup succeeds.
     /// Returns `None` when not on Windows, provider is not `WindowsAppContainer`, or disabled.
     ///
-    /// The guard must be kept alive for the agent's entire lifetime — it is passed to
-    /// `sandboxed_spawn` to launch the process inside the container, and its Drop
-    /// implementation deletes the profile.
+    /// The guard must be kept alive for the agent's entire lifetime: it is passed to
+    /// `sandboxed_spawn`, which starts the process suspended, inside the guard's Job
+    /// Object, and only then resumes it. Its Drop kills the process tree, revokes the
+    /// staging and toolchain grants and deletes the profile.
     ///
     /// `goal_id` is used to derive a unique container name (first 8 hex chars).
     pub fn pre_spawn_appcontainer(
@@ -280,10 +282,18 @@ impl SandboxPolicy {
         // With the relay, the pipe is the sole path out, so a failed relay means
         // no network rather than unproxied network.
         let allow_network = !self.allow_network.is_empty() && self.windows.egress_pipe.is_none();
+        let ledger = self
+            .windows
+            .state_dir
+            .as_ref()
+            .map(|dir| crate::windows_policy::GrantLedger::in_dir(dir));
         let mut guard = crate::sandbox_windows::WindowsAppContainerGuard::new(
             &container_name,
             staging_path,
             allow_network,
+            goal_id,
+            &self.windows.job_limits.unwrap_or_default(),
+            ledger.as_ref(),
         )?;
         self.grant_toolchain_reads(&mut guard, goal_id);
         Ok(Some(guard))
@@ -391,52 +401,33 @@ impl SandboxPolicy {
         r
     }
 
-    /// Create a Job Object guard and assign the agent process to it (Windows only).
+    /// Create a Job Object guard and assign the agent process to it (Windows only),
+    /// for the `WindowsJobObject` provider, which launches through std `Command`.
     ///
     /// Call immediately after spawning the agent process. Hold the returned guard alive for
     /// the duration of the agent run — dropping it closes the Job Object handle and kills
-    /// the entire process tree (`KILL_ON_JOB_CLOSE`).
+    /// the entire process tree (`KILL_ON_JOB_CLOSE`). The process is assigned after it
+    /// started, so it runs briefly outside the job; the AppContainer provider has no such
+    /// window (its guard owns the job and starts the agent suspended).
     ///
-    /// Activates for both `WindowsJobObject` and `WindowsAppContainer` providers so
-    /// process-tree teardown works alongside AppContainer filesystem/network isolation.
-    ///
-    /// Returns `None` when sandboxing is disabled, provider is not a Windows variant,
-    /// or Job Object creation fails (a structured warning is logged in that case).
+    /// Returns `None` when sandboxing is disabled, the provider is not `WindowsJobObject`
+    /// (the `WindowsAppContainer` guard owns its own Job Object), or Job Object creation
+    /// fails (a structured error is logged in that case).
     pub fn post_spawn_apply(&self, pid: u32) -> Option<WindowsJobObjectGuard> {
-        // Attach a Job Object for process-tree teardown on both WindowsJobObject
-        // and WindowsAppContainer providers (AppContainer + Job Object work together).
-        if !self.enabled
-            || !matches!(
-                self.provider,
-                SandboxProvider::WindowsJobObject | SandboxProvider::WindowsAppContainer
-            )
-        {
+        if !self.enabled || self.provider != SandboxProvider::WindowsJobObject {
             return None;
         }
 
         let limits = self.windows.job_limits.unwrap_or_default();
-        // Under the Job Object provider the job is the confinement, so a failure is an
-        // error; under AppContainer it is defence in depth.
-        let confinement = self.provider == SandboxProvider::WindowsJobObject;
         let guard = match WindowsJobObjectGuard::with_limits(&limits) {
             Ok(g) => g,
             Err(e) => {
-                if confinement {
-                    tracing::error!(
-                        error = %e,
-                        limits = %limits.describe(),
-                        "Failed to create the Windows Job Object that confines this agent. \
-                         Its process tree will not be limited or auto-killed."
-                    );
-                } else {
-                    tracing::warn!(
-                        error = %e,
-                        limits = %limits.describe(),
-                        "Failed to create the Windows Job Object; the AppContainer still \
-                         confines the agent but its process tree will not be limited or \
-                         auto-killed on TA exit."
-                    );
-                }
+                tracing::error!(
+                    error = %e,
+                    limits = %limits.describe(),
+                    "Failed to create the Windows Job Object that confines this agent. \
+                     Its process tree will not be limited or auto-killed."
+                );
                 return None;
             }
         };
@@ -722,6 +713,32 @@ mod tests {
         assert!(
             guard.is_none(),
             "non-WindowsJobObject provider should return None"
+        );
+    }
+
+    /// The AppContainer guard owns the agent's Job Object (the agent starts suspended
+    /// inside it), so `post_spawn_apply` must not create a second one afterwards.
+    #[test]
+    fn post_spawn_apply_appcontainer_returns_none_because_the_guard_owns_the_job() {
+        let policy = SandboxPolicy {
+            enabled: true,
+            provider: SandboxProvider::WindowsAppContainer,
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            allow_network: Vec::new(),
+            deny_paths: Vec::new(),
+            goal_paths: Vec::new(),
+            goal_read_files: Vec::new(),
+            unix_sockets: Vec::new(),
+            egress_proxy_port: None,
+            egress_unix_socket: None,
+            windows: Default::default(),
+            violation_tag: None,
+            read_confine: Default::default(),
+        };
+        assert!(
+            policy.post_spawn_apply(1234).is_none(),
+            "the AppContainer provider's job lives in its guard, not in post_spawn_apply"
         );
     }
 

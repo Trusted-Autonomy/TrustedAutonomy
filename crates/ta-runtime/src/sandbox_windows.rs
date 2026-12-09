@@ -34,6 +34,8 @@
 // // When guard drops, the agent process tree is killed.
 // ```
 
+#[cfg(target_os = "windows")]
+use crate::windows_policy::{start_in_job, JobLaunch, PathAccess};
 use crate::windows_policy::{GrantLedger, GrantPlan, JobLimits, SweepReport, VerifyContainerPlan};
 
 /// A guard wrapping a Windows Job Object handle.
@@ -335,6 +337,22 @@ impl WindowsJobObjectGuard {
         Ok(info.active_processes)
     }
 
+    /// Kill every process in the job now and wait until none is left, for at most
+    /// `cap`; returns how many are still alive (0 = the tree is gone). The bound is
+    /// not an idle timeout: the processes are already terminated and this only
+    /// waits for the kernel to finish tearing them down (it gives no progress signal).
+    pub(crate) fn kill_and_wait(&self, cap: std::time::Duration) -> Result<u32, String> {
+        self.terminate()?;
+        let deadline = std::time::Instant::now() + cap;
+        loop {
+            let alive = self.active_processes()?;
+            if alive == 0 || std::time::Instant::now() >= deadline {
+                return Ok(alive);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Return the raw Win32 HANDLE (for diagnostics / tests only).
     #[allow(dead_code)]
     pub(crate) fn raw_handle(&self) -> isize {
@@ -389,7 +407,8 @@ impl WindowsJobObjectGuard {
 //   AppContainer   — filesystem + network isolation (SECURITY_CAPABILITIES)
 //
 // Usage:
-//   let guard = WindowsAppContainerGuard::new("ta-<goal-id>", staging_path, allow_network)?;
+//   let guard = WindowsAppContainerGuard::new("ta-<goal-id>", staging_path, allow_network,
+//                                             goal_id, &job_limits, Some(&ledger))?;
 //   let handle = sandboxed_spawn(&*runtime, request, Some(&guard))?;
 //   // guard stays alive for the agent's lifetime; drop to delete the profile.
 
@@ -509,11 +528,6 @@ pub(crate) mod appcontainer_win32 {
     pub const TRUSTEE_IS_UNKNOWN: u32 = 0;
     pub const NO_MULTIPLE_TRUSTEE: u32 = 0;
     pub const ERROR_SUCCESS: u32 = 0;
-    pub const FILE_GENERIC_READ: u32 = 0x0012_0089;
-    pub const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
-    pub const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
-    pub const DELETE: u32 = 0x0001_0000;
-    pub const FILE_DELETE_CHILD: u32 = 0x0000_0040;
     pub const HANDLE_FLAG_INHERIT: u32 = 0x1;
     pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10i32 as u32
     pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
@@ -719,24 +733,6 @@ fn build_command_line(command: &str, args: &[String]) -> String {
         .join(" ")
 }
 
-/// Build a UTF-16, null-separated, double-null-terminated environment block.
-/// Merges the current process's env with the overrides from the request.
-#[cfg(target_os = "windows")]
-fn build_env_block(overrides: &std::collections::HashMap<String, String>) -> Vec<u16> {
-    let mut merged: std::collections::HashMap<String, String> = std::env::vars().collect();
-    for (k, v) in overrides {
-        merged.insert(k.clone(), v.clone());
-    }
-    let mut block: Vec<u16> = Vec::new();
-    for (k, v) in &merged {
-        let entry = format!("{}={}", k, v);
-        block.extend(entry.encode_utf16());
-        block.push(0);
-    }
-    block.push(0); // double-null terminator
-    block
-}
-
 // ── AppContainerProcessHandle ─────────────────────────────────────────────────
 
 /// AgentHandle wrapping a process launched by CreateProcessW (AppContainer path).
@@ -824,7 +820,10 @@ unsafe impl Send for AppContainerProcessHandle {}
 /// read+write access on the staging workspace path, and optionally adds the
 /// `internetClient` capability SID for network access.
 ///
-/// On drop: calls `DeleteAppContainerProfile` and frees all SIDs.
+/// On drop, in this order: terminates the agent's Job Object (the kernel kills every
+/// process still in it) and waits for the tree to be gone, revokes every ACL grant
+/// made through the guard (the staging grant included), calls
+/// `DeleteAppContainerProfile` and frees all SIDs.
 ///
 /// The guard must outlive any process spawned inside the container.
 #[cfg(target_os = "windows")]
@@ -842,27 +841,64 @@ pub struct WindowsAppContainerGuard {
     granted: Vec<crate::windows_policy::GrantRecord>,
     /// Ledger the grants were recorded in.
     ledger: Option<GrantLedger>,
+    /// The agent's Job Object, when this guard was made by [`Self::new`]. The agent
+    /// is created suspended and put into it before it runs ([`start_confined`]);
+    /// dropping the guard kills the tree first, then revokes the grants.
+    job: Option<WindowsJobObjectGuard>,
 }
 
 #[cfg(target_os = "windows")]
 impl WindowsAppContainerGuard {
-    /// Create an AppContainer profile for an agent goal and grant it read+write
-    /// on `staging_path`.
+    /// Create an AppContainer profile and the Job Object for an agent goal, and
+    /// grant the container `PathAccess::ReadWriteDeleteExecute` (read, write, delete,
+    /// execute; mask `0x0013_01FF`) on `staging_path`.
     ///
     /// - `container_name`: unique name for this goal (e.g., `"ta-<first-8-chars-of-goal-id>"`).
     ///   Max 64 chars; valid chars are letters, digits, dots, and dashes.
-    /// - `staging_path`: the agent's working directory; the container is granted RW access here.
+    /// - `staging_path`: the agent's working directory; the container may create, write,
+    ///   rename and delete files there (and nowhere else).
     /// - `allow_network`: if true, adds the `internetClient` capability SID so the agent
     ///   can make outbound network connections. If false, network is blocked.
+    /// - `goal_id`, `ledger`: the staging grant is recorded in the ledger BEFORE it is
+    ///   applied (a crash leaves a record `ta doctor --fix` sweeps) and revoked when the
+    ///   guard drops, like every other grant made through the guard.
+    /// - `job_limits`: limits of the Job Object the agent is started in. The agent is
+    ///   created suspended, assigned to it, and only then resumed ([`start_confined`]);
+    ///   there is no instant at which it runs outside the job.
+    ///
+    /// On any failure the half-built guard drops: the grant is revoked and the profile
+    /// deleted again.
     pub fn new(
         container_name: &str,
         staging_path: &std::path::Path,
         allow_network: bool,
+        goal_id: &str,
+        job_limits: &JobLimits,
+        ledger: Option<&GrantLedger>,
     ) -> Result<Self, String> {
-        let guard = Self::create(container_name, allow_network)?;
-        // Grant the AppContainer SID read+write access on the staging workspace.
-        // On failure the guard drops here and deletes the profile again.
-        grant_staging_path_access(staging_path, guard.container_sid)?;
+        let job = WindowsJobObjectGuard::with_limits(job_limits).map_err(|e| {
+            format!(
+                "could not create the Job Object that limits and kills the agent's process \
+                 tree ({}): {e}",
+                job_limits.describe()
+            )
+        })?;
+        let mut guard = Self::create(container_name, allow_network)?;
+        guard.job = Some(job);
+        let (_, errors) = guard.grant_paths(
+            goal_id,
+            &[(staging_path, "agent staging directory")],
+            PathAccess::ReadWriteDeleteExecute,
+            ledger,
+        );
+        if !errors.is_empty() {
+            return Err(format!(
+                "could not give AppContainer {container_name} read, write and delete access to \
+                 the staging directory: {}. Check that TA may change permissions on it (it must \
+                 be on an NTFS volume owned by this account)",
+                errors.join("; ")
+            ));
+        }
         Ok(guard)
     }
 
@@ -979,6 +1015,7 @@ impl WindowsAppContainerGuard {
             name: container_name.to_string(),
             granted: Vec::new(),
             ledger: None,
+            job: None,
         })
     }
 
@@ -1084,12 +1121,42 @@ impl WindowsAppContainerGuard {
             reserved: 0,
         }
     }
+
+    /// How many processes are alive in the agent's Job Object right now (the agent
+    /// and everything it started). Errors when this guard has no Job Object (one made
+    /// by `create`) or the query fails. Conformance tests use it to check the agent
+    /// was inside the job from its first instruction; it is also a cheap liveness
+    /// probe for the whole tree.
+    pub fn job_active_processes(&self) -> Result<u32, String> {
+        self.job
+            .as_ref()
+            .ok_or_else(|| "this AppContainer guard has no Job Object".to_string())?
+            .active_processes()
+    }
 }
 
 #[cfg(target_os = "windows")]
 impl Drop for WindowsAppContainerGuard {
     fn drop(&mut self) {
-        // Remove the toolchain read grants first, while the SID still derives.
+        // The agent's process tree goes first: nothing may still be running (or
+        // writing) in the staging directory when its grant is revoked.
+        if let Some(job) = self.job.take() {
+            match job.kill_and_wait(std::time::Duration::from_secs(5)) {
+                Ok(0) => {}
+                Ok(n) => tracing::warn!(
+                    container = %self.name,
+                    remaining = n,
+                    "processes still in the agent's Job Object five seconds after it was terminated"
+                ),
+                Err(e) => tracing::warn!(
+                    container = %self.name,
+                    error = %e,
+                    "could not terminate the agent's Job Object; closing it kills the tree"
+                ),
+            }
+            drop(job);
+        }
+        // Remove the ACL grants (staging, toolchains) while the SID still derives.
         for rec in std::mem::take(&mut self.granted) {
             match revoke_container_access(&rec.container_name, std::path::Path::new(&rec.path)) {
                 Ok(()) => {
@@ -1207,24 +1274,6 @@ fn change_path_access(
     Ok(())
 }
 
-/// Grant the AppContainer SID read+write+execute access on the staging workspace.
-///
-/// The ACE inherits to all children, so files created later are covered.
-#[cfg(target_os = "windows")]
-fn grant_staging_path_access(
-    staging_path: &std::path::Path,
-    container_sid: *mut std::ffi::c_void,
-) -> Result<(), String> {
-    use appcontainer_win32::*;
-    change_path_access(
-        staging_path,
-        container_sid,
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE,
-        SET_ACCESS,
-        "staging path",
-    )
-}
-
 /// Derive the container SID for `container_name`. The SID is a pure function
 /// of the name, so it can be computed before the profile exists and after it
 /// was deleted. The caller frees it with `FreeSid`.
@@ -1288,10 +1337,11 @@ pub fn prepare_staging_acl(
     container_name: &str,
     staging_dir: &std::path::Path,
 ) -> Result<(), String> {
-    let sid = derive_container_sid(container_name)?;
-    let r = grant_staging_path_access(staging_dir, sid);
-    unsafe { appcontainer_win32::FreeSid(sid) };
-    r
+    grant_access(
+        container_name,
+        staging_dir,
+        PathAccess::ReadWriteDeleteExecute,
+    )
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1329,39 +1379,21 @@ pub fn revoke_container_access(
     Ok(())
 }
 
-/// What an inheritable ACE for a container allows.
-#[cfg(target_os = "windows")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathAccess {
-    /// Read and execute (toolchains).
-    ReadExecute,
-    /// Read, write, execute AND delete: build tools replace and remove files
-    /// (`FILE_GENERIC_WRITE` alone does not allow either), so a test run in the
-    /// staging copy could not rebuild without it.
-    ReadWriteDeleteExecute,
-}
-
 #[cfg(target_os = "windows")]
 fn grant_access(
     container_name: &str,
     path: &std::path::Path,
     access: PathAccess,
 ) -> Result<(), String> {
-    use appcontainer_win32::*;
     let sid = derive_container_sid(container_name)?;
-    let (permissions, what) = match access {
-        PathAccess::ReadExecute => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, "read-only path"),
-        PathAccess::ReadWriteDeleteExecute => (
-            FILE_GENERIC_READ
-                | FILE_GENERIC_WRITE
-                | FILE_GENERIC_EXECUTE
-                | DELETE
-                | FILE_DELETE_CHILD,
-            "read-write path",
-        ),
-    };
-    let r = change_path_access(path, sid, permissions, SET_ACCESS, what);
-    unsafe { FreeSid(sid) };
+    let r = change_path_access(
+        path,
+        sid,
+        access.mask(),
+        appcontainer_win32::SET_ACCESS,
+        access.what(),
+    );
+    unsafe { appcontainer_win32::FreeSid(sid) };
     r
 }
 
@@ -1488,14 +1520,16 @@ struct ContainerProcessSpec<'a> {
     /// (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`); otherwise every inheritable handle is
     /// (the agent launch's long-standing behaviour).
     handle_list: Vec<isize>,
-    /// Creation flags added to `EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT`.
+    /// Creation flags added to `EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT`
+    /// (`CREATE_NO_WINDOW`, say). Never `CREATE_SUSPENDED`: [`start_confined`] adds it,
+    /// because no process may be created any other way.
     extra_flags: u32,
 }
 
 /// `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` for `guard`'s
-/// container. The one place a process enters an AppContainer: the agent launch and
-/// the verification sandbox both go through it. The caller owns (and must close)
-/// the returned process and thread handles.
+/// container. The one place a process enters an AppContainer, called only through
+/// [`start_confined`], which creates it suspended and puts it in its Job Object before
+/// it runs. The caller owns (and must close) the returned process and thread handles.
 #[cfg(target_os = "windows")]
 fn create_process_in_container(
     guard: &WindowsAppContainerGuard,
@@ -1624,16 +1658,90 @@ fn create_process_in_container(
     Ok(pi)
 }
 
-/// Spawn the agent process inside the AppContainer described by `guard`.
+/// [`JobLaunch`] over `CreateProcessW` in a container, a Job Object and `ResumeThread`.
+#[cfg(target_os = "windows")]
+struct ConfinedLaunch<'a, 'g> {
+    guard: &'g WindowsAppContainerGuard,
+    job: &'g WindowsJobObjectGuard,
+    spec: Option<ContainerProcessSpec<'a>>,
+}
+
+#[cfg(target_os = "windows")]
+impl JobLaunch for ConfinedLaunch<'_, '_> {
+    type Process = appcontainer_win32::ProcessInformation;
+
+    fn create_suspended(&mut self) -> Result<Self::Process, String> {
+        let mut spec = self
+            .spec
+            .take()
+            .ok_or_else(|| "the process was already created".to_string())?;
+        spec.extra_flags |= appcontainer_win32::CREATE_SUSPENDED;
+        create_process_in_container(self.guard, spec)
+    }
+
+    fn assign_to_job(&mut self, process: &Self::Process) -> Result<(), String> {
+        self.job.assign_process_handle(process.h_process)
+    }
+
+    fn resume(&mut self, process: &Self::Process) -> Result<(), String> {
+        // ResumeThread returns the previous suspend count, or u32::MAX on failure.
+        if unsafe { appcontainer_win32::ResumeThread(process.h_thread) } == u32::MAX {
+            return Err(format!("ResumeThread failed (Win32 error {})", unsafe {
+                win32::GetLastError()
+            }));
+        }
+        Ok(())
+    }
+
+    fn kill(&mut self, process: &Self::Process) -> Result<(), String> {
+        let killed = unsafe { appcontainer_win32::TerminateProcess(process.h_process, 1) };
+        let error = unsafe { win32::GetLastError() };
+        unsafe {
+            win32::CloseHandle(process.h_thread);
+            win32::CloseHandle(process.h_process);
+        }
+        if killed == 0 {
+            return Err(format!("TerminateProcess failed (Win32 error {error})"));
+        }
+        Ok(())
+    }
+}
+
+/// Start the process of `spec` in `guard`'s container and under `job`, with no instant
+/// at which it runs outside the job: created suspended, assigned, then resumed
+/// ([`start_in_job`]). A failure at any step kills the process and is returned.
+/// On success the caller owns the process handle and the (already resumed) thread
+/// handle. The agent launch and the verification sandbox both start through here.
+#[cfg(target_os = "windows")]
+fn start_confined(
+    guard: &WindowsAppContainerGuard,
+    job: &WindowsJobObjectGuard,
+    spec: ContainerProcessSpec<'_>,
+) -> Result<appcontainer_win32::ProcessInformation, String> {
+    start_in_job(&mut ConfinedLaunch {
+        guard,
+        job,
+        spec: Some(spec),
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Spawn the agent process inside the AppContainer described by `guard`, in the guard's
+/// Job Object.
 ///
 /// Uses `CreateProcessW` with `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
-/// to launch the process in the AppContainer.  The guard must remain alive for
-/// the lifetime of the returned handle (the AppContainer SID pointer is live for
-/// the duration of `CreateProcessW`, and the profile must not be deleted while
-/// the process is running).
+/// to launch the process in the AppContainer, `CREATE_SUSPENDED`, so the process is
+/// assigned to the Job Object before it executes anything ([`start_confined`]).  The
+/// guard must remain alive for the lifetime of the returned handle (the AppContainer
+/// SID pointer is live for the duration of `CreateProcessW`, and the profile must not
+/// be deleted while the process is running).
 ///
-/// Falls back to a descriptive error on `CreateProcessW` failure; the caller
-/// (`sandboxed_spawn`) then retries with normal `runtime.spawn`.
+/// The environment is the request's (see [`crate::windows_policy::agent_env`]): with
+/// `clear_env` exactly the launcher's variables plus the few Windows needs.
+///
+/// Fails (and starts nothing, or kills what it started) when the guard has no Job
+/// Object or any step fails; the caller (`sandboxed_spawn`) reports it and never
+/// falls back to an unconfined spawn.
 #[cfg(target_os = "windows")]
 pub(crate) fn spawn_in_appcontainer(
     request: &crate::adapter::SpawnRequest,
@@ -1646,8 +1754,24 @@ pub(crate) fn spawn_in_appcontainer(
 
     // ── Build CreateProcessW parameters ──────────────────────────────────────
 
+    let job = guard.job.as_ref().ok_or_else(|| {
+        RuntimeError::SpawnFailed(
+            "the AppContainer guard has no Job Object, so the agent could not be started \
+             inside one; create the guard with WindowsAppContainerGuard::new"
+                .to_string(),
+        )
+    })?;
     let cmd_line_str = build_command_line(&request.command, &request.args);
-    let env_block = build_env_block(&request.env);
+    let parent_env: std::collections::HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let env_block =
+        crate::windows_policy::agent_env_block(&request.env, &parent_env, request.clear_env)
+            .map_err(|e| {
+                RuntimeError::SpawnFailed(format!(
+                    "could not build the agent's environment block: {e}"
+                ))
+            })?;
 
     // ── Stdio ─────────────────────────────────────────────────────────────────
 
@@ -1724,8 +1848,9 @@ pub(crate) fn spawn_in_appcontainer(
 
     // ── CreateProcessW ────────────────────────────────────────────────────────
 
-    let created = create_process_in_container(
+    let created = start_confined(
         guard,
+        job,
         ContainerProcessSpec {
             command_line: &cmd_line_str,
             env_block,
@@ -1911,16 +2036,8 @@ impl VerifyContainer {
         use appcontainer_win32::*;
         use std::os::windows::io::AsRawHandle as _;
 
-        let entries = crate::windows_policy::env_block_entries(env)?;
-        let mut env_block: Vec<u16> = Vec::new();
-        for e in &entries {
-            env_block.extend(e.encode_utf16());
-            env_block.push(0);
-        }
-        if entries.is_empty() {
-            env_block.push(0); // an empty block still needs two terminating NULs
-        }
-        env_block.push(0);
+        let env_block =
+            crate::windows_policy::env_block_wide(&crate::windows_policy::env_block_entries(env)?);
 
         let out = output.as_raw_handle() as isize;
         // std opens files non-inheritable; the child needs this one. Restored below.
@@ -1938,15 +2055,16 @@ impl VerifyContainer {
             }
         };
 
-        let created = create_process_in_container(
+        let created = start_confined(
             &self.guard,
+            &self.job,
             ContainerProcessSpec {
                 command_line,
                 env_block,
                 working_dir: cwd,
                 stdio: Some((nul, out, out)),
                 handle_list: vec![nul, out],
-                extra_flags: CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                extra_flags: CREATE_NO_WINDOW,
             },
         );
         unsafe {
@@ -1954,23 +2072,6 @@ impl VerifyContainer {
             SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0);
         }
         let pi = created?;
-
-        let fail = |what: String| {
-            unsafe {
-                TerminateProcess(pi.h_process, 1);
-                win32::CloseHandle(pi.h_thread);
-                win32::CloseHandle(pi.h_process);
-            }
-            Err(what)
-        };
-        if let Err(e) = self.job.assign_process_handle(pi.h_process) {
-            return fail(e);
-        }
-        if unsafe { ResumeThread(pi.h_thread) } == u32::MAX {
-            return fail(format!("ResumeThread failed (Win32 error {})", unsafe {
-                win32::GetLastError()
-            }));
-        }
         unsafe { win32::CloseHandle(pi.h_thread) };
 
         tracing::info!(
@@ -1988,27 +2089,13 @@ impl VerifyContainer {
     /// wait, at most five seconds, until none is left. The handle stays open so
     /// the exit status can still be read.
     pub fn kill_tree(&self) {
-        if let Err(e) = self.job.terminate() {
-            tracing::warn!(container = %self.name, error = %e, "could not terminate the verification Job Object");
-            return;
-        }
-        // Flat bound, not an idle timeout: the processes are already terminated, this
-        // only waits for the kernel to finish tearing them down.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match self.job.active_processes() {
-                Ok(0) => return,
-                Ok(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Ok(n) => {
-                    tracing::warn!(container = %self.name, remaining = n, "processes still in the verification Job Object five seconds after it was terminated");
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!(container = %self.name, error = %e, "could not query the verification Job Object");
-                    return;
-                }
+        match self.job.kill_and_wait(std::time::Duration::from_secs(5)) {
+            Ok(0) => {}
+            Ok(n) => {
+                tracing::warn!(container = %self.name, remaining = n, "processes still in the verification Job Object five seconds after it was terminated")
+            }
+            Err(e) => {
+                tracing::warn!(container = %self.name, error = %e, "could not terminate the verification Job Object")
             }
         }
     }
@@ -2122,6 +2209,9 @@ impl WindowsAppContainerGuard {
         _container_name: &str,
         _staging_path: &std::path::Path,
         _allow_network: bool,
+        _goal_id: &str,
+        _job_limits: &JobLimits,
+        _ledger: Option<&GrantLedger>,
     ) -> Result<Self, String> {
         Ok(Self)
     }
@@ -2184,6 +2274,23 @@ pub fn sandboxed_spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guard built the way the agent launch builds one: default Job Object limits,
+    /// no ledger.
+    fn test_guard(
+        name: &str,
+        staging: &std::path::Path,
+        allow_network: bool,
+    ) -> Result<WindowsAppContainerGuard, String> {
+        WindowsAppContainerGuard::new(
+            name,
+            staging,
+            allow_network,
+            "ta-test-goal",
+            &JobLimits::default(),
+            None,
+        )
+    }
 
     /// On all platforms: constructing a guard succeeds.
     #[test]
@@ -2259,7 +2366,7 @@ mod tests {
     #[test]
     fn appcontainer_guard_constructs_successfully() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let result = WindowsAppContainerGuard::new("ta-test-guard-construct", tmp.path(), false);
+        let result = test_guard("ta-test-guard-construct", tmp.path(), false);
         assert!(
             result.is_ok(),
             "WindowsAppContainerGuard::new should succeed: {:?}",
@@ -2279,7 +2386,7 @@ mod tests {
     fn appcontainer_sid_created_and_deleted() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // Create guard — this must succeed on a standard Win10+ machine.
-        let guard = WindowsAppContainerGuard::new("ta-test-sid-lifecycle", tmp.path(), false)
+        let guard = test_guard("ta-test-sid-lifecycle", tmp.path(), false)
             .expect("AppContainer guard creation should succeed on Win10+");
 
         let caps = guard.security_capabilities();
@@ -2301,7 +2408,7 @@ mod tests {
     #[test]
     fn network_capability_non_empty_adds_internet_client_sid() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let guard = WindowsAppContainerGuard::new("ta-test-net-cap", tmp.path(), true)
+        let guard = test_guard("ta-test-net-cap", tmp.path(), true)
             .expect("AppContainer guard with network capability should succeed");
 
         let caps = guard.security_capabilities();
@@ -2320,7 +2427,7 @@ mod tests {
     #[test]
     fn network_capability_empty_blocks_socket() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let guard = WindowsAppContainerGuard::new("ta-test-no-net", tmp.path(), false)
+        let guard = test_guard("ta-test-no-net", tmp.path(), false)
             .expect("AppContainer guard without network capability should succeed");
 
         let caps = guard.security_capabilities();
@@ -2338,7 +2445,7 @@ mod tests {
     fn staging_capability_grants_rw() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // If guard construction succeeds, the DACL grant succeeded.
-        let guard = WindowsAppContainerGuard::new("ta-test-staging-acl", tmp.path(), false)
+        let guard = test_guard("ta-test-staging-acl", tmp.path(), false)
             .expect("guard construction (including DACL grant) should succeed");
         // The AppContainer SID must be non-null (DACL was granted for this SID).
         let caps = guard.security_capabilities();
@@ -2359,7 +2466,7 @@ mod tests {
         use std::collections::HashMap;
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let guard = WindowsAppContainerGuard::new("ta-test-escape", tmp.path(), false)
+        let guard = test_guard("ta-test-escape", tmp.path(), false)
             .expect("AppContainer guard should succeed on Win10+");
 
         // A PowerShell command that tries to write outside the staging path.
@@ -2422,7 +2529,7 @@ mod tests {
         use std::collections::HashMap;
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let guard = WindowsAppContainerGuard::new("ta-test-staging-write", tmp.path(), false)
+        let guard = test_guard("ta-test-staging-write", tmp.path(), false)
             .expect("AppContainer guard should succeed on Win10+");
 
         let target_file = tmp.path().join("container-write-test.txt");

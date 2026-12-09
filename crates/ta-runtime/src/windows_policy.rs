@@ -939,11 +939,294 @@ pub fn env_block_entries(
         .collect())
 }
 
+// ── Environment of the agent's process ─────────────────────────────────────
+
+/// Variables a Windows process needs to start at all, and that carry no secret:
+/// `SystemRoot` (DLL and Winsock/crypto loading), `SystemDrive`, `windir`,
+/// `COMSPEC` (`cmd.exe` for shells) and `PATHEXT` (command lookup). They are the
+/// same names `scrub_env` keeps and the verification sandbox keeps
+/// (`WINDOWS_ENV_KEPT`); a test pins that agreement. `PATH` is deliberately NOT here:
+/// the launcher filters it (no entry inside a protected directory), so the parent's
+/// raw `PATH` must never be a fallback.
+pub const WINDOWS_ENV_ESSENTIAL: &[&str] =
+    &["SystemRoot", "SystemDrive", "windir", "COMSPEC", "PATHEXT"];
+
+/// The environment of the agent process, by name. Windows names are
+/// case-insensitive, so every comparison here is too.
+///
+/// - `clear_env` (what the launcher sets whenever it scrubbed the environment): the
+///   result is EXACTLY `request_env` plus the [`WINDOWS_ENV_ESSENTIAL`] variables the
+///   parent has (written in the canonical spelling; the launcher's own spelling and
+///   value win when it set one). Nothing else of the parent survives, so a token in
+///   TA's own environment is not visible to the agent. Same rule as the Unix launch
+///   (`env_clear` then the explicit variables) and the verification sandbox.
+/// - otherwise (the launcher asked for historical full inheritance): the parent's
+///   variables, with `request_env` overriding by case-insensitive name. The per-drive
+///   working-directory entries (`=C:`) are dropped, because they have no `NAME=value`
+///   form `CreateProcessW` accepts from a caller.
+///
+/// Refuses two names in `request_env` that differ only by case: which one wins would be
+/// undefined.
+pub fn agent_env(
+    request_env: &std::collections::HashMap<String, String>,
+    parent_env: &std::collections::HashMap<String, String>,
+    clear_env: bool,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut seen: std::collections::HashMap<String, &String> = std::collections::HashMap::new();
+    for k in request_env.keys() {
+        if let Some(other) = seen.insert(k.to_lowercase(), k) {
+            return Err(format!(
+                "environment variables {other:?} and {k:?} differ only by case, which Windows \
+                 treats as the same variable"
+            ));
+        }
+    }
+
+    // Deterministic order, so a (never expected) case-duplicate in the parent
+    // resolves the same way every time.
+    let mut parent: Vec<(&String, &String)> = parent_env
+        .iter()
+        .filter(|(k, _)| !k.starts_with('='))
+        .collect();
+    parent.sort_by(|a, b| (a.0.to_lowercase(), a.0).cmp(&(b.0.to_lowercase(), b.0)));
+
+    let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut by_lower: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if clear_env {
+        for essential in WINDOWS_ENV_ESSENTIAL {
+            if let Some((_, v)) = parent
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(essential))
+            {
+                by_lower.insert(essential.to_lowercase(), (*essential).to_string());
+                env.insert((*essential).to_string(), (*v).clone());
+            }
+        }
+    } else {
+        for (k, v) in parent {
+            if by_lower.insert(k.to_lowercase(), k.clone()).is_none() {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in request_env {
+        if let Some(existing) = by_lower.insert(k.to_lowercase(), k.clone()) {
+            env.remove(&existing);
+        }
+        env.insert(k.clone(), v.clone());
+    }
+    Ok(env)
+}
+
+/// UTF-16 environment block for `CreateProcessW`: each entry NUL-terminated, one
+/// more NUL at the end. An empty block is still two NULs.
+pub fn env_block_wide(entries: &[String]) -> Vec<u16> {
+    let mut block: Vec<u16> = Vec::new();
+    for e in entries {
+        block.extend(e.encode_utf16());
+        block.push(0);
+    }
+    if entries.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// The agent's environment block: [`agent_env`], then the same exact, sorted,
+/// case-checked entries ([`env_block_entries`]) and encoding ([`env_block_wide`])
+/// the verification sandbox uses.
+pub fn agent_env_block(
+    request_env: &std::collections::HashMap<String, String>,
+    parent_env: &std::collections::HashMap<String, String>,
+    clear_env: bool,
+) -> Result<Vec<u16>, String> {
+    let env = agent_env(request_env, parent_env, clear_env)?;
+    Ok(env_block_wide(&env_block_entries(&env)?))
+}
+
+// ── Access masks of container grants ───────────────────────────────────────
+
+/// Win32 file access rights (`winnt.h`), spelled out so the masks below are
+/// checked on every platform.
+pub mod file_access {
+    pub const FILE_WRITE_DATA: u32 = 0x0002;
+    pub const FILE_APPEND_DATA: u32 = 0x0004;
+    pub const FILE_WRITE_EA: u32 = 0x0010;
+    pub const FILE_DELETE_CHILD: u32 = 0x0040;
+    pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    pub const DELETE: u32 = 0x0001_0000;
+    pub const WRITE_DAC: u32 = 0x0004_0000;
+    pub const WRITE_OWNER: u32 = 0x0008_0000;
+    pub const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    /// READ_CONTROL | SYNCHRONIZE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_READ_EA
+    pub const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    /// READ_CONTROL | SYNCHRONIZE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES |
+    /// FILE_WRITE_EA | FILE_APPEND_DATA
+    pub const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+    /// READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_EXECUTE
+    pub const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
+}
+
+/// What an inheritable ACE for a container allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAccess {
+    /// Read and execute (toolchains): `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`
+    /// (mask `0x0012_00A9`).
+    ReadExecute,
+    /// Read, write, execute AND delete, for the goal's staging copy and the
+    /// verification scratch directory. Mask `0x0013_01FF`: `FILE_GENERIC_READ |
+    /// FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD`, which
+    /// is `FILE_ALL_ACCESS` without `WRITE_DAC` and `WRITE_OWNER`. Build tools and
+    /// editors create, replace, rename and remove files; `FILE_GENERIC_WRITE` alone
+    /// allows none of the last three (they need `DELETE` on the file or
+    /// `FILE_DELETE_CHILD` on its directory). The container can still never rewrite
+    /// the ACL that confines it or take ownership.
+    ReadWriteDeleteExecute,
+}
+
+impl PathAccess {
+    /// The access mask of the ACE.
+    pub const fn mask(self) -> u32 {
+        use file_access::*;
+        match self {
+            PathAccess::ReadExecute => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            PathAccess::ReadWriteDeleteExecute => {
+                FILE_GENERIC_READ
+                    | FILE_GENERIC_WRITE
+                    | FILE_GENERIC_EXECUTE
+                    | DELETE
+                    | FILE_DELETE_CHILD
+            }
+        }
+    }
+
+    /// How error messages name the kind of grant.
+    pub const fn what(self) -> &'static str {
+        match self {
+            PathAccess::ReadExecute => "read-only path",
+            PathAccess::ReadWriteDeleteExecute => "read-write path",
+        }
+    }
+}
+
+// ── Start order of a confined process ──────────────────────────────────────
+
+/// The steps of starting a process that must run inside a Job Object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStep {
+    Create,
+    AssignToJob,
+    Resume,
+}
+
+/// The platform calls [`start_in_job`] sequences. The Windows implementation is
+/// in `sandbox_windows.rs`; tests use a recorder.
+pub trait JobLaunch {
+    /// The started process (its handles).
+    type Process;
+    /// Create the process with its primary thread SUSPENDED.
+    fn create_suspended(&mut self) -> Result<Self::Process, String>;
+    /// Put the (still suspended) process into the Job Object.
+    fn assign_to_job(&mut self, process: &Self::Process) -> Result<(), String>;
+    /// Let the primary thread run its first instruction.
+    fn resume(&mut self, process: &Self::Process) -> Result<(), String>;
+    /// Terminate the process and release its handles. Called once, only after a
+    /// process exists and a later step failed; `process` is not used afterwards.
+    fn kill(&mut self, process: &Self::Process) -> Result<(), String>;
+}
+
+/// A start that did not complete. The process, if one was created, was killed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchError {
+    pub step: LaunchStep,
+    pub detail: String,
+    /// Why the process could not be killed, when it could not.
+    pub kill_error: Option<String>,
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.step {
+            LaunchStep::Create => write!(
+                f,
+                "could not create the process: {}. Nothing was started.",
+                self.detail
+            ),
+            LaunchStep::AssignToJob => {
+                write!(
+                    f,
+                    "could not put the new process under the Job Object that limits and kills its \
+                     process tree: {}. ",
+                    self.detail
+                )?;
+                match &self.kill_error {
+                    None => write!(
+                        f,
+                        "The process was killed; it did not run a single instruction."
+                    ),
+                    Some(k) => write!(
+                        f,
+                        "The process could not be killed either ({k}); it remains suspended and \
+                         did not run. End it from Task Manager."
+                    ),
+                }
+            }
+            LaunchStep::Resume => {
+                write!(
+                    f,
+                    "could not let the new process start running: {}. ",
+                    self.detail
+                )?;
+                match &self.kill_error {
+                    None => write!(f, "The process was killed."),
+                    Some(k) => write!(
+                        f,
+                        "The process could not be killed ({k}); it is under the Job Object and \
+                         ends when TA closes it."
+                    ),
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+/// Start a process so that it is in the Job Object before it runs anything:
+/// create suspended, assign to the job, resume. If assignment or resume fails the
+/// process is killed and the error returned (fail closed: a process that is not
+/// in the job never runs). Every confined launch (the agent and the verification
+/// command) goes through this one sequence.
+pub fn start_in_job<L: JobLaunch>(launch: &mut L) -> Result<L::Process, LaunchError> {
+    let process = launch.create_suspended().map_err(|detail| LaunchError {
+        step: LaunchStep::Create,
+        detail,
+        kill_error: None,
+    })?;
+    let fail = |launch: &mut L, step, detail| {
+        let kill_error = launch.kill(&process).err();
+        LaunchError {
+            step,
+            detail,
+            kill_error,
+        }
+    };
+    if let Err(detail) = launch.assign_to_job(&process) {
+        return Err(fail(launch, LaunchStep::AssignToJob, detail));
+    }
+    if let Err(detail) = launch.resume(&process) {
+        return Err(fail(launch, LaunchStep::Resume, detail));
+    }
+    Ok(process)
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn container_name_is_ta_plus_eight_chars() {
@@ -1674,5 +1957,349 @@ mod tests {
         dup.insert("Path".to_string(), "b".to_string());
         let err = env_block_entries(&dup).unwrap_err();
         assert!(err.contains("differ only by case"), "{err}");
+    }
+
+    // ── Access masks of container grants ────────────────────────────────────
+
+    #[test]
+    fn staging_access_covers_create_write_delete_rename_and_execute() {
+        use file_access::*;
+        let m = PathAccess::ReadWriteDeleteExecute.mask();
+        for (name, bit) in [
+            ("FILE_GENERIC_READ", FILE_GENERIC_READ),
+            ("FILE_GENERIC_WRITE", FILE_GENERIC_WRITE),
+            ("FILE_GENERIC_EXECUTE", FILE_GENERIC_EXECUTE),
+            // Deleting or renaming a file needs DELETE on the file or
+            // FILE_DELETE_CHILD on its directory; FILE_GENERIC_WRITE has neither.
+            ("DELETE", DELETE),
+            ("FILE_DELETE_CHILD", FILE_DELETE_CHILD),
+        ] {
+            assert_eq!(m & bit, bit, "the staging grant lacks {name}");
+        }
+    }
+
+    #[test]
+    fn staging_access_is_exactly_full_control_without_acl_rights() {
+        use file_access::*;
+        let m = PathAccess::ReadWriteDeleteExecute.mask();
+        // Documented value: FILE_ALL_ACCESS minus WRITE_DAC and WRITE_OWNER, so the
+        // container can never rewrite the ACL that confines it nor take ownership.
+        assert_eq!(m, 0x0013_01FF);
+        assert_eq!(m, FILE_ALL_ACCESS & !(WRITE_DAC | WRITE_OWNER));
+        assert_eq!(
+            m & WRITE_DAC,
+            0,
+            "the container could rewrite the staging ACL"
+        );
+        assert_eq!(m & WRITE_OWNER, 0, "the container could take ownership");
+    }
+
+    #[test]
+    fn read_execute_access_has_no_write_delete_or_acl_rights() {
+        use file_access::*;
+        let m = PathAccess::ReadExecute.mask();
+        assert_eq!(m, 0x0012_00A9);
+        for (name, bit) in [
+            ("FILE_WRITE_DATA", FILE_WRITE_DATA),
+            ("FILE_APPEND_DATA", FILE_APPEND_DATA),
+            ("FILE_WRITE_EA", FILE_WRITE_EA),
+            ("FILE_WRITE_ATTRIBUTES", FILE_WRITE_ATTRIBUTES),
+            ("DELETE", DELETE),
+            ("FILE_DELETE_CHILD", FILE_DELETE_CHILD),
+            ("WRITE_DAC", WRITE_DAC),
+            ("WRITE_OWNER", WRITE_OWNER),
+        ] {
+            assert_eq!(m & bit, 0, "a read-only grant carries {name}");
+        }
+        assert_ne!(m, PathAccess::ReadWriteDeleteExecute.mask());
+    }
+
+    // ── Environment of the agent's process ──────────────────────────────────
+
+    fn map(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn parent_with_canaries() -> std::collections::HashMap<String, String> {
+        map(&[
+            ("Path", r"C:\Windows\System32;C:\Users\me\.ssh"),
+            ("SYSTEMROOT", r"C:\Windows"),
+            ("SystemDrive", "C:"),
+            ("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+            ("PATHEXT", ".COM;.EXE"),
+            ("ANTHROPIC_API_KEY", "FAKE_API_KEY_FOR_TESTS"),
+            ("TA_CONNECTION_TOKEN", "canary-token"),
+            ("GITHUB_TOKEN", "canary-token"),
+            ("USERPROFILE", r"C:\Users\me"),
+            ("=C:", r"C:\work"),
+        ])
+    }
+
+    #[test]
+    fn cleared_agent_env_is_exactly_the_launchers_env_plus_the_essentials() {
+        let request = map(&[("HOME", r"C:\agent-home"), ("TA_GOAL_ID", "g1")]);
+        let env = agent_env(&request, &parent_with_canaries(), true).unwrap();
+        let mut names: Vec<&str> = env.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec![
+                "COMSPEC",
+                "HOME",
+                "PATHEXT",
+                "SystemDrive",
+                "SystemRoot",
+                "TA_GOAL_ID"
+            ],
+            "the cleared block must hold the launcher's variables and the documented essentials only"
+        );
+        // Taken from the parent whatever its spelling, written in the canonical one.
+        assert_eq!(env["SystemRoot"], r"C:\Windows");
+        assert_eq!(env["HOME"], r"C:\agent-home");
+    }
+
+    #[test]
+    fn cleared_agent_env_never_carries_the_parents_secrets_or_path() {
+        let env = agent_env(&HashMap::new(), &parent_with_canaries(), true).unwrap();
+        for k in ["ANTHROPIC_API_KEY", "TA_CONNECTION_TOKEN", "GITHUB_TOKEN"] {
+            assert!(!env.contains_key(k), "{k} leaked into the cleared block");
+        }
+        assert!(
+            !env.keys().any(|k| k.eq_ignore_ascii_case("path")),
+            "the parent's unfiltered PATH (it names a credential directory) leaked"
+        );
+        assert!(!env.values().any(|v| v.contains("canary")));
+    }
+
+    #[test]
+    fn the_launchers_value_beats_an_essential_whatever_the_spelling() {
+        let request = map(&[("SYSTEMROOT", r"D:\Win")]);
+        let env = agent_env(&request, &parent_with_canaries(), true).unwrap();
+        let roots: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("systemroot"))
+            .collect();
+        assert_eq!(roots.len(), 1, "two spellings of SystemRoot in one block");
+        assert_eq!(roots[0].0, "SYSTEMROOT");
+        assert_eq!(roots[0].1, r"D:\Win");
+    }
+
+    #[test]
+    fn an_essential_the_parent_lacks_is_left_out_not_invented() {
+        let env = agent_env(&HashMap::new(), &map(&[("OTHER", "x")]), true).unwrap();
+        assert!(env.is_empty(), "{env:?}");
+    }
+
+    #[test]
+    fn uncleared_agent_env_inherits_the_parent_and_the_launcher_wins_case_insensitively() {
+        let env = agent_env(
+            &map(&[("PATH", r"C:\only")]),
+            &parent_with_canaries(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(env["PATH"], r"C:\only");
+        assert!(!env.contains_key("Path"), "both spellings of PATH survived");
+        assert_eq!(
+            env["GITHUB_TOKEN"], "canary-token",
+            "historical inheritance"
+        );
+        assert!(
+            !env.keys().any(|k| k.starts_with('=')),
+            "per-drive cwd entries cannot be passed to CreateProcessW by name"
+        );
+    }
+
+    #[test]
+    fn agent_env_refuses_two_spellings_of_one_name_from_the_launcher() {
+        let err =
+            agent_env(&map(&[("PATH", "a"), ("Path", "b")]), &HashMap::new(), true).unwrap_err();
+        assert!(err.contains("differ only by case"), "{err}");
+    }
+
+    #[test]
+    fn the_essentials_are_what_the_other_env_filters_already_agree_are_needed() {
+        // `scrub_env` (the launcher's allowlist) keeps every essential...
+        let inherited: HashMap<String, String> = WINDOWS_ENV_ESSENTIAL
+            .iter()
+            .map(|n| (n.to_string(), "x".to_string()))
+            .collect();
+        let home = std::path::PathBuf::from("/h");
+        let scrub = crate::sandbox_launch::EnvScrub {
+            goal_id: "g",
+            agent_home: &home,
+            protected: &[],
+            claude_config_dir: None,
+            mcp_endpoint: None,
+            connection_token: None,
+        };
+        let kept = crate::sandbox_launch::scrub_env(&inherited, &HashMap::new(), &scrub).env;
+        for n in WINDOWS_ENV_ESSENTIAL {
+            assert!(kept.contains_key(*n), "scrub_env drops the essential {n}");
+        }
+        // ...and the verification path's canonical spellings are the same names.
+        let lower: HashMap<String, String> = WINDOWS_ENV_ESSENTIAL
+            .iter()
+            .map(|n| (n.to_lowercase(), "x".to_string()))
+            .collect();
+        let canon = crate::verify_sandbox::normalize_windows_env(&lower);
+        for n in WINDOWS_ENV_ESSENTIAL {
+            assert!(canon.contains_key(*n), "verify does not canonicalise {n}");
+        }
+    }
+
+    fn decode_block(block: &[u16]) -> Vec<String> {
+        assert!(block.len() >= 2, "a block needs two terminating NULs");
+        assert_eq!(
+            &block[block.len() - 2..],
+            &[0, 0][..],
+            "not double-NUL ended"
+        );
+        block[..block.len() - 2]
+            .split(|c| *c == 0)
+            .filter(|e| !e.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect()
+    }
+
+    #[test]
+    fn env_block_wide_is_double_nul_terminated_and_an_empty_block_has_two_nuls() {
+        assert_eq!(env_block_wide(&[]), vec![0, 0]);
+        let b = env_block_wide(&["A=1".to_string(), "B=2".to_string()]);
+        assert_eq!(decode_block(&b), vec!["A=1", "B=2"]);
+        assert_eq!(b.iter().filter(|c| **c == 0).count(), 3);
+    }
+
+    #[test]
+    fn agent_env_block_carries_the_scrubbed_env_and_nothing_of_the_parent() {
+        let request = map(&[("HOME", r"C:\agent-home"), ("TA_GOAL_ID", "g1")]);
+        let block = agent_env_block(&request, &parent_with_canaries(), true).unwrap();
+        let entries = decode_block(&block);
+        assert!(entries.contains(&r"HOME=C:\agent-home".to_string()));
+        assert!(entries.contains(&r"SystemRoot=C:\Windows".to_string()));
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.contains("canary") || e.contains("FAKE_API_KEY")),
+            "{entries:?}"
+        );
+        let mut sorted = entries.clone();
+        sorted.sort_by_key(|e| e.to_lowercase());
+        assert_eq!(entries, sorted, "CreateProcessW expects a sorted block");
+    }
+
+    // ── Start order: suspended, in the job, then running ────────────────────
+
+    /// Records the calls `start_in_job` makes. `resume` panics when the process
+    /// is not yet in the job: that is the escape window the order exists to close.
+    #[derive(Default)]
+    struct Recorder {
+        calls: Vec<&'static str>,
+        in_job: bool,
+        fail: Option<&'static str>,
+        kill_fails: bool,
+    }
+
+    impl Recorder {
+        fn failing(step: &'static str) -> Self {
+            Self {
+                fail: Some(step),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl JobLaunch for Recorder {
+        type Process = u32;
+        fn create_suspended(&mut self) -> Result<u32, String> {
+            self.calls.push("create_suspended");
+            if self.fail == Some("create_suspended") {
+                return Err("CreateProcessW refused".into());
+            }
+            Ok(4242)
+        }
+        fn assign_to_job(&mut self, p: &u32) -> Result<(), String> {
+            assert_eq!(*p, 4242);
+            self.calls.push("assign_to_job");
+            if self.fail == Some("assign_to_job") {
+                return Err("access denied".into());
+            }
+            self.in_job = true;
+            Ok(())
+        }
+        fn resume(&mut self, p: &u32) -> Result<(), String> {
+            assert_eq!(*p, 4242);
+            assert!(
+                self.in_job,
+                "the process was resumed before it was in the Job Object"
+            );
+            self.calls.push("resume");
+            if self.fail == Some("resume") {
+                return Err("ResumeThread failed".into());
+            }
+            Ok(())
+        }
+        fn kill(&mut self, p: &u32) -> Result<(), String> {
+            assert_eq!(*p, 4242);
+            self.calls.push("kill");
+            if self.kill_fails {
+                Err("TerminateProcess failed".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_is_created_suspended_assigned_then_resumed_in_that_order() {
+        let mut r = Recorder::default();
+        assert_eq!(start_in_job(&mut r).unwrap(), 4242);
+        assert_eq!(r.calls, vec!["create_suspended", "assign_to_job", "resume"]);
+    }
+
+    #[test]
+    fn a_failed_create_starts_nothing_and_kills_nothing() {
+        let mut r = Recorder::failing("create_suspended");
+        let e = start_in_job(&mut r).unwrap_err();
+        assert_eq!(e.step, LaunchStep::Create);
+        assert_eq!(r.calls, vec!["create_suspended"]);
+        assert!(e.to_string().contains("CreateProcessW refused"), "{e}");
+    }
+
+    #[test]
+    fn a_failed_assignment_kills_the_process_and_it_never_runs() {
+        let mut r = Recorder::failing("assign_to_job");
+        let e = start_in_job(&mut r).unwrap_err();
+        assert_eq!(e.step, LaunchStep::AssignToJob);
+        assert_eq!(r.calls, vec!["create_suspended", "assign_to_job", "kill"]);
+        let text = e.to_string();
+        assert!(text.contains("access denied"), "{text}");
+        assert!(text.contains("killed"), "{text}");
+        assert!(text.contains("did not run"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_resume_kills_the_process() {
+        let mut r = Recorder::failing("resume");
+        let e = start_in_job(&mut r).unwrap_err();
+        assert_eq!(e.step, LaunchStep::Resume);
+        assert_eq!(
+            r.calls,
+            vec!["create_suspended", "assign_to_job", "resume", "kill"]
+        );
+    }
+
+    #[test]
+    fn a_kill_that_fails_is_reported_not_hidden() {
+        let mut r = Recorder::failing("assign_to_job");
+        r.kill_fails = true;
+        let e = start_in_job(&mut r).unwrap_err();
+        let text = e.to_string();
+        assert!(text.contains("TerminateProcess failed"), "{text}");
+        assert!(text.contains("suspended"), "{text}");
+        assert!(e.kill_error.is_some());
     }
 }
