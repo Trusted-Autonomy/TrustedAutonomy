@@ -225,12 +225,12 @@ impl TeamSessionState {
         Self::state_dir(project_root, id).join("state.json")
     }
 
-    /// Path to this session's business-metric budget ledger (v0.17.5.2) —
-    /// the same file `.ta_human_verify`'s `budget.ledger_path` param should
-    /// point at, so a role's budgeted actions accumulate into the session's
-    /// own running total.
+    /// Path to this session's business-metric budget ledger (v0.17.5.2). Only
+    /// the gateway writes spend into it, at the path it computes itself from
+    /// the session that owns the calling goal (see
+    /// `ta_policy::business_budget::team_session_ledger_path`).
     pub fn budget_ledger_path(project_root: &Path, id: &str) -> PathBuf {
-        Self::state_dir(project_root, id).join("budget-ledger.jsonl")
+        ta_policy::business_budget::team_session_ledger_path(project_root, id)
     }
 
     /// Loads `state.json` for `id`, or `Ok(None)` if the session doesn't exist.
@@ -463,17 +463,26 @@ pub fn render_session_context(project_root: &Path, state: &TeamSessionState, rol
             out.push_str(&format!(", soft escalation threshold {soft:.1}%"));
         }
         out.push_str(".\n\n");
-        out.push_str(&format!(
-            "When performing a budgeted action, call `ta_human_verify` with a `budget` \
-             param: `{{\"metric\": \"{metric}\", \"total\": {total}, \
-             \"per_action_max_pct\": {cap:?}, \"soft_threshold_pct\": {soft:?}}}`, the \
-             action's amount, and `ledger_path: \".ta/team-sessions/{id}/budget-ledger.jsonl\"`.\n\n",
-            metric = budget.metric,
-            total = budget.total,
-            cap = budget.per_action_max_pct,
-            soft = budget.soft_threshold_pct,
-            id = state.id,
-        ));
+        out.push_str(
+            "The gateway enforces this budget itself, from this session's workflow: it \
+             knows the limits and keeps the ledger, so do NOT pass the limits, a total or a \
+             ledger path (a call that sends them is refused). When performing a budgeted \
+             action, call `ta_external_action` (or `ta_human_verify`) with `budget: \
+             {\"action_amount\": <the action's amount>, \"action_label\": \"<short \
+             description>\"}`, the amount in ",
+        );
+        out.push_str(&format!("{} units.", budget.metric));
+        out.push_str(
+            " A budgeted call without an amount is refused; use `action_amount: 0` for a \
+             `ta_human_verify` question that spends nothing.",
+        );
+        if let Some(field) = &budget.amount_field {
+            out.push_str(&format!(
+                " For `ta_external_action` the gateway reads the amount from the payload at \
+                 `{field}`; your `action_amount` must equal it or the call is refused."
+            ));
+        }
+        out.push_str("\n\n");
     }
 
     if state.findings.is_empty() {
@@ -1551,6 +1560,7 @@ mod tests {
             per_action_max_pct: Some(10.0),
             soft_threshold_pct: Some(80.0),
             objective: Some("generate income > 2x within 6 months after fees".to_string()),
+            amount_field: Some("/notional_usd".to_string()),
         });
         let state = TeamSessionState::new("sess-1".to_string(), config, sample_stages());
 
@@ -1561,7 +1571,53 @@ mod tests {
         assert!(rendered.contains("Budget (usd)"), "got: {rendered}");
         assert!(rendered.contains("250.00 / 1000.00"), "got: {rendered}");
         assert!(rendered.contains("25.0%"), "got: {rendered}");
-        assert!(rendered.contains("budget-ledger.jsonl"), "got: {rendered}");
+    }
+
+    #[test]
+    fn render_context_does_not_ask_the_agent_to_pass_the_budget_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = sample_config();
+        config.budget = Some(BudgetGuardrails {
+            metric: "usd".to_string(),
+            total: 1000.0,
+            per_action_max_pct: Some(10.0),
+            soft_threshold_pct: Some(80.0),
+            objective: None,
+            amount_field: Some("/notional_usd".to_string()),
+        });
+        let state = TeamSessionState::new("sess-1".to_string(), config, sample_stages());
+
+        let rendered = render_session_context(dir.path(), &state, "analyst");
+        // The gateway takes the guardrails and the ledger from the operator's
+        // own state; the role is told only what it still has to declare.
+        assert!(!rendered.contains("ledger_path"), "got: {rendered}");
+        assert!(!rendered.contains("budget-ledger.jsonl"), "got: {rendered}");
+        assert!(!rendered.contains("\"total\""), "got: {rendered}");
+        assert!(!rendered.contains("guardrails"), "got: {rendered}");
+        assert!(rendered.contains("action_amount"), "got: {rendered}");
+        assert!(
+            rendered.contains("/notional_usd"),
+            "the payload amount field is named so the role can fill it in: {rendered}"
+        );
+    }
+
+    #[test]
+    fn render_context_without_an_amount_field_says_the_amount_is_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = sample_config();
+        config.budget = Some(BudgetGuardrails {
+            metric: "usd".to_string(),
+            total: 1000.0,
+            per_action_max_pct: None,
+            soft_threshold_pct: None,
+            objective: None,
+            amount_field: None,
+        });
+        let state = TeamSessionState::new("sess-1".to_string(), config, sample_stages());
+
+        let rendered = render_session_context(dir.path(), &state, "analyst");
+        assert!(rendered.contains("action_amount"), "got: {rendered}");
+        assert!(!rendered.contains("payload at"), "got: {rendered}");
     }
 
     #[test]
