@@ -72,6 +72,7 @@ pub mod sandbox_windows;
 pub mod seatbelt;
 pub mod seatbelt_log;
 pub mod verify_sandbox;
+mod verify_procs;
 #[cfg(target_os = "windows")]
 pub mod windows_pipe;
 pub mod windows_policy;

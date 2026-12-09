@@ -216,10 +216,19 @@ pub struct AutoApproveConditions {
     #[serde(default = "default_verify_prefetch")]
     pub verify_prefetch: bool,
 
-    /// Let the sandboxed verification commands reach the network (default: false).
-    /// Needed when the test or lint command downloads dependencies.
-    #[serde(default)]
-    pub verify_allow_network: bool,
+    /// Hosts the sandboxed verification commands may reach (default: empty, which
+    /// means no network at all). Needed when the test or lint command downloads
+    /// dependencies or calls an API.
+    ///
+    /// Verification uses the same per-goal egress proxy and entry grammar as an
+    /// agent launch's `allow_network`: `host`, `*.suffix` (subdomains only; list the
+    /// apex separately) or either with `:port` (default 443), plus exact IP
+    /// literals. The proxy tunnels HTTPS (`CONNECT`) to listed hosts only and
+    /// writes every attempt, allowed or refused, to an audit log. A bare `*` is
+    /// refused when the policy is read: an open network is not available to
+    /// verification. A per-agent override can only narrow the list.
+    #[serde(default, deserialize_with = "deserialize_verify_hosts")]
+    pub verify_allow_hosts: Vec<String>,
 
     /// Run the verification commands WITHOUT the OS sandbox, as the daemon user with
     /// its full environment (default: false). With the default, a host that cannot
@@ -250,6 +259,193 @@ fn default_verify_prefetch() -> bool {
     true
 }
 
+/// One `verify_allow_hosts` entry, parsed with the egress proxy's grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifyHost {
+    /// Lower-case host or suffix (without the leading `*.`).
+    host: String,
+    /// `*.suffix`: subdomains of `host`, not `host` itself.
+    wildcard: bool,
+    port: u16,
+}
+
+impl VerifyHost {
+    /// True when every host this entry allows is also allowed by `outer`.
+    fn within(&self, outer: &VerifyHost) -> bool {
+        if self.port != outer.port {
+            return false;
+        }
+        let under =
+            |h: &str| h.len() > outer.host.len() && h.ends_with(&format!(".{}", outer.host));
+        match (outer.wildcard, self.wildcard) {
+            (false, false) => self.host == outer.host,
+            (false, true) => false,
+            (true, false) => under(&self.host),
+            (true, true) => self.host == outer.host || under(&self.host),
+        }
+    }
+}
+
+/// Same split as the egress proxy's allowlist: `host`, `host:port`, `[v6]`,
+/// `[v6]:port`, bare IPv6 (no port).
+fn split_verify_host_port(s: &str) -> Result<(String, Option<u16>), String> {
+    let port = |p: &str| match p.parse::<u16>() {
+        Ok(0) | Err(_) => Err(format!("{p:?} is not a valid port (1-65535)")),
+        Ok(n) => Ok(n),
+    };
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| "unterminated `[` in an IPv6 literal".to_string())?;
+        return match tail.strip_prefix(':') {
+            Some(p) => Ok((host.to_string(), Some(port(p)?))),
+            None if tail.is_empty() => Ok((host.to_string(), None)),
+            None => Err("unexpected text after `]`".to_string()),
+        };
+    }
+    if s.matches(':').count() > 1 {
+        return Ok((s.to_string(), None));
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) => Ok((h.to_string(), Some(port(p)?))),
+        None => Ok((s.to_string(), None)),
+    }
+}
+
+fn parse_verify_host(raw: &str) -> Result<VerifyHost, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(
+            "nothing to allow; remove it or name a host such as `registry.npmjs.org`".to_string(),
+        );
+    }
+    if raw.contains("://")
+        || raw.contains('/')
+        || raw.contains('@')
+        || raw.contains(char::is_whitespace)
+    {
+        return Err(
+            "give a host name (optionally with `:port`), not a URL, path or address with \
+             credentials; for example `registry.npmjs.org` or `api.example.com:8443`"
+                .to_string(),
+        );
+    }
+    let (host_part, port) = split_verify_host_port(raw)?;
+    let host = host_part
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("no host before the port".to_string());
+    }
+    if host == "*" {
+        return Err(
+            "`*` is not allowed: an open network is not available to verification. List the \
+             hosts the command needs (`registry.npmjs.org`, `*.crates.io`); research and test \
+             commands then reach exactly those and every other host is refused"
+                .to_string(),
+        );
+    }
+    let (wildcard, name) = match host.strip_prefix("*.") {
+        Some(rest) => {
+            if rest.is_empty() || rest.contains('*') {
+                return Err("`*` is only allowed as a leading `*.` label".to_string());
+            }
+            if !rest.contains('.') {
+                return Err(format!(
+                    "`*.{rest}` would allow every host under a top-level name; name a registered \
+                     domain such as `*.example.{rest}`"
+                ));
+            }
+            (true, rest.to_string())
+        }
+        None => {
+            if host.contains('*') {
+                return Err(
+                    "`*` is only allowed as a leading `*.` label (for example `*.github.com`)"
+                        .to_string(),
+                );
+            }
+            (false, host)
+        }
+    };
+    let literal = name.parse::<std::net::IpAddr>().is_ok();
+    if !literal
+        && !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "{name:?} is not a valid host name (letters, digits, `-`, `_` and `.` only)"
+        ));
+    }
+    Ok(VerifyHost {
+        host: name,
+        wildcard,
+        port: port.unwrap_or(443),
+    })
+}
+
+/// Check one `verify_allow_hosts` entry and return it trimmed. The error says what
+/// is wrong with the entry and what to write instead.
+pub fn validate_verify_host(raw: &str) -> Result<String, String> {
+    parse_verify_host(raw).map(|_| raw.trim().to_string())
+}
+
+fn deserialize_verify_hosts<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(d)?;
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<VerifyHost> = Vec::new();
+    for entry in raw {
+        let parsed = parse_verify_host(&entry).map_err(|why| {
+            serde::de::Error::custom(format!(
+                "verify_allow_hosts entry {entry:?} is invalid: {why}"
+            ))
+        })?;
+        if !seen.contains(&parsed) {
+            seen.push(parsed);
+            out.push(entry.trim().to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// The hosts allowed by BOTH lists, for a per-agent override: an override can
+/// narrow the project's list, never widen it. An entry survives when the other list
+/// covers it (a name under the project's `*.suffix`, the project's exact host when
+/// the override names a wildcard over it). An override that leaves the list out is
+/// empty, so it has no network.
+pub fn narrow_verify_hosts(base: &[String], overlay: &[String]) -> Vec<String> {
+    let parse = |l: &[String]| -> Vec<(String, VerifyHost)> {
+        l.iter()
+            .filter_map(|e| parse_verify_host(e).ok().map(|p| (e.trim().to_string(), p)))
+            .collect()
+    };
+    let (base, overlay) = (parse(base), parse(overlay));
+    let mut out: Vec<(String, VerifyHost)> = Vec::new();
+    let mut keep = |entry: &(String, VerifyHost)| {
+        if !out.iter().any(|(_, p)| *p == entry.1) {
+            out.push(entry.clone());
+        }
+    };
+    for o in &overlay {
+        if base.iter().any(|b| o.1.within(&b.1)) {
+            keep(o);
+        }
+    }
+    for b in &base {
+        if overlay.iter().any(|o| b.1.within(&o.1)) {
+            keep(b);
+        }
+    }
+    out.into_iter().map(|(e, _)| e).collect()
+}
+
 impl Default for AutoApproveConditions {
     fn default() -> Self {
         Self {
@@ -265,7 +461,7 @@ impl Default for AutoApproveConditions {
             verify_idle_timeout_secs: default_verify_idle_timeout(),
             verify_max_secs: default_verify_max_secs(),
             verify_prefetch: default_verify_prefetch(),
-            verify_allow_network: false,
+            verify_allow_hosts: Vec::new(),
             verify_unsandboxed: false,
         }
     }
@@ -610,5 +806,134 @@ agents:
         let drafts = codex.auto_approve.as_ref().unwrap();
         assert!(drafts.enabled);
         assert_eq!(drafts.conditions.max_files, Some(3));
+    }
+    // ── verify_allow_hosts ──────────────────────────────────────────────────
+
+    #[test]
+    fn verify_allow_hosts_defaults_to_no_network() {
+        assert!(AutoApproveConditions::default()
+            .verify_allow_hosts
+            .is_empty());
+        let parsed: AutoApproveConditions =
+            serde_yaml::from_str("require_tests_pass: true\n").unwrap();
+        assert!(parsed.verify_allow_hosts.is_empty());
+    }
+
+    #[test]
+    fn verify_allow_hosts_accepts_the_egress_entry_grammar() {
+        let parsed: AutoApproveConditions = serde_yaml::from_str(
+            "verify_allow_hosts:\n  - registry.npmjs.org\n  - \"*.crates.io\"\n  \
+             - example.com:8443\n  - 10.1.2.3:8080\n  - \"[2001:db8::1]:9000\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.verify_allow_hosts,
+            vec![
+                "registry.npmjs.org",
+                "*.crates.io",
+                "example.com:8443",
+                "10.1.2.3:8080",
+                "[2001:db8::1]:9000"
+            ]
+        );
+    }
+
+    #[test]
+    fn verify_allow_hosts_rejects_a_bare_wildcard_with_an_actionable_message() {
+        let err = serde_yaml::from_str::<AutoApproveConditions>("verify_allow_hosts: [\"*\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("verify_allow_hosts"), "{err}");
+        assert!(err.contains("not allowed"), "{err}");
+        assert!(err.contains("List the hosts"), "{err}");
+    }
+
+    #[test]
+    fn verify_allow_hosts_rejects_malformed_and_overbroad_entries() {
+        for bad in [
+            "*",
+            "*:443",
+            "*.com",
+            "a.*.com",
+            "ex*mple.com",
+            "https://example.com",
+            "example.com/path",
+            "example.com:0",
+            "example.com:notaport",
+            "",
+            "   ",
+            "bad host.com",
+        ] {
+            assert!(
+                validate_verify_host(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        let msg = validate_verify_host("https://example.com").unwrap_err();
+        assert!(msg.contains("host name"), "{msg}");
+    }
+
+    #[test]
+    fn verify_allow_hosts_entries_are_trimmed_and_deduplicated() {
+        let parsed: AutoApproveConditions = serde_yaml::from_str(
+            "verify_allow_hosts: [\" Example.COM \", \"example.com\", \"*.Example.com\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.verify_allow_hosts,
+            vec!["Example.COM".to_string(), "*.Example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_old_boolean_is_gone() {
+        let err = serde_yaml::from_str::<AutoApproveConditions>("verify_allow_network: true\n");
+        // Unknown fields are ignored by serde here, but the value must not turn
+        // anything on: the only network switch is the host list.
+        assert!(err.unwrap().verify_allow_hosts.is_empty());
+    }
+
+    #[test]
+    fn narrowing_keeps_only_what_both_lists_allow() {
+        let n = |b: &[&str], o: &[&str]| {
+            let b: Vec<String> = b.iter().map(|s| s.to_string()).collect();
+            let o: Vec<String> = o.iter().map(|s| s.to_string()).collect();
+            narrow_verify_hosts(&b, &o)
+        };
+        // An override that leaves the list out (empty) has no network.
+        assert!(n(&["a.example.com"], &[]).is_empty());
+        // Cannot add a host the project does not allow.
+        assert!(n(&["a.example.com"], &["b.example.com"]).is_empty());
+        // Keeps a listed subset.
+        assert_eq!(
+            n(&["a.example.com", "b.example.com"], &["b.example.com"]),
+            vec!["b.example.com"]
+        );
+        // A narrower name under the project's wildcard is kept, as written.
+        assert_eq!(
+            n(&["*.example.com"], &["api.example.com"]),
+            vec!["api.example.com"]
+        );
+        // A wildcard in the override cannot widen a project's exact host:
+        // only the project's host survives.
+        assert_eq!(
+            n(&["api.example.com"], &["*.example.com"]),
+            vec!["api.example.com"]
+        );
+        // The apex is not covered by `*.suffix`.
+        assert!(n(&["*.example.com"], &["example.com"]).is_empty());
+        // Ports must agree (default 443).
+        assert!(n(&["example.com:8443"], &["example.com"]).is_empty());
+        assert_eq!(
+            n(&["example.com:8443"], &["example.com:8443"]),
+            vec!["example.com:8443"]
+        );
+        // Case does not matter.
+        assert_eq!(n(&["Example.com"], &["example.COM"]).len(), 1);
+        // Nested wildcard narrows a wider one.
+        assert_eq!(
+            n(&["*.example.com"], &["*.eu.example.com"]),
+            vec!["*.eu.example.com"]
+        );
     }
 }

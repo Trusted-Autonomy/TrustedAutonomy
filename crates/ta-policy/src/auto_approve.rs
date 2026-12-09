@@ -484,8 +484,12 @@ fn merge_conditions(
             overlay.lint_command.clone()
         },
         // Loosening switches: an agent block can narrow, never widen, what the
-        // verification sandbox allows, so both sides must opt in.
-        verify_allow_network: base.verify_allow_network && overlay.verify_allow_network,
+        // verification sandbox allows. Hosts: only what both lists allow (an
+        // override that omits the list has no network); unsandboxed: both opt in.
+        verify_allow_hosts: crate::document::narrow_verify_hosts(
+            &base.verify_allow_hosts,
+            &overlay.verify_allow_hosts,
+        ),
         verify_unsandboxed: base.verify_unsandboxed && overlay.verify_unsandboxed,
         // Intersection of allowed phases (more restrictive). An empty list means
         // "any phase", so two lists that share nothing must not collapse to empty:
@@ -904,19 +908,22 @@ mod tests {
     }
 
     #[test]
-    fn agent_override_cannot_enable_unsandboxed_or_network_verification() {
+    fn agent_override_cannot_enable_unsandboxed_or_widen_verification_hosts() {
         let mut doc = make_doc(true);
         doc.agents.insert(
             "loose-agent".to_string(),
             agent_override_with(AutoApproveConditions {
                 verify_unsandboxed: true,
-                verify_allow_network: true,
+                verify_allow_hosts: vec!["evil.example.com".to_string()],
                 ..Default::default()
             }),
         );
         let cfg = effective_draft_config(&doc, "loose-agent");
         assert!(!cfg.conditions.verify_unsandboxed);
-        assert!(!cfg.conditions.verify_allow_network);
+        assert!(
+            cfg.conditions.verify_allow_hosts.is_empty(),
+            "an override cannot add a host the project does not allow"
+        );
 
         // Both sides must opt in.
         doc.defaults
@@ -935,6 +942,45 @@ mod tests {
             effective_draft_config(&doc, "both")
                 .conditions
                 .verify_unsandboxed
+        );
+    }
+
+    #[test]
+    fn agent_override_narrows_verification_hosts_and_an_omitted_list_means_none() {
+        let mut doc = make_doc(true);
+        doc.defaults
+            .auto_approve
+            .drafts
+            .conditions
+            .verify_allow_hosts = vec!["registry.npmjs.org".to_string(), "*.crates.io".to_string()];
+        doc.agents.insert(
+            "narrow".to_string(),
+            agent_override_with(AutoApproveConditions {
+                verify_allow_hosts: vec!["static.crates.io".to_string()],
+                ..Default::default()
+            }),
+        );
+        doc.agents.insert(
+            "silent".to_string(),
+            agent_override_with(AutoApproveConditions::default()),
+        );
+        assert_eq!(
+            effective_draft_config(&doc, "narrow")
+                .conditions
+                .verify_allow_hosts,
+            vec!["static.crates.io".to_string()]
+        );
+        assert!(effective_draft_config(&doc, "silent")
+            .conditions
+            .verify_allow_hosts
+            .is_empty());
+        // No override at all: the project's list as written.
+        assert_eq!(
+            effective_draft_config(&doc, "unlisted-agent")
+                .conditions
+                .verify_allow_hosts
+                .len(),
+            2
         );
     }
 

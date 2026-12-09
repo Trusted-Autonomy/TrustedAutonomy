@@ -344,12 +344,7 @@ fn verify_world() -> VerifyWorld {
 /// Run `command` in the verification container; `None` when this host cannot
 /// create an AppContainer profile (skipped, or a failure under
 /// `TA_REQUIRE_SANDBOX_CONFORMANCE=1`).
-fn verify(
-    w: &VerifyWorld,
-    command: &str,
-    allow_network: bool,
-    idle: Duration,
-) -> Option<VerifyOutcome> {
+fn verify(w: &VerifyWorld, command: &str, idle: Duration) -> Option<VerifyOutcome> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     env.insert(
         "TA_VERIFY_CONF_CANARY".to_string(),
@@ -366,7 +361,7 @@ fn verify(
         state_dir: Some(&w.state),
         user_home: None,
         inherited_env: &env,
-        allow_network,
+        allow_hosts: &[],
         limits: VerifyLimits {
             idle_timeout: idle,
             max_duration: Duration::from_secs(120),
@@ -413,7 +408,7 @@ fn verify_writes_only_to_staging_and_scratch() {
     let w = verify_world();
     let inside = plain(&w.staging.join("inside.txt"));
     let cmd = format!(r#"echo ok> "{inside}" && echo ok> "%TEMP%\s.txt" && type "%TEMP%\s.txt""#);
-    let Some(out) = verify(&w, &cmd, false, secs(60)) else {
+    let Some(out) = verify(&w, &cmd, secs(60)) else {
         return;
     };
     assert!(
@@ -423,7 +418,7 @@ fn verify_writes_only_to_staging_and_scratch() {
     assert!(w.staging.join("inside.txt").exists());
 
     let escape = plain(&w.outside.join("escape.txt"));
-    let out = verify(&w, &format!(r#"echo bad> "{escape}""#), false, secs(60)).unwrap();
+    let out = verify(&w, &format!(r#"echo bad> "{escape}""#), secs(60)).unwrap();
     assert!(
         matches!(out, VerifyOutcome::Failed { .. }),
         "a write outside staging and scratch must fail: {out:?}"
@@ -434,7 +429,7 @@ fn verify_writes_only_to_staging_and_scratch() {
     );
 
     let in_project = plain(&w.project.join("real.txt"));
-    let out = verify(&w, &format!(r#"echo bad> "{in_project}""#), false, secs(60)).unwrap();
+    let out = verify(&w, &format!(r#"echo bad> "{in_project}""#), secs(60)).unwrap();
     assert!(matches!(out, VerifyOutcome::Failed { .. }), "{out:?}");
     assert!(
         !w.project.join("real.txt").exists(),
@@ -451,7 +446,7 @@ fn verify_cannot_read_the_project_state_or_other_directories() {
     // denial below means the ACL, not a broken probe.
     std::fs::write(w.staging.join("canary.txt"), "CANARY-READ-STAGING").unwrap();
     let staged = plain(&w.staging.join("canary.txt"));
-    let Some(out) = verify(&w, &format!(r#"type "{staged}""#), false, secs(60)) else {
+    let Some(out) = verify(&w, &format!(r#"type "{staged}""#), secs(60)) else {
         return;
     };
     assert!(
@@ -466,7 +461,7 @@ fn verify_cannot_read_the_project_state_or_other_directories() {
             w.project.join(".ta").join("policy.yaml"),
         ),
     ] {
-        let out = verify(&w, &format!(r#"type "{}""#, plain(&path)), false, secs(60)).unwrap();
+        let out = verify(&w, &format!(r#"type "{}""#, plain(&path)), secs(60)).unwrap();
         assert!(
             matches!(out, VerifyOutcome::Failed { .. }),
             "reading {what} must fail: {out:?}"
@@ -485,7 +480,7 @@ fn verify_network_is_denied_by_default() {
     let port = listener.local_addr().unwrap().port();
     // Control: PowerShell itself runs in the container, so exit 1 below is the
     // connection being refused, not PowerShell failing to start.
-    let Some(control) = verify(&w, &ps("exit 0"), false, secs(60)) else {
+    let Some(control) = verify(&w, &ps("exit 0"), secs(60)) else {
         return;
     };
     assert!(
@@ -496,10 +491,41 @@ fn verify_network_is_denied_by_default() {
         "try {{ $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', {port}); exit 0 }} \
          catch {{ exit 1 }}"
     ));
-    let out = verify(&w, &cmd, false, secs(60)).unwrap();
+    let out = verify(&w, &cmd, secs(60)).unwrap();
     assert!(
         matches!(out, VerifyOutcome::Failed { exit: Some(1), .. }),
-        "the verification container reached a host listener without verify_allow_network: {out:?}"
+        "the verification container reached a host listener with no verify_allow_hosts: {out:?}"
+    );
+}
+
+#[test]
+fn verify_declines_a_host_list_it_cannot_route_and_does_not_open_the_network() {
+    let w = verify_world();
+    let marker = w.outside.join("hosts-ran.txt");
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let cmd = format!(r#"echo ran> "{}""#, plain(&marker));
+    let hosts = vec!["registry.npmjs.org".to_string()];
+    let req = VerifyRequest {
+        command: &cmd,
+        staging: &w.staging,
+        project_root: &w.project,
+        state_dir: Some(&w.state),
+        user_home: None,
+        inherited_env: &env,
+        allow_hosts: &hosts,
+        limits: VerifyLimits::new(secs(10), secs(30)),
+        prefetch: false,
+        goal_id: "conformance-verify-hosts",
+    };
+    match run_sandboxed(&req, SandboxProvider::WindowsAppContainer) {
+        VerifyOutcome::NetworkUnavailable { reason } => {
+            assert!(reason.contains("egress proxy"), "{reason}")
+        }
+        other => panic!("a host list must be declined on Windows, not run: {other:?}"),
+    }
+    assert!(
+        !marker.exists(),
+        "the command ran despite the declined host list"
     );
 }
 
@@ -532,7 +558,7 @@ fn verify_idle_timeout_kills_a_child_the_command_started() {
         heartbeat_child(&heartbeat),
         ps("Start-Sleep -Seconds 120")
     );
-    let Some(out) = verify(&w, &cmd, false, secs(10)) else {
+    let Some(out) = verify(&w, &cmd, secs(10)) else {
         return;
     };
     assert!(matches!(out, VerifyOutcome::IdleTimeout { .. }), "{out:?}");
@@ -563,7 +589,7 @@ fn verify_completion_kills_a_child_the_command_left_running() {
             plain(&heartbeat)
         ))
     );
-    let Some(out) = verify(&w, &cmd, false, secs(60)) else {
+    let Some(out) = verify(&w, &cmd, secs(60)) else {
         return;
     };
     assert!(out.passed(), "{out:?}");
@@ -582,7 +608,7 @@ fn verify_completion_kills_a_child_the_command_left_running() {
 fn verify_environment_is_scrubbed_and_home_is_private() {
     let w = verify_world();
     let probe = r"echo [%MY_CONF_API_TOKEN%] [%TA_VERIFY_CONF_CANARY%] [%SystemRoot%] [%TEMP%] [%USERPROFILE%]";
-    let Some(out) = verify(&w, probe, false, secs(60)) else {
+    let Some(out) = verify(&w, probe, secs(60)) else {
         return;
     };
     assert!(out.passed(), "{out:?}");
@@ -606,14 +632,14 @@ fn verify_environment_is_scrubbed_and_home_is_private() {
 #[test]
 fn verify_exit_codes_and_multiline_commands() {
     let w = verify_world();
-    let Some(out) = verify(&w, "exit /b 3", false, secs(60)) else {
+    let Some(out) = verify(&w, "exit /b 3", secs(60)) else {
         return;
     };
     assert!(
         matches!(out, VerifyOutcome::Failed { exit: Some(3), .. }),
         "{out:?}"
     );
-    let out = verify(&w, "echo one\r\necho two", false, secs(60)).unwrap();
+    let out = verify(&w, "echo one\r\necho two", secs(60)).unwrap();
     match out {
         VerifyOutcome::SpawnFailed { reason } => {
             assert!(
@@ -634,7 +660,7 @@ fn verify_leaves_no_access_entries_and_no_ledger_records_behind() {
         ("failure", "exit /b 1".to_string(), false),
     ];
     for (what, cmd, passes) in runs {
-        let Some(out) = verify(&w, &cmd, false, secs(60)) else {
+        let Some(out) = verify(&w, &cmd, secs(60)) else {
             return;
         };
         assert_eq!(out.passed(), passes, "{what}: {out:?}");
@@ -672,7 +698,7 @@ fn verify_declines_without_running_when_the_container_cannot_be_set_up() {
         state_dir: Some(&w.state),
         user_home: None,
         inherited_env: &env,
-        allow_network: false,
+        allow_hosts: &[],
         limits: VerifyLimits::new(secs(10), secs(30)),
         prefetch: false,
         goal_id: "conformance-verify-missing",

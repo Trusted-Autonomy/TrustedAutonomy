@@ -658,10 +658,22 @@ fn approved_submit_settings(
     goal: &ta_goal::GoalRun,
 ) -> (bool, bool, Option<VerifyPlan>) {
     let root = &state.config.workspace_root;
-    let Some(doc) = std::fs::read_to_string(root.join(".ta/policy.yaml"))
-        .ok()
-        .and_then(|c| serde_yaml::from_str::<ta_policy::PolicyDocument>(&c).ok())
-    else {
+    let policy_path = root.join(".ta/policy.yaml");
+    let Some(doc) = std::fs::read_to_string(&policy_path).ok().and_then(|c| {
+        match serde_yaml::from_str::<ta_policy::PolicyDocument>(&c) {
+            Ok(doc) => Some(doc),
+            Err(e) => {
+                tracing::warn!(
+                    path = %policy_path.display(),
+                    error = %e,
+                    "the policy file could not be read, so this draft cannot be auto-approved \
+                     and goes to human review; fix the entry named in the error \
+                     (verify_allow_hosts entries must be host names, never `*`)"
+                );
+                None
+            }
+        }
+    }) else {
         return (false, false, None);
     };
     let cfg = auto_approve::effective_draft_config(&doc, &goal.agent_id).into_owned();
@@ -714,7 +726,7 @@ fn run_verification(
             state_dir: plan.state_dir.as_deref(),
             user_home: plan.user_home.as_deref(),
             inherited_env: &plan.env,
-            allow_network: c.verify_allow_network,
+            allow_hosts: &c.verify_allow_hosts,
             limits: ta_runtime::verify_sandbox::VerifyLimits::new(
                 std::time::Duration::from_secs(c.verify_idle_timeout_secs.max(1)),
                 std::time::Duration::from_secs(c.verify_max_secs.max(1)),

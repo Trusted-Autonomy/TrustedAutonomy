@@ -28,6 +28,32 @@
 //!   or test runs) into the scratch directory and points the sandboxed `CARGO_HOME`
 //!   at a scratch config that replaces crates.io with that vendor directory.
 //!
+//! # Processes the command leaves behind
+//!
+//! The command runs in its own process group, and a kill reaches that group. A
+//! command can still leave it (`setsid`, `setpgid`, job control, a double fork), so
+//! every run also keeps a descendant tracker ([`crate::verify_procs`]): it records
+//! pid + start time of each process that descends from the command or carries the
+//! run's marker (`TA_VERIFY_RUN`) in its environment. At the end of the run, whatever
+//! the ending (exit, idle limit, ceiling), the group and every tracked process is
+//! killed and a final sweep looks for stragglers. A command that exits 0 but left a
+//! process running, or one that could not be stopped, is
+//! [`VerifyOutcome::BackgroundProcesses`], never a pass. On Linux the namespace
+//! sandbox (`--unshare-pid`, `--die-with-parent`) ends every process of the command
+//! with its init, so the tracker is the second line there and the only one under the
+//! Landlock-only fallback and on macOS. On Windows the Job Object already ends the
+//! whole tree and needs no tracker.
+//!
+//! # Network
+//!
+//! No network by default. `allow_hosts` (policy `verify_allow_hosts`) opens exactly
+//! those hosts through the same per-goal CONNECT proxy and entry grammar as an
+//! agent launch ([`crate::egress_proxy`]): the sandbox can reach only the proxy's
+//! loopback port (a Unix socket relay under bubblewrap), the proxy tunnels listed
+//! hosts and refuses and logs everything else. A bare `*` is refused. Windows has
+//! no route from the verification container to the proxy yet, so a non-empty list
+//! there is [`VerifyOutcome::NetworkUnavailable`], never an open network.
+//!
 //! # Windows
 //!
 //! The provider is an AppContainer plus a Job Object, launched through the same
@@ -37,7 +63,7 @@
 //! Python and npm directories) and, by default, to what `ALL APPLICATION PACKAGES`
 //! may read (`Windows`, `Program Files`). It gets no grant on the user's
 //! credential stores, the TA state directory or the real project tree, and no
-//! network capability unless `allow_network`. The command line runs through
+//! network capability (`allow_hosts` is declined there). The command line runs through
 //! `cmd.exe /D /S /C "<command>"`, so `test_command` is a cmd.exe command: one
 //! line, steps joined with `&&`. The environment block is exactly the scrubbed
 //! environment (nothing is inherited from TA). Every ACL grant is revoked when the
@@ -55,12 +81,15 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::adapter::{SpawnRequest, StdinMode, StdoutMode};
 use crate::sandbox::{SandboxPolicy, SandboxProvider};
 use crate::sandbox_launch::{chat_read_confinement, scrub_env, EnvScrub, HOME_PROTECTED};
 use crate::sandbox_windows::{ContainedProcess, VerifyContainer};
+#[cfg(unix)]
+use crate::verify_procs::Tracker;
+use crate::verify_procs::{ProcDesc, Sweep};
 use crate::windows_policy::{
     cmd_exe_path, cmd_shell_command_line, plain_windows_path, plan_verify_container,
     VerifyContainerInput,
@@ -177,8 +206,10 @@ pub struct VerifyRequest<'a> {
     pub user_home: Option<&'a Path>,
     /// The caller's environment; filtered to an allowlist before use.
     pub inherited_env: &'a HashMap<String, String>,
-    /// Allow outbound network (default callers pass `false`).
-    pub allow_network: bool,
+    /// Hosts the command may reach through the egress proxy (policy
+    /// `verify_allow_hosts`; entry grammar of the agent's `allow_network`, no `*`).
+    /// Empty: no network.
+    pub allow_hosts: &'a [String],
     /// Idle and absolute limits (see [`VerifyLimits`]).
     pub limits: VerifyLimits,
     /// For a Rust project (`Cargo.toml` and `Cargo.lock` in staging) vendor the
@@ -242,6 +273,25 @@ pub enum VerifyOutcome {
         max_duration: Duration,
         output_tail: String,
     },
+    /// The command ended, but processes it started were still running (or could
+    /// not be stopped) when it did, whether they stayed in its process group or left
+    /// it with `setsid`/`setpgid`. Every one that could be found was killed. A command
+    /// that exits 0 and leaves a daemon behind never passes.
+    BackgroundProcesses {
+        /// How the command itself ended, in words.
+        ended: String,
+        /// Descendants still running when the command ended, as `name (pid N)`.
+        left_running: Vec<String>,
+        /// Tracked processes that were still alive after the kill rounds.
+        survived: Vec<String>,
+        /// More processes than TA tracks were started, so the sweep may be incomplete.
+        tracking_overflow: bool,
+        output_tail: String,
+    },
+    /// `verify_allow_hosts` could not be honoured (invalid entry, no proxy route on
+    /// this platform, proxy not started): the command was not run, and the network
+    /// was NOT opened instead.
+    NetworkUnavailable { reason: String },
     /// The dependency prefetch (Rust projects) failed, so the command was not run.
     PrefetchFailed { command: String, reason: String },
     /// The sandbox could not be established: the command was not run.
@@ -307,6 +357,49 @@ impl VerifyOutcome {
                  source replacement), or set `verify_prefetch: false` in the auto-approve \
                  conditions."
             ),
+            VerifyOutcome::BackgroundProcesses {
+                ended,
+                left_running,
+                survived,
+                tracking_overflow,
+                output_tail,
+            } => {
+                let mut why = format!("verification command '{command}' {ended}");
+                if !left_running.is_empty() {
+                    why.push_str(&format!(
+                        ", but left {} background process(es) running ({}); they were killed. \
+                         A verification command must not leave processes behind: stop the \
+                         servers or daemons it starts before it exits (for example with a \
+                         `trap ... EXIT` that kills them, or a tool's `--no-daemon` flag).",
+                        left_running.len(),
+                        left_running.join(", ")
+                    ));
+                } else {
+                    why.push('.');
+                }
+                if !survived.is_empty() {
+                    why.push_str(&format!(
+                        " {} process(es) could not be stopped and are still running: {}. \
+                         Stop them by hand (`kill -9 <pid>`); they can still write to the \
+                         staging directory.",
+                        survived.len(),
+                        survived.join(", ")
+                    ));
+                }
+                if *tracking_overflow {
+                    why.push_str(
+                        " The command started more processes than TA tracks, so cleanup may \
+                         be incomplete.",
+                    );
+                }
+                why.push_str(&tail(output_tail));
+                why
+            }
+            VerifyOutcome::NetworkUnavailable { reason } => format!(
+                "verification command '{command}' was not run: {reason} The network was not \
+                 opened instead; fix or empty `verify_allow_hosts` in the auto-approve \
+                 conditions."
+            ),
             VerifyOutcome::Unavailable { reason } => format!(
                 "verification command '{command}' was not run: {reason} Running agent-written \
                  code unconfined is refused by default; set `verify_unsandboxed: true` in the \
@@ -365,12 +458,214 @@ fn toolchain_dirs_in(
     out
 }
 
+/// How the sandboxed command reaches the egress proxy.
+#[derive(Debug, Clone)]
+pub(crate) struct EgressRoute {
+    /// The proxy's loopback port (also the port the in-sandbox relay serves).
+    pub port: u16,
+    /// Linux bubblewrap only: the host relay's Unix socket.
+    pub unix_socket: Option<PathBuf>,
+}
+
+/// Check each `verify_allow_hosts` entry with the policy's rules (no `*`, no
+/// over-broad wildcard) and the proxy's own parser. The message names the entry.
+pub(crate) fn parse_allow_hosts(
+    hosts: &[String],
+) -> Result<crate::egress_proxy::EgressAllowlist, String> {
+    for h in hosts {
+        ta_policy::document::validate_verify_host(h).map_err(|why| {
+            format!(
+                "`verify_allow_hosts` entry {h:?} is invalid: {why}. Fix it in .ta/policy.yaml \
+                 under defaults.auto_approve.drafts.conditions."
+            )
+        })?;
+    }
+    crate::egress_proxy::EgressAllowlist::parse(hosts)
+        .map_err(|e| format!("`verify_allow_hosts` is not a valid egress list: {e}"))
+}
+
+/// The per-run egress proxy of a verification command, and what it refused. Lives
+/// until the command has ended.
+pub(crate) struct VerifyEgress {
+    proxy: crate::egress_proxy::EgressProxy,
+    #[cfg(unix)]
+    relay: Option<crate::linux_relay::HostRelay>,
+    denied: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// Most distinct refused hosts remembered for the note on the outcome.
+const MAX_DENIED_NOTED: usize = 20;
+
+impl VerifyEgress {
+    /// `Ok(None)` when no hosts are listed (no network, no proxy). Otherwise starts
+    /// the proxy (and the relay under bubblewrap). Any failure is an `Err` the caller
+    /// turns into [`VerifyOutcome::NetworkUnavailable`].
+    pub(crate) fn start(
+        req: &VerifyRequest<'_>,
+        provider: SandboxProvider,
+    ) -> Result<Option<Self>, String> {
+        if req.allow_hosts.is_empty() {
+            return Ok(None);
+        }
+        let allowlist = parse_allow_hosts(req.allow_hosts)?;
+        let run = new_egress_run_id();
+        let audit_dir = match req.state_dir {
+            Some(d) => d.join("sandbox").join("egress"),
+            None => std::env::temp_dir().join("ta-egress"),
+        };
+        let goal = format!("verify-{}-{run}", req.goal_id);
+        let denied = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&denied);
+        let mut cfg = crate::egress_proxy::EgressProxyConfig::new(&goal, allowlist);
+        cfg.audit_path = Some(audit_dir.join(format!("{goal}.jsonl")));
+        cfg.on_deny = Some(std::sync::Arc::new(
+            move |r: &crate::egress_proxy::EgressRecord| {
+                let target = format!("{}:{}", r.host, r.port);
+                tracing::warn!(
+                    goal = %r.goal_id,
+                    target = %target,
+                    reason = %r.reason,
+                    "verification command: egress proxy refused a connection (add the host to \
+                     `verify_allow_hosts` if the command needs it)"
+                );
+                if let Ok(mut d) = sink.lock() {
+                    if d.len() < MAX_DENIED_NOTED && !d.contains(&target) {
+                        d.push(target);
+                    }
+                }
+            },
+        ));
+        let proxy = crate::egress_proxy::EgressProxy::start(cfg).map_err(|e| {
+            format!(
+                "the egress proxy for the verification command could not start: {e}. \
+                 Check that loopback networking is available."
+            )
+        })?;
+        #[cfg(unix)]
+        let relay = if provider == SandboxProvider::LinuxBwrap {
+            // Kept short: Unix socket paths are limited to about 100 bytes.
+            let dir = std::env::temp_dir().join(format!("ta-ev-{run}"));
+            Some(
+                crate::linux_relay::HostRelay::start(&dir, proxy.port()).map_err(|e| {
+                    format!("the egress relay for the verification command could not start: {e}")
+                })?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let _ = provider;
+        Ok(Some(Self {
+            proxy,
+            #[cfg(unix)]
+            relay,
+            denied,
+        }))
+    }
+
+    pub(crate) fn route(&self) -> EgressRoute {
+        EgressRoute {
+            port: self.proxy.port(),
+            #[cfg(unix)]
+            unix_socket: self.relay.as_ref().map(|r| r.socket_path().to_path_buf()),
+            #[cfg(not(unix))]
+            unix_socket: None,
+        }
+    }
+
+    /// `HTTPS_PROXY` and friends, pointing at this proxy.
+    pub(crate) fn env(&self) -> Vec<(String, String)> {
+        crate::egress_proxy::proxy_env(&self.proxy.url())
+    }
+
+    /// `host:port` of every distinct connection the proxy refused so far.
+    pub(crate) fn denied(&self) -> Vec<String> {
+        self.denied.lock().map(|d| d.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn audit_path(&self) -> Option<PathBuf> {
+        self.proxy.audit_path().map(Path::to_path_buf)
+    }
+
+    /// Add what the proxy refused to the outcome's output, so the review blocker
+    /// says which host to list.
+    pub(crate) fn annotate(&self, outcome: VerifyOutcome) -> VerifyOutcome {
+        let denied = self.denied();
+        if denied.is_empty() {
+            return outcome;
+        }
+        let audit = self
+            .audit_path()
+            .map(|p| format!(" (audit log: {})", p.display()))
+            .unwrap_or_default();
+        let note = format!(
+            "\n[TA egress proxy refused: {}{audit}. If the command needs these hosts, add \
+             them to `verify_allow_hosts`.]",
+            denied.join(", ")
+        );
+        match outcome {
+            VerifyOutcome::Passed { output_tail } => VerifyOutcome::Passed {
+                output_tail: output_tail + &note,
+            },
+            VerifyOutcome::Failed { exit, output_tail } => VerifyOutcome::Failed {
+                exit,
+                output_tail: output_tail + &note,
+            },
+            VerifyOutcome::IdleTimeout {
+                idle_timeout,
+                output_tail,
+            } => VerifyOutcome::IdleTimeout {
+                idle_timeout,
+                output_tail: output_tail + &note,
+            },
+            VerifyOutcome::MaxDurationReached {
+                max_duration,
+                output_tail,
+            } => VerifyOutcome::MaxDurationReached {
+                max_duration,
+                output_tail: output_tail + &note,
+            },
+            VerifyOutcome::BackgroundProcesses {
+                ended,
+                left_running,
+                survived,
+                tracking_overflow,
+                output_tail,
+            } => VerifyOutcome::BackgroundProcesses {
+                ended,
+                left_running,
+                survived,
+                tracking_overflow,
+                output_tail: output_tail + &note,
+            },
+            other => other,
+        }
+    }
+}
+
+/// Eight hex characters, unique per run (a Unix socket path must stay short).
+fn new_egress_run_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mixed = (nanos as u64)
+        ^ ((std::process::id() as u64) << 32)
+        ^ COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9);
+    format!("{:08x}", mixed as u32)
+}
+
 /// The confinement the command runs under. Separate from the spawn so tests can
-/// assert on the policy itself on any host.
+/// assert on the policy itself on any host. Without a `route` the command has no
+/// network at all; with one it can reach only the egress proxy (never `*`).
 pub(crate) fn build_policy(
     req: &VerifyRequest<'_>,
     provider: SandboxProvider,
     scratch_home: &Path,
+    route: Option<&EgressRoute>,
 ) -> SandboxPolicy {
     let deny = protected_paths(req);
     let toolchains: Vec<PathBuf> = toolchain_dirs(req).into_iter().map(|(_, p)| p).collect();
@@ -381,8 +676,10 @@ pub(crate) fn build_policy(
         provider,
         allow_read: toolchains,
         allow_write: Vec::new(),
-        allow_network: if req.allow_network {
-            vec!["*".to_string()]
+        // The host list is recorded for logs; the sandbox itself only ever opens
+        // the proxy port, so no entry here can widen what the profile allows.
+        allow_network: if route.is_some() {
+            req.allow_hosts.to_vec()
         } else {
             Vec::new()
         },
@@ -391,8 +688,8 @@ pub(crate) fn build_policy(
         goal_paths: vec![req.staging.to_path_buf(), scratch_home.to_path_buf()],
         goal_read_files: Vec::new(),
         unix_sockets: Vec::new(),
-        egress_proxy_port: None,
-        egress_unix_socket: None,
+        egress_proxy_port: route.map(|r| r.port),
+        egress_unix_socket: route.and_then(|r| r.unix_socket.clone()),
         windows: Default::default(),
         violation_tag: Some(crate::seatbelt::violation_tag(req.goal_id)),
         read_confine: crate::sandbox::ReadConfine { roots, allow },
@@ -469,6 +766,13 @@ pub(crate) fn build_env_for(
 /// Run `req.command` inside the sandbox of `provider`. Never runs it unconfined:
 /// a provider of `None`, or one that cannot be applied, yields `Unavailable`.
 pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> VerifyOutcome {
+    // A list that cannot be honoured stops the run before anything starts, and the
+    // network is never opened instead.
+    if !req.allow_hosts.is_empty() {
+        if let Err(reason) = parse_allow_hosts(req.allow_hosts) {
+            return VerifyOutcome::NetworkUnavailable { reason };
+        }
+    }
     match provider {
         SandboxProvider::None => {
             return VerifyOutcome::Unavailable {
@@ -505,6 +809,13 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
     }
 
     let mut env = build_env(req, &home);
+    let egress = match VerifyEgress::start(req, provider.clone()) {
+        Ok(e) => e,
+        Err(reason) => return VerifyOutcome::NetworkUnavailable { reason },
+    };
+    if let Some(e) = &egress {
+        env.extend(e.env());
+    }
     match prepare_rust_vendor(req, &scratch.dir, &home) {
         Ok(Some(setup)) => env.extend(setup.env),
         Ok(None) => {}
@@ -516,7 +827,8 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
         }
     }
 
-    let policy = build_policy(req, provider, &home);
+    let route = egress.as_ref().map(VerifyEgress::route);
+    let policy = build_policy(req, provider, &home, route.as_ref());
     let request = SpawnRequest {
         command: "/bin/sh".to_string(),
         args: vec!["-c".to_string(), req.command.to_string()],
@@ -537,7 +849,7 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
             reason: "the sandbox provider returned the command unwrapped.".to_string(),
         };
     }
-    run_process(
+    let outcome = run_process(
         req.command,
         Launch::Exec {
             program: &wrapped.command,
@@ -548,7 +860,11 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
         req.limits,
         &scratch.dir,
         &watch_dirs(req, &scratch.dir),
-    )
+    );
+    match &egress {
+        Some(e) => e.annotate(outcome),
+        None => outcome,
+    }
 }
 
 /// `fs::canonicalize` without the `\\?\` prefix Windows adds, so the path compares
@@ -560,12 +876,37 @@ fn plain_canonical(p: &Path) -> std::io::Result<PathBuf> {
     )))
 }
 
+/// `Some(NetworkUnavailable)` when `verify_allow_hosts` is non-empty on the Windows
+/// provider: the AppContainer has no network capability and no relay to the egress
+/// proxy, so the list cannot be honoured, and the network is not opened instead.
+/// Kept apart from the Windows-only code so it is testable on any host.
+fn windows_hosts_decline(req: &VerifyRequest<'_>) -> Option<VerifyOutcome> {
+    if req.allow_hosts.is_empty() {
+        return None;
+    }
+    Some(VerifyOutcome::NetworkUnavailable {
+        reason: format!(
+            "`verify_allow_hosts` lists {} host(s), but the Windows verification sandbox cannot \
+             route its network through the egress proxy yet (the agent's named-pipe relay is \
+             not available to verification), so the hosts cannot be enforced.",
+            req.allow_hosts.len()
+        ),
+    })
+}
+
 /// Windows: run `req.command` through `cmd.exe /D /S /C` inside an AppContainer
 /// (write access to staging and the scratch directory only, scrubbed environment,
-/// no network unless asked) under a Job Object. Every setup step that fails is
+/// no network) under a Job Object. Every setup step that fails is
 /// `Unavailable` and happens before the dependency prefetch and before the command
 /// could start; the command is never run unconfined.
+///
+/// A non-empty `verify_allow_hosts` is declined: the container has no route to the
+/// egress proxy from here (the agent's named-pipe relay lives in the CLI), and the
+/// answer is never an open network.
 fn run_sandboxed_windows(req: &VerifyRequest<'_>) -> VerifyOutcome {
+    if let Some(declined) = windows_hosts_decline(req) {
+        return declined;
+    }
     if !cfg!(windows) {
         return VerifyOutcome::Unavailable {
             reason: "the Windows AppContainer provider was requested on a host that is not \
@@ -641,7 +982,7 @@ fn run_sandboxed_windows(req: &VerifyRequest<'_>) -> VerifyOutcome {
             scratch_home: &home,
             protected: &protected,
             toolchain_homes: &toolchain_homes,
-            allow_network: req.allow_network,
+            allow_network: false,
         },
         &|k| {
             inherited
@@ -878,6 +1219,28 @@ enum Ended {
     Ceiling,
 }
 
+/// How a watched process ended, and what the cleanup sweep found afterwards.
+struct Watch {
+    ended: Ended,
+    sweep: Sweep,
+}
+
+/// A value no other run shares, carried in the command's environment so its
+/// descendants can be recognised after they leave its process group.
+#[cfg(unix)]
+fn new_run_marker() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 /// Upper bound on the entries one activity sample visits, so sampling a huge
 /// `target/` stays cheap. Changes beyond the bound are not seen; output bytes and
 /// the entries within the bound still are.
@@ -929,6 +1292,7 @@ fn spawn_std(
     w: &Watched<'_>,
     out: std::fs::File,
     err: std::fs::File,
+    marker: &str,
 ) -> Result<Spawned<'static>, String> {
     let mut cmd = match &w.launch {
         Launch::Exec { program, args } => {
@@ -955,6 +1319,10 @@ fn spawn_std(
         .stderr(Stdio::from(err))
         .env_clear()
         .envs(w.env);
+    #[cfg(unix)]
+    cmd.env(crate::verify_procs::MARKER_VAR, marker);
+    #[cfg(not(unix))]
+    let _ = marker;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -995,7 +1363,11 @@ fn spawn_std(
 /// `limits.idle_timeout` or runs past `limits.max_duration`. Progress is output
 /// bytes or a change in the watched directories. Logs a status line every
 /// `limits.status_interval`. `Err` carries a spawn or wait failure.
-fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
+fn run_watched(w: &Watched<'_>) -> Result<Watch, String> {
+    #[cfg(unix)]
+    let marker = new_run_marker();
+    #[cfg(not(unix))]
+    let marker = String::new();
     let out = std::fs::File::create(w.stdout)
         .map_err(|e| format!("could not create {}: {e}", w.stdout.display()))?;
     let mut spawned = match &w.launch {
@@ -1028,8 +1400,15 @@ fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
                     .try_clone()
                     .map_err(|e| format!("could not duplicate the output file: {e}"))?,
             };
-            spawn_std(w, out, err)?
+            spawn_std(w, out, err, &marker)?
         }
+    };
+    // Every process the command starts is remembered (pid + start time), also after
+    // it leaves the command's process group, so the end of the run can reach it.
+    #[cfg(unix)]
+    let mut tracker = match &spawned {
+        Spawned::Std { child, .. } => Some(Tracker::new(child.id(), &marker, w.cwd)),
+        Spawned::Contained(_) => None,
     };
     let l = w.limits;
     let output_len = || file_len(w.stdout) + w.stderr.map(file_len).unwrap_or(0);
@@ -1051,6 +1430,10 @@ fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
             }
         }
         let now = Instant::now();
+        #[cfg(unix)]
+        if let Some(t) = tracker.as_mut() {
+            t.tick(now);
+        }
         let len = output_len();
         if len != last_len {
             last_len = len;
@@ -1084,12 +1467,29 @@ fn run_watched(w: &Watched<'_>) -> Result<Ended, String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    // Whatever the command left running dies with it.
-    spawned.kill_tree();
+    // Whatever the command left running dies with it: the process group, every
+    // tracked descendant (also those that called setsid/setpgid), and a final sweep
+    // for stragglers. On Windows the Job Object ends the whole tree.
+    #[cfg(unix)]
+    let sweep = match (&mut spawned, tracker.as_mut()) {
+        (Spawned::Std { child, .. }, Some(t)) => {
+            let group = child.id();
+            t.finish(&mut || kill_group(group))
+        }
+        _ => {
+            spawned.kill_tree();
+            Sweep::default()
+        }
+    };
+    #[cfg(not(unix))]
+    let sweep = {
+        spawned.kill_tree();
+        Sweep::default()
+    };
     if !matches!(ended, Ended::Exited(_)) {
         spawned.reap();
     }
-    Ok(ended)
+    Ok(Watch { ended, sweep })
 }
 
 fn run_process(
@@ -1102,7 +1502,7 @@ fn run_process(
     watch: &[PathBuf],
 ) -> VerifyOutcome {
     let log_path = scratch.join("output.log");
-    let ended = run_watched(&Watched {
+    let watched = run_watched(&Watched {
         label,
         launch,
         env,
@@ -1113,18 +1513,59 @@ fn run_process(
         limits,
     });
     let output_tail = read_tail(&log_path);
+    let Watch { ended, sweep } = match watched {
+        Err(reason) => return VerifyOutcome::SpawnFailed { reason },
+        Ok(w) => w,
+    };
+    if !sweep.left_running.is_empty() || !sweep.survivors.is_empty() {
+        tracing::warn!(
+            command = label,
+            left_running = sweep.left_running.len(),
+            survivors = sweep.survivors.len(),
+            "verification command left processes behind; they were killed"
+        );
+    }
+    let passed_exit = matches!(&ended, Ended::Exited(s) if s.success());
+    // A command that exits 0 must not leave processes behind; any process that could
+    // not be stopped, or a run too busy to track completely, is reported whatever
+    // the exit status.
+    let leftovers = (passed_exit && (!sweep.left_running.is_empty() || sweep.overflow))
+        || !sweep.survivors.is_empty();
+    if leftovers {
+        let ended = match &ended {
+            Ended::Exited(s) => match s.code() {
+                Some(code) => format!("exited with status {code}"),
+                None => "was ended by a signal".to_string(),
+            },
+            Ended::Idle => format!(
+                "made no progress for {}s and was stopped",
+                limits.idle_timeout.as_secs()
+            ),
+            Ended::Ceiling => format!(
+                "was still running after {}s and was stopped",
+                limits.max_duration.as_secs()
+            ),
+        };
+        let names = |l: &[ProcDesc]| l.iter().map(|p| p.to_string()).collect();
+        return VerifyOutcome::BackgroundProcesses {
+            ended,
+            left_running: names(&sweep.left_running),
+            survived: names(&sweep.survivors),
+            tracking_overflow: sweep.overflow,
+            output_tail,
+        };
+    }
     match ended {
-        Err(reason) => VerifyOutcome::SpawnFailed { reason },
-        Ok(Ended::Exited(s)) if s.success() => VerifyOutcome::Passed { output_tail },
-        Ok(Ended::Exited(s)) => VerifyOutcome::Failed {
+        Ended::Exited(s) if s.success() => VerifyOutcome::Passed { output_tail },
+        Ended::Exited(s) => VerifyOutcome::Failed {
             exit: s.code(),
             output_tail,
         },
-        Ok(Ended::Idle) => VerifyOutcome::IdleTimeout {
+        Ended::Idle => VerifyOutcome::IdleTimeout {
             idle_timeout: limits.idle_timeout,
             output_tail,
         },
-        Ok(Ended::Ceiling) => VerifyOutcome::MaxDurationReached {
+        Ended::Ceiling => VerifyOutcome::MaxDurationReached {
             max_duration: limits.max_duration,
             output_tail,
         },
@@ -1280,7 +1721,7 @@ fn prepare_rust_vendor(
         }
     }
     let started = Instant::now();
-    let ended = run_watched(&Watched {
+    let Watch { ended, sweep } = run_watched(&Watched {
         label: &command,
         launch: Launch::Exec {
             program: &cargo.to_string_lossy(),
@@ -1324,6 +1765,19 @@ fn prepare_rust_vendor(
                 req.limits.max_duration.as_secs()
             )))
         }
+    }
+    if !sweep.is_clean() {
+        let list: Vec<String> = sweep
+            .left_running
+            .iter()
+            .chain(&sweep.survivors)
+            .map(|p| p.to_string())
+            .collect();
+        return Err(fail(format!(
+            "finished but left processes running ({}); they were killed. Run `{command}` by \
+             hand to see what it starts.{detail}",
+            list.join(", ")
+        )));
     }
     let snippet = std::fs::read_to_string(&out_path).map_err(|e| {
         fail(format!(
@@ -1449,7 +1903,7 @@ mod tests {
             state_dir: None,
             user_home: Some(&w.home),
             inherited_env: &w.env,
-            allow_network: false,
+            allow_hosts: &[],
             limits,
             prefetch: false,
             goal_id: "g1",
@@ -1575,6 +2029,187 @@ mod tests {
         );
     }
 
+    // ── escaped background processes ───────────────────────────────────────
+
+    /// `perl` is how the tests leave the process group and session: there is no
+    /// `setsid(1)` on macOS, and perl is on every host these tests run on.
+    #[cfg(unix)]
+    fn perl_path() -> Option<&'static str> {
+        ["/usr/bin/perl", "/usr/local/bin/perl", "/bin/perl"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+    }
+
+    /// A shell snippet that starts `sleep 30` in a NEW SESSION (so the process-group
+    /// kill cannot reach it), writes its pid to `pidfile`, and returns at once.
+    #[cfg(unix)]
+    fn setsid_daemon(pidfile: &Path) -> Option<String> {
+        perl_path().map(|perl| {
+            format!(
+                "{perl} -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sh -c \
+                 'sleep 30 & echo $! > {}'",
+                pidfile.display()
+            )
+        })
+    }
+
+    /// The pid the escapee wrote; waits briefly for the file.
+    #[cfg(unix)]
+    fn escapee_pid(pidfile: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(pidfile)
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the escapee never wrote {}",
+                pidfile.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_dead(pid: i32, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process_is_running(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!process_is_running(pid), "{what}: process {pid} survived");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setsid_escapee_is_killed_when_the_command_times_out() {
+        let w = world();
+        let pidfile = w.outside.join("escapee.pid");
+        let Some(daemon) = setsid_daemon(&pidfile) else {
+            eprintln!("SKIP: no perl on this host");
+            return;
+        };
+        let cmd = format!("{daemon}; sleep 30");
+        let out = run_unsandboxed(&request(&w, &cmd, 1));
+        assert!(matches!(out, VerifyOutcome::IdleTimeout { .. }), "{out:?}");
+        assert_dead(escapee_pid(&pidfile), "after the idle timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setsid_escapee_is_killed_after_the_ceiling() {
+        let w = world();
+        let pidfile = w.outside.join("escapee.pid");
+        let Some(daemon) = setsid_daemon(&pidfile) else {
+            eprintln!("SKIP: no perl on this host");
+            return;
+        };
+        let cmd = format!("{daemon}; while true; do echo spam; sleep 0.1; done");
+        let out = run_unsandboxed(&request_with(&w, &cmd, limits(5_000, 1_000)));
+        assert!(
+            matches!(out, VerifyOutcome::MaxDurationReached { .. }),
+            "{out:?}"
+        );
+        assert_dead(escapee_pid(&pidfile), "after the ceiling");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setsid_daemon_left_by_a_successful_command_is_killed_and_fails_the_verdict() {
+        let w = world();
+        let pidfile = w.outside.join("escapee.pid");
+        let Some(daemon) = setsid_daemon(&pidfile) else {
+            eprintln!("SKIP: no perl on this host");
+            return;
+        };
+        let cmd = format!("{daemon}; exit 0");
+        let out = run_unsandboxed(&request(&w, &cmd, 20));
+        assert!(
+            !out.passed(),
+            "a command that exits 0 but leaves a daemon must not pass: {out:?}"
+        );
+        assert!(
+            matches!(out, VerifyOutcome::BackgroundProcesses { .. }),
+            "{out:?}"
+        );
+        assert_dead(escapee_pid(&pidfile), "after a normal exit");
+        let why = out.failure_reason(&cmd);
+        assert!(why.contains("left 1 background process"), "{why}");
+        assert!(why.contains("sleep"), "the process is named: {why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setpgid_escapee_from_job_control_does_not_survive_either_ending() {
+        let w = world();
+        let pidfile = w.outside.join("jobcontrol.pid");
+        // `set -m` puts each background job in its own process group.
+        let timeout_cmd = format!(
+            "set -m; sleep 30 & echo $! > {}; sleep 30",
+            pidfile.display()
+        );
+        let out = run_unsandboxed(&request(&w, &timeout_cmd, 1));
+        assert!(matches!(out, VerifyOutcome::IdleTimeout { .. }), "{out:?}");
+        assert_dead(escapee_pid(&pidfile), "setpgid job after the timeout");
+
+        let pidfile = w.outside.join("jobcontrol2.pid");
+        let ok_cmd = format!("set -m; sleep 30 & echo $! > {}; exit 0", pidfile.display());
+        let out = run_unsandboxed(&request(&w, &ok_cmd, 20));
+        assert!(!out.passed(), "{out:?}");
+        assert_dead(escapee_pid(&pidfile), "setpgid job after a normal exit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escapee_that_scrubbed_its_environment_is_found_by_ancestry() {
+        let w = world();
+        let pidfile = w.outside.join("scrubbed.pid");
+        let Some(perl) = perl_path() else {
+            eprintln!("SKIP: no perl on this host");
+            return;
+        };
+        // `env -i` drops the run marker, and setsid leaves the process group: only
+        // the parent chain (the command is still running) identifies it.
+        let cmd = format!(
+            "env -i {perl} -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sleep 30 & \
+             echo $! > {}; sleep 30",
+            pidfile.display()
+        );
+        let out = run_unsandboxed(&request(&w, &cmd, 1));
+        assert!(matches!(out, VerifyOutcome::IdleTimeout { .. }), "{out:?}");
+        assert_dead(escapee_pid(&pidfile), "scrubbed-environment escapee");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_command_reports_no_background_processes() {
+        let w = world();
+        let out = run_unsandboxed(&request(&w, "sleep 0.2 & wait; echo done", 20));
+        assert!(out.passed(), "{out:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandboxed_setsid_daemon_is_killed_and_fails_the_verdict() {
+        let w = world();
+        let provider = detect_provider();
+        if !run_sandboxed(&request(&w, "true", 20), provider.clone()).passed() {
+            eprintln!("SKIP: sandbox-exec cannot run here");
+            return;
+        }
+        let pidfile = w.staging.join("sandboxed-escapee.pid");
+        let Some(daemon) = setsid_daemon(&pidfile) else {
+            eprintln!("SKIP: no perl on this host");
+            return;
+        };
+        let cmd = format!("{daemon}; exit 0");
+        let out = run_sandboxed(&request(&w, &cmd, 20), provider);
+        assert!(!out.passed(), "{out:?}");
+        assert_dead(escapee_pid(&pidfile), "sandboxed, after a normal exit");
+    }
+
     #[test]
     fn output_tail_is_bounded_and_failure_carries_it() {
         let w = world();
@@ -1610,18 +2245,321 @@ mod tests {
         let w = world();
         let req = request(&w, "true", 5);
         let scratch = w.outside.join("scratch");
-        let p = build_policy(&req, SandboxProvider::MacosSandboxExec, &scratch);
+        let p = build_policy(&req, SandboxProvider::MacosSandboxExec, &scratch, None);
         assert!(p.allow_network.is_empty());
+        assert!(p.egress_proxy_port.is_none());
+        assert!(p.egress_unix_socket.is_none());
         assert!(p.allow_write.is_empty());
         assert!(p.deny_paths.contains(&w.project));
         assert!(p.deny_paths.contains(&w.home.join(".ssh")));
         assert!(p.deny_paths.contains(&w.home.join(".config/ta")));
         assert_eq!(p.goal_paths, vec![w.staging.clone(), scratch]);
+    }
 
-        let mut open = req.clone();
-        open.allow_network = true;
-        let p = build_policy(&open, SandboxProvider::MacosSandboxExec, &w.outside);
-        assert_eq!(p.allow_network, vec!["*".to_string()]);
+    fn hosts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn policy_with_a_route_reaches_only_the_proxy_and_never_opens_the_network() {
+        let w = world();
+        let list = hosts(&["registry.npmjs.org", "*.crates.io"]);
+        let mut req = request(&w, "true", 5);
+        req.allow_hosts = &list;
+        let route = EgressRoute {
+            port: 4321,
+            unix_socket: Some(w.outside.join("eg").join("egress.sock")),
+        };
+        let p = build_policy(&req, SandboxProvider::LinuxBwrap, &w.outside, Some(&route));
+        assert_eq!(p.allow_network, list);
+        assert!(!p.allow_network.iter().any(|h| h == "*"));
+        assert_eq!(p.egress_proxy_port, Some(4321));
+        assert_eq!(p.egress_unix_socket, route.unix_socket);
+        assert!(
+            !crate::linux_bwrap::network_open(&p),
+            "a host list must not be an open network"
+        );
+        // Hosts without a route (no proxy running) give no network at all.
+        let p = build_policy(&req, SandboxProvider::LinuxBwrap, &w.outside, None);
+        assert!(p.allow_network.is_empty());
+        assert!(p.egress_proxy_port.is_none());
+    }
+
+    #[test]
+    fn namespace_sandbox_ends_every_process_with_it_and_unshares_the_network() {
+        let w = world();
+        let list = hosts(&["registry.npmjs.org"]);
+        let mut req = request(&w, "true", 5);
+        req.allow_hosts = &list;
+        let route = EgressRoute {
+            port: 4321,
+            unix_socket: Some(w.outside.join("eg").join("egress.sock")),
+        };
+        let p = build_policy(&req, SandboxProvider::LinuxBwrap, &w.outside, Some(&route));
+        let wrapped = crate::linux_bwrap::wrap_bwrap(
+            SpawnRequest {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), "true".into()],
+                env: HashMap::new(),
+                working_dir: w.staging.clone(),
+                stdin_mode: StdinMode::Null,
+                stdout_mode: StdoutMode::Piped,
+                clear_env: true,
+            },
+            &p,
+            Path::new("/usr/bin/bwrap"),
+            &crate::linux_probe::HelperCommand {
+                program: PathBuf::from("/opt/ta/ta-sandbox-exec"),
+                prefix_args: Vec::new(),
+            },
+        );
+        for flag in ["--unshare-pid", "--die-with-parent", "--unshare-net"] {
+            assert!(
+                wrapped.args.iter().any(|a| a == flag),
+                "{flag} missing from {:?}",
+                wrapped.args
+            );
+        }
+    }
+
+    #[test]
+    fn bare_wildcard_is_refused_before_anything_runs() {
+        let w = world();
+        let marker = w.outside.join("ran");
+        let cmd = format!("touch {}", marker.display());
+        for bad in ["*", "*:443", "*.com", "https://example.com"] {
+            let list = hosts(&[bad]);
+            let mut req = request(&w, &cmd, 5);
+            req.allow_hosts = &list;
+            for provider in [
+                SandboxProvider::MacosSandboxExec,
+                SandboxProvider::LinuxBwrap,
+                SandboxProvider::LinuxLandlock,
+                SandboxProvider::WindowsAppContainer,
+            ] {
+                let out = run_sandboxed(&req, provider);
+                let VerifyOutcome::NetworkUnavailable { reason } = &out else {
+                    panic!("{bad:?} must be refused, got {out:?}");
+                };
+                assert!(reason.contains("verify_allow_hosts"), "{reason}");
+                assert!(reason.contains(bad), "{reason}");
+                assert!(!out.passed());
+            }
+        }
+        assert!(!marker.exists(), "the command ran with a refused host list");
+        let list = hosts(&["*"]);
+        let mut req = request(&w, &cmd, 5);
+        req.allow_hosts = &list;
+        let why = run_sandboxed(&req, SandboxProvider::MacosSandboxExec).failure_reason(&cmd);
+        assert!(why.contains("not allowed"), "{why}");
+        assert!(why.contains("List the hosts"), "{why}");
+        assert!(why.contains("network was not opened"), "{why}");
+    }
+
+    #[test]
+    fn windows_declines_a_host_list_it_cannot_route_through_the_proxy() {
+        let w = world();
+        let list = hosts(&["registry.npmjs.org"]);
+        let mut req = request(&w, "echo hi", 5);
+        req.allow_hosts = &list;
+        let out = run_sandboxed(&req, SandboxProvider::WindowsAppContainer);
+        let VerifyOutcome::NetworkUnavailable { reason } = &out else {
+            panic!("expected a decline, got {out:?}");
+        };
+        assert!(reason.contains("Windows"), "{reason}");
+        assert!(reason.contains("egress proxy"), "{reason}");
+        assert!(!out.passed());
+        // No list: not this decline (the host is not Windows, so it is the generic one).
+        req.allow_hosts = &[];
+        assert!(windows_hosts_decline(&req).is_none());
+    }
+
+    #[test]
+    fn policy_and_proxy_agree_on_the_entry_grammar() {
+        for ok in [
+            "registry.npmjs.org",
+            "*.crates.io",
+            "example.com:8443",
+            "10.1.2.3:8080",
+            "[2001:db8::1]:9000",
+        ] {
+            let list = hosts(&[ok]);
+            parse_allow_hosts(&list).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            assert!(
+                crate::egress_proxy::EgressAllowlist::parse(&list).is_ok(),
+                "the proxy must accept {ok}"
+            );
+        }
+        for bad in ["*", "*:443", ""] {
+            let list = hosts(&[bad]);
+            assert!(parse_allow_hosts(&list).is_err(), "{bad:?}");
+        }
+        assert!(crate::egress_proxy::EgressAllowlist::parse(&hosts(&["*"])).is_err());
+    }
+
+    #[test]
+    fn no_hosts_starts_no_proxy() {
+        let w = world();
+        let req = request(&w, "true", 5);
+        let started = VerifyEgress::start(&req, SandboxProvider::MacosSandboxExec).unwrap();
+        assert!(started.is_none());
+    }
+
+    #[cfg(unix)]
+    fn private_ipv4() -> Option<std::net::Ipv4Addr> {
+        // Connecting a UDP socket sends nothing; it only picks the outgoing address.
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        s.connect("192.0.2.1:9").ok()?;
+        match s.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip),
+            _ => None,
+        }
+    }
+
+    /// A tiny HTTP server on `ip` (a non-loopback address: the proxy never tunnels
+    /// to loopback). Runs until the test process exits.
+    #[cfg(unix)]
+    fn serve_on(ip: std::net::Ipv4Addr) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ =
+                    s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\nallowed-host-ok");
+            }
+        });
+        port
+    }
+
+    /// `CONNECT authority` through the proxy; returns the status line and, when
+    /// the tunnel opened, what the far end answered to a GET.
+    #[cfg(unix)]
+    fn connect_via(proxy_port: u16, authority: &str) -> (String, String) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+        )
+        .unwrap();
+        let mut reader = BufReader::new(s.try_clone().unwrap());
+        let mut status = String::new();
+        reader.read_line(&mut status).unwrap();
+        let status = status.trim().to_string();
+        if !status.contains(" 200") {
+            return (status, String::new());
+        }
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                break;
+            }
+        }
+        write!(s, "GET / HTTP/1.0\r\n\r\n").unwrap();
+        let mut body = String::new();
+        let _ = reader.read_to_string(&mut body);
+        (status, body)
+    }
+
+    #[cfg(unix)]
+    fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(v) = f() {
+                return Some(v);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_tunnels_a_listed_host_and_refuses_and_logs_everything_else() {
+        let Some(ip) = private_ipv4() else {
+            eprintln!("SKIP: no private (RFC 1918) address on this host to serve from");
+            return;
+        };
+        let port = serve_on(ip);
+        let w = world();
+        let state = w.outside.join("state");
+        let list = hosts(&[&format!("{ip}:{port}")]);
+        let mut req = request(&w, "true", 5);
+        req.allow_hosts = &list;
+        req.state_dir = Some(&state);
+        let egress = VerifyEgress::start(&req, SandboxProvider::MacosSandboxExec)
+            .unwrap()
+            .expect("a non-empty list starts the proxy");
+        let proxy_port = egress.route().port;
+        assert!(egress
+            .env()
+            .iter()
+            .any(|(k, v)| k == "HTTPS_PROXY" && v.ends_with(&proxy_port.to_string())));
+
+        // Listed: tunnelled.
+        let (status, body) = connect_via(proxy_port, &format!("{ip}:{port}"));
+        assert!(status.contains(" 200"), "{status}");
+        assert!(body.contains("allowed-host-ok"), "{body}");
+
+        // Not listed: refused (name, same host on another port).
+        for target in [
+            "unlisted.test:443".to_string(),
+            format!("{ip}:{}", port.wrapping_add(1).max(1024)),
+        ] {
+            let (status, _) = connect_via(proxy_port, &target);
+            assert!(status.contains(" 403"), "{target}: {status}");
+            let seen = wait_for(|| egress.denied().contains(&target).then_some(()));
+            assert!(
+                seen.is_some(),
+                "{target} not recorded: {:?}",
+                egress.denied()
+            );
+        }
+
+        // The refusal is in the audit log, under the TA state directory.
+        let audit = egress.audit_path().expect("audit path");
+        assert!(audit.starts_with(&state), "{}", audit.display());
+        let text = wait_for(|| {
+            std::fs::read_to_string(&audit)
+                .ok()
+                .filter(|t| t.contains("unlisted.test"))
+        })
+        .expect("the refused host is in the audit log");
+        assert!(text.contains("\"allowed\":false"), "{text}");
+        assert!(text.contains(&ip.to_string()), "{text}");
+
+        // The note a reviewer sees names the refused host and the setting to change.
+        let out = egress.annotate(VerifyOutcome::Passed {
+            output_tail: "ok".into(),
+        });
+        let VerifyOutcome::Passed { output_tail } = out else {
+            panic!("annotate must keep the outcome kind");
+        };
+        assert!(output_tail.contains("unlisted.test:443"), "{output_tail}");
+        assert!(output_tail.contains("verify_allow_hosts"), "{output_tail}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_loopback_does_not_open_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let w = world();
+        let list = hosts(&[&format!("127.0.0.1:{port}")]);
+        let mut req = request(&w, "true", 5);
+        req.allow_hosts = &list;
+        let egress = VerifyEgress::start(&req, SandboxProvider::MacosSandboxExec)
+            .unwrap()
+            .unwrap();
+        let (status, _) = connect_via(egress.route().port, &format!("127.0.0.1:{port}"));
+        assert!(status.contains(" 403"), "{status}");
     }
 
     #[test]
@@ -2021,6 +2959,71 @@ mod tests {
         assert!(
             matches!(out, VerifyOutcome::Failed { .. }),
             "loopback must be unreachable from the sandbox: {out:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_reaches_a_listed_host_only_through_the_proxy() {
+        let w = world();
+        let provider = detect_provider();
+        if !run_sandboxed(&request(&w, "true", 20), provider.clone()).passed() {
+            eprintln!("SKIP: sandbox-exec cannot run here");
+            return;
+        }
+        let Some(ip) = private_ipv4() else {
+            eprintln!("SKIP: no private (RFC 1918) address on this host to serve from");
+            return;
+        };
+        if !Path::new("/usr/bin/curl").is_file() {
+            eprintln!("SKIP: /usr/bin/curl is missing");
+            return;
+        }
+        let port = serve_on(ip);
+        let direct = format!("/usr/bin/curl -sS --max-time 5 --noproxy '*' http://{ip}:{port}/");
+        let via_proxy =
+            format!("/usr/bin/curl -sS --max-time 10 --proxytunnel http://{ip}:{port}/");
+        let refused = "/usr/bin/curl -sS --max-time 10 --proxytunnel https://unlisted.test/; \
+                       echo curl_exit=$?";
+
+        // 1. No hosts: no network at all, direct or otherwise.
+        let out = run_sandboxed(&request(&w, &direct, 20), provider.clone());
+        assert!(
+            matches!(out, VerifyOutcome::Failed { .. }),
+            "no hosts must mean no network: {out:?}"
+        );
+
+        // 2. A listed host is still unreachable by a direct connection: only the
+        //    proxy port is open to the sandbox.
+        let list = hosts(&[&format!("{ip}:{port}")]);
+        let mut req = request(&w, &direct, 20);
+        req.allow_hosts = &list;
+        let out = run_sandboxed(&req, provider.clone());
+        assert!(
+            matches!(out, VerifyOutcome::Failed { .. }),
+            "a listed host must not be reachable around the proxy: {out:?}"
+        );
+
+        // 3. Through the proxy the listed host answers.
+        let mut req = request(&w, &via_proxy, 20);
+        req.allow_hosts = &list;
+        let out = run_sandboxed(&req, provider.clone());
+        let VerifyOutcome::Passed { output_tail } = &out else {
+            panic!("the listed host must be reachable through the proxy: {out:?}");
+        };
+        assert!(output_tail.contains("allowed-host-ok"), "{output_tail}");
+
+        // 4. An unlisted host is refused, and the outcome says which.
+        let mut req = request(&w, refused, 20);
+        req.allow_hosts = &list;
+        let out = run_sandboxed(&req, provider);
+        let VerifyOutcome::Passed { output_tail } = &out else {
+            panic!("the shell line ends in `echo`, it must pass: {out:?}");
+        };
+        assert!(!output_tail.contains("curl_exit=0"), "{output_tail}");
+        assert!(
+            output_tail.contains("TA egress proxy refused: unlisted.test:443"),
+            "{output_tail}"
         );
     }
 
