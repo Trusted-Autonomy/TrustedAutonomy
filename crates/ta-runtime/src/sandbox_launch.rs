@@ -1416,6 +1416,35 @@ pub fn scrub_env(
     explicit: &HashMap<String, String>,
     scrub: &EnvScrub<'_>,
 ) -> ScrubbedEnv {
+    scrub_env_for(inherited, explicit, scrub, cfg!(windows))
+}
+
+/// [`scrub_env`] for a given platform. `windows`: variable names are case-insensitive
+/// there (`std::env::vars()` yields `Path`), so both maps first get the canonical
+/// spelling of the names the launch knows ([`crate::verify_sandbox::normalize_windows_env`],
+/// the same rewrite the verification sandbox applies); without it `PATH` and
+/// `SystemRoot` would be dropped and the agent would start with neither.
+pub(crate) fn scrub_env_for(
+    inherited: &HashMap<String, String>,
+    explicit: &HashMap<String, String>,
+    scrub: &EnvScrub<'_>,
+    windows: bool,
+) -> ScrubbedEnv {
+    if windows {
+        return scrub_env_exact(
+            &crate::verify_sandbox::normalize_windows_env(inherited),
+            &crate::verify_sandbox::normalize_windows_env(explicit),
+            scrub,
+        );
+    }
+    scrub_env_exact(inherited, explicit, scrub)
+}
+
+fn scrub_env_exact(
+    inherited: &HashMap<String, String>,
+    explicit: &HashMap<String, String>,
+    scrub: &EnvScrub<'_>,
+) -> ScrubbedEnv {
     let ci = filesystem_is_case_insensitive();
     let mut env: HashMap<String, String> = HashMap::new();
     let mut removed: BTreeSet<String> = BTreeSet::new();
@@ -2101,6 +2130,35 @@ mod tests {
         assert_eq!(out.env["TA_CREDENTIAL_ENDPOINT"], "/tmp/ta-1/mcp.sock");
         assert_eq!(out.env["TA_MCP_CONNECTION_TOKEN"], "tok");
         assert_eq!(out.env["CLAUDE_CONFIG_DIR"], "/h/.claude");
+    }
+
+    #[test]
+    fn windows_names_are_matched_case_insensitively_so_path_survives_the_scrub() {
+        // std::env::vars() on Windows yields `Path` and `SYSTEMROOT`-style spellings.
+        let inherited: HashMap<String, String> = [
+            ("Path", "C:\\Windows\\System32"),
+            ("SYSTEMROOT", "C:\\Windows"),
+            ("Comspec", "C:\\Windows\\System32\\cmd.exe"),
+            ("GITHUB_PAT", "not-for-the-agent"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let home = PathBuf::from("C:\\h");
+        let out = scrub_env_for(&inherited, &HashMap::new(), &scrub_ctx(&[], &home), true);
+        assert_eq!(out.env["PATH"], "C:\\Windows\\System32");
+        assert_eq!(out.env["SystemRoot"], "C:\\Windows");
+        assert_eq!(out.env["COMSPEC"], "C:\\Windows\\System32\\cmd.exe");
+        assert!(
+            !out.env.contains_key("Path") && !out.env.contains_key("SYSTEMROOT"),
+            "names are rewritten to one spelling, not duplicated: {:?}",
+            out.env.keys().collect::<Vec<_>>()
+        );
+        assert!(!out.env.contains_key("GITHUB_PAT"));
+
+        // Elsewhere names are case-sensitive: `Path` is not `PATH` and is dropped.
+        let unix = scrub_env_for(&inherited, &HashMap::new(), &scrub_ctx(&[], &home), false);
+        assert!(!unix.env.contains_key("PATH") && !unix.env.contains_key("Path"));
     }
 
     #[test]
