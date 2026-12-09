@@ -19350,6 +19350,8 @@ budget:
   soft_threshold_pct: 80.0    # soft limit: crossing 80% forces every subsequent
                                # action to escalate, regardless of confidence
   objective: "generate income > 2x within 6 months after fees"
+  amount_field: /notional_usd # optional: JSON pointer to the cost in a ta_external_action
+                               # payload; makes the payload value authoritative
 roles:
   trader:
     agent: claude-code
@@ -19373,34 +19375,76 @@ pattern already used for the resolved stage order.
   the same "proximity-to-limit downgrades autonomy" pattern used elsewhere for
   low-confidence workload routing.
 
-**Spending against the budget** — a role performs a budgeted action by calling
-`ta_human_verify` with a `budget` parameter:
+**Where the budget comes from** — the budget is operator state; an agent cannot supply,
+change or relocate it. The gateway resolves it on every `ta_human_verify` and
+`ta_external_action` call:
+
+1. It identifies the calling goal from the goal's own staging directory (or the
+   `TA_GOAL_ID` TA set for the agent process), never from a parameter the agent passes.
+2. It reads that goal's record in the real project (`.ta/goals/`, never the staging
+   copy) for the team session the goal was started under (`ta run --team-session-id`,
+   which the daemon passes to every role it spawns).
+3. It reads the session's resolved `budget` from `.ta/team-sessions/<id>/state.json`
+   and computes the ledger itself: `.ta/team-sessions/<id>/budget-ledger.jsonl`.
+
+If the session declares a budget, enforcement is mandatory. The call is refused when
+the amount is missing, not a number or negative, and also when the budget cannot be
+resolved (for example the session's `state.json` is missing or unreadable, or the
+goal cannot be identified while a session with a budget is running); the error says
+what was looked up and what to check. If no budget is declared, the call behaves as it
+did before and the response carries `"budget": "not_configured"`. Responses for a
+budgeted call carry `"budget": {"status": "enforced", "session", "metric",
+"amount", "amount_source", ...}`. `ta_external_action` responses that never reached
+the budget (dry-run, blocked, captured for review before the auto path) say
+`"budget": "not_consulted"`.
+
+**Spending against the budget** — the role declares only what the action costs:
 
 ```json
 {
   "question": "Buy 10 shares of AAPL at $180?",
   "budget": {
-    "guardrails": {
-      "metric": "usd",
-      "total": 1000.0,
-      "per_action_max_pct": 10.0,
-      "soft_threshold_pct": 80.0
-    },
     "action_amount": 80.0,
-    "ledger_path": ".ta/team-sessions/trading-desk/budget-ledger.jsonl",
     "action_label": "buy 10 AAPL @ 180"
   }
 }
 ```
 
-The session's rendered context (`context-<stage>.md`) already includes the
-guardrails and the exact `ledger_path` to use, so a role doesn't need to look them up
-separately.
+`guardrails`, `ledger_path` and `total` are not parameters any more; a call that
+includes them is rejected. The session's rendered context (`context-<stage>.md`) tells
+the role the limits and the running total so it can plan, but the gateway does not
+read anything back from the role.
+
+**Making the payload authoritative** — by default `action_amount` is the agent's own
+word: TA enforces the limits against whatever number the role declares. If the
+action's cost is a field of the `ta_external_action` payload, name it with a JSON
+pointer in the workflow's `budget:` section:
+
+```yaml
+budget:
+  metric: usd
+  total: 1000.0
+  amount_field: /notional_usd   # RFC 6901 pointer into the action payload
+```
+
+The gateway then charges the value found in the payload. The role may omit
+`action_amount`; if it declares one that differs from the payload, the call is refused.
+A payload with no number at that pointer is refused. `ta_human_verify` has no payload,
+so its declared amount is always used.
+
+**What an agent can still influence.** With `amount_field` unset, the amount charged
+is the agent's declaration, so an agent that understates it spends more of the real
+metric than TA records. With `amount_field` set, that is closed only as far as the
+payload is what the downstream adapter acts on (TA does not check that the plugin's
+real effect matches the payload). The `action_label` is untrusted text (cleaned and
+capped at 200 characters) that appears in the ledger. Budgets for `ta_external_action`
+apply to `auto`-policy actions; other outcomes are not charged. The budget files live
+in the real project's `.ta/`, outside the staging copy the agent works in; an agent
+whose sandbox lets it write there directly is outside what this check can stop.
 
 **The ledger** — budgeted actions are recorded in
 `.ta/team-sessions/<name>/budget-ledger.jsonl`, an append-only JSONL log (amount,
 running total, timestamp) in the same format as `.ta/human-verify-audit.jsonl`.
-`ta_external_action` accepts the same `budget` parameter for `auto`-policy actions.
 
 A budgeted action reserves its amount before it runs. TA locks the ledger, re-reads it,
 checks the hard and soft limits against what it just read and appends a `reserve` line,
