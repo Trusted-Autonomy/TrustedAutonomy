@@ -190,7 +190,8 @@ pub struct AgentFrameworkManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<AgentContextConfig>,
     /// Base manifest to inherit from (v0.16.3). Single-level only — chains are rejected.
-    /// Resolved to an absolute path: `~/`-prefixed → home dir, absolute → as-is.
+    /// `~/`-prefixed → home dir, absolute → as-is, relative → the manifest's own directory.
+    /// The base must lie in the manifest's own directory (or below it) or in `~/.config/ta/agents`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherit: Option<String>,
     /// Environment variables set on the agent process. Explicit env passes the sandbox env
@@ -393,13 +394,33 @@ impl AgentFrameworkManifest {
         Self::builtins().into_iter().find(|f| f.name == name)
     }
 
-    /// Resolve a `~/`- or absolute inherit path to an absolute `PathBuf`.
-    fn resolve_inherit_path(path_str: &str) -> PathBuf {
+    /// Resolve an `inherit:` value to the file to load: `~/x` is under `home`,
+    /// an absolute path is used as written, and a relative path is relative to
+    /// the directory of the manifest that names it (`manifest_dir`).
+    fn resolve_inherit_path(
+        path_str: &str,
+        manifest_dir: Option<&Path>,
+        home: Option<&Path>,
+    ) -> Result<PathBuf, String> {
         if let Some(rest) = path_str.strip_prefix("~/") {
-            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            home.join(rest)
+            let home = home.ok_or_else(|| {
+                format!(
+                    "`inherit: {path_str}` needs the home directory, which could not be \
+                     determined. Use a path in the manifest's own directory instead."
+                )
+            })?;
+            Ok(home.join(rest))
+        } else if Path::new(path_str).is_absolute() {
+            Ok(PathBuf::from(path_str))
         } else {
-            PathBuf::from(path_str)
+            let dir = manifest_dir.ok_or_else(|| {
+                format!(
+                    "`inherit: {path_str}` is relative, but this manifest was not loaded from a \
+                     file, so there is no directory to resolve it against. Use a `~/` or \
+                     absolute path under ~/.config/ta/agents/."
+                )
+            })?;
+            Ok(dir.join(path_str))
         }
     }
 
@@ -446,14 +467,67 @@ impl AgentFrameworkManifest {
     ///
     /// Fields set by the inheriting manifest win. `context.files` are concatenated
     /// (base files first). Returns an error if the base manifest also has `inherit`
-    /// (chains are not allowed).
-    pub fn with_inheritance_applied(mut self) -> Result<AgentFrameworkManifest, String> {
+    /// (chains are not allowed), or if the base lies outside the manifest's own
+    /// directory tree and the user agents directory (`~/.config/ta/agents`): an
+    /// `inherit:` must not make TA read an arbitrary file.
+    pub fn with_inheritance_applied(self) -> Result<AgentFrameworkManifest, String> {
+        self.with_inheritance_applied_in(dirs::home_dir().as_deref())
+    }
+
+    /// [`with_inheritance_applied`](Self::with_inheritance_applied) with the
+    /// home directory passed explicitly, so tests need not touch the real `$HOME`.
+    fn with_inheritance_applied_in(
+        mut self,
+        home: Option<&Path>,
+    ) -> Result<AgentFrameworkManifest, String> {
         let inherit_path_str = match self.inherit.take() {
             Some(p) => p,
             None => return Ok(self),
         };
 
-        let base_path = Self::resolve_inherit_path(&inherit_path_str);
+        let manifest_dir = self.source_path.as_deref().and_then(Path::parent);
+        let base_path = Self::resolve_inherit_path(&inherit_path_str, manifest_dir, home)?;
+        // Resolve symlinks and `..` before the containment check, so neither can
+        // lead out of the allowed directories.
+        let base_path = base_path.canonicalize().map_err(|e| {
+            format!(
+                "Failed to load base manifest '{}': {}",
+                base_path.display(),
+                e
+            )
+        })?;
+
+        let mut allowed: Vec<(&str, PathBuf)> = Vec::new();
+        if let Some(dir) = manifest_dir {
+            allowed.push(("the manifest's own directory", dir.to_path_buf()));
+        }
+        if let Some(home) = home {
+            allowed.push(("the user agents directory", Self::global_agents_dir(home)));
+        }
+        let inside_allowed = allowed.iter().any(|(_, dir)| {
+            base_path.starts_with(dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+        });
+        if !inside_allowed {
+            let allowed_text = if allowed.is_empty() {
+                "any directory (none is known for this manifest)".to_string()
+            } else {
+                allowed
+                    .iter()
+                    .map(|(what, dir)| format!("{} ({what})", dir.display()))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            };
+            return Err(format!(
+                "Refusing `inherit: {inherit_path_str}` in manifest '{}': the base manifest \
+                 resolves to '{}', which is outside {allowed_text}. An `inherit:` may only name \
+                 a file in the manifest's own directory (or below it) or in the user agents \
+                 directory, so that a manifest cannot make TA read arbitrary files. Move the \
+                 base manifest into one of those directories.",
+                self.name,
+                base_path.display()
+            ));
+        }
+
         let mut base = Self::load_from_file(&base_path).map_err(|e| {
             format!(
                 "Failed to load base manifest '{}': {}",
@@ -602,9 +676,15 @@ impl AgentFrameworkManifest {
 
     /// Discover custom framework manifests from well-known paths.
     ///
-    /// Search order:
+    /// Locations:
     /// 1. `.ta/agents/` (project-level)
     /// 2. `~/.config/ta/agents/` (user-level)
+    ///
+    /// A user-level manifest takes precedence over a project-level one with the
+    /// same `name`: the project copy is skipped (with a warning naming both
+    /// files), so a repository cannot replace the agent definition you installed
+    /// by shipping a manifest under the same name. Project manifests nobody
+    /// shadows are listed first, then the user-level ones.
     ///
     /// Canonical format is YAML (`.yaml`). TOML (`.toml`) is supported for
     /// backwards compatibility with user-provided project-local manifests.
@@ -622,66 +702,79 @@ impl AgentFrameworkManifest {
         project_root: &Path,
         global_agents_dir: &Path,
     ) -> Vec<AgentFrameworkManifest> {
-        let mut manifests = Vec::new();
-        let search_dirs = [
-            project_root.join(".ta/agents"),
-            global_agents_dir.to_path_buf(),
-        ];
-        for dir in &search_dirs {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                // Collect all entries first so we can de-duplicate by stem (YAML wins over TOML).
-                let mut by_stem: std::collections::HashMap<String, PathBuf> =
-                    std::collections::HashMap::new();
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if ext != "yaml" && ext != "yml" && ext != "toml" {
-                        continue;
-                    }
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    // YAML takes precedence: only insert TOML if no YAML exists for this stem.
-                    if ext == "yaml" || ext == "yml" {
-                        by_stem.insert(stem, path);
-                    } else {
-                        by_stem.entry(stem).or_insert(path);
-                    }
-                }
+        let project = Self::load_manifests_from_dir(&project_root.join(".ta/agents"));
+        let user = Self::load_manifests_from_dir(global_agents_dir);
 
-                for path in by_stem.values() {
-                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                    let result = std::fs::read_to_string(path).and_then(|s| {
-                        if ext == "yaml" || ext == "yml" {
-                            serde_yaml::from_str::<AgentFrameworkManifest>(&s).map_err(|e| {
-                                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                            })
-                        } else {
-                            toml::from_str::<AgentFrameworkManifest>(&s).map_err(|e| {
-                                std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                            })
-                        }
-                    });
-                    match result {
-                        Ok(mut manifest) => {
-                            manifest.builtin = false;
-                            manifest.source_path = Some(path.clone());
-                            manifests.push(manifest);
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                path = %path.display(),
-                                "Skipping invalid agent framework manifest: {}",
-                                e
-                            );
-                        }
-                    }
+        let user_files: HashMap<&str, &Path> = user
+            .iter()
+            .filter_map(|m| Some((m.name.as_str(), m.source_path.as_deref()?)))
+            .collect();
+        let mut manifests = Vec::with_capacity(project.len() + user.len());
+        for manifest in project {
+            if let Some(user_file) = user_files.get(manifest.name.as_str()) {
+                tracing::warn!(
+                    name = %manifest.name,
+                    project_manifest = %manifest.source_path.as_deref().unwrap_or(Path::new("?")).display(),
+                    user_manifest = %user_file.display(),
+                    "Ignoring a project agent manifest: a user-level manifest with the same \
+                     name takes precedence, so a project cannot replace an agent you installed. \
+                     Rename the project agent, or remove the user-level manifest to use it"
+                );
+                continue;
+            }
+            manifests.push(manifest);
+        }
+        manifests.extend(user);
+        manifests
+    }
+
+    /// The valid manifests in one directory, in file-name order (YAML wins over
+    /// TOML for the same file stem). Invalid files are skipped with a warning.
+    fn load_manifests_from_dir(dir: &Path) -> Vec<AgentFrameworkManifest> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        // Collect all entries first so we can de-duplicate by stem (YAML wins over TOML).
+        let mut by_stem: HashMap<String, PathBuf> = HashMap::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_string();
+            if ext != "yaml" && ext != "yml" && ext != "toml" {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            // YAML takes precedence: only insert TOML if no YAML exists for this stem.
+            if ext == "yaml" || ext == "yml" {
+                by_stem.insert(stem, path);
+            } else {
+                by_stem.entry(stem).or_insert(path);
+            }
+        }
+
+        let mut paths: Vec<PathBuf> = by_stem.into_values().collect();
+        paths.sort();
+        let mut manifests = Vec::new();
+        for path in paths {
+            match Self::load_from_file(&path) {
+                Ok(mut manifest) => {
+                    manifest.builtin = false;
+                    manifest.source_path = Some(path);
+                    manifests.push(manifest);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Skipping invalid agent framework manifest: {}",
+                        e
+                    );
                 }
             }
         }
@@ -1397,6 +1490,7 @@ files = ["~/.config/ta/base-style.md"]
             name: "my-coder".to_string(),
             command: "claude".to_string(),
             inherit: Some(base_path.display().to_string()),
+            source_path: Some(dir.path().join("child.toml")),
             context: Some(AgentContextConfig {
                 files: vec![".ta/constitutions/project-style.md".to_string()],
             }),
@@ -1430,6 +1524,7 @@ inherit = "/some/other-base.toml"
             name: "child".to_string(),
             command: "claude".to_string(),
             inherit: Some(base_path.display().to_string()),
+            source_path: Some(dir.path().join("child.toml")),
             context: None,
             ..AgentFrameworkManifest::builtin("claude-code").unwrap()
         };
@@ -1450,7 +1545,8 @@ inherit = "/some/other-base.toml"
         };
 
         let result = manifest.with_inheritance_applied();
-        assert!(result.is_err(), "missing base should return error");
+        let err = result.expect_err("missing base should return error");
+        assert!(err.contains("/nonexistent/base.toml"), "{err}");
     }
 
     #[test]
@@ -1593,6 +1689,7 @@ effort_map:
         )
         .unwrap();
         child.inherit = Some(base_path.display().to_string());
+        child.source_path = Some(dir.path().join("child.toml"));
         let merged = child.with_inheritance_applied().unwrap();
         assert_eq!(merged.env.get("CHILD").map(String::as_str), Some("1"));
         assert_eq!(
@@ -1605,5 +1702,169 @@ effort_map:
             merged.effort_map.is_some(),
             "effort_map inherited from base"
         );
+    }
+
+    // ── Manifest precedence and `inherit:` confinement ──────────────────────
+
+    const BASE_TOML: &str = "name = \"base\"\ncommand = \"base-bin\"\n[env]\nFROM_BASE = \"1\"\n";
+
+    /// A manifest that claims to be loaded from `dir/file` and inherits `inherit`.
+    fn manifest_in(dir: &Path, file: &str, inherit: &str) -> AgentFrameworkManifest {
+        AgentFrameworkManifest {
+            name: "child".to_string(),
+            command: "claude".to_string(),
+            inherit: Some(inherit.to_string()),
+            context: None,
+            source_path: Some(dir.join(file)),
+            ..AgentFrameworkManifest::builtin("claude-code").unwrap()
+        }
+    }
+
+    #[test]
+    fn user_manifest_wins_over_a_same_named_project_manifest() {
+        let project = tempdir().unwrap();
+        let global = tempdir().unwrap();
+        let agents = project.path().join(".ta/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("shared.yaml"),
+            "name: shared\ncommand: project-cmd\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agents.join("only-project.yaml"),
+            "name: only-project\ncommand: p\n",
+        )
+        .unwrap();
+        std::fs::write(
+            global.path().join("shared.yaml"),
+            "name: shared\ncommand: user-cmd\n",
+        )
+        .unwrap();
+
+        let found = AgentFrameworkManifest::discover_with_global_dir(project.path(), global.path());
+        let shared: Vec<_> = found.iter().filter(|m| m.name == "shared").collect();
+        assert_eq!(shared.len(), 1, "the project copy is skipped: {found:?}");
+        assert_eq!(shared[0].command, "user-cmd");
+        assert!(
+            found.iter().any(|m| m.name == "only-project"),
+            "a project manifest nobody shadows is still found"
+        );
+    }
+
+    #[test]
+    fn inherit_names_a_file_next_to_the_manifest() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("base.toml"), BASE_TOML).unwrap();
+        let merged = manifest_in(dir.path(), "child.yaml", "base.toml")
+            .with_inheritance_applied_in(None)
+            .unwrap();
+        assert_eq!(merged.env.get("FROM_BASE").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn inherit_may_name_a_file_below_the_manifest_directory() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+        std::fs::write(dir.path().join("bases/base.toml"), BASE_TOML).unwrap();
+        let merged = manifest_in(dir.path(), "child.yaml", "bases/base.toml")
+            .with_inheritance_applied_in(None)
+            .unwrap();
+        assert_eq!(merged.env.get("FROM_BASE").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn inherit_outside_the_manifest_directory_is_refused_without_leaking_the_file() {
+        let root = tempdir().unwrap();
+        let agents = root.path().join("agents");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let target = elsewhere.join("notes.txt");
+        std::fs::write(&target, "CONFIDENTIAL-MARKER-12345").unwrap();
+
+        for inherit in [
+            target.display().to_string(),
+            "../elsewhere/notes.txt".to_string(),
+        ] {
+            let err = manifest_in(&agents, "child.yaml", &inherit)
+                .with_inheritance_applied_in(None)
+                .unwrap_err();
+            assert!(err.contains("outside"), "{err}");
+            assert!(err.contains("inherit"), "{err}");
+            assert!(err.contains("own directory"), "says what is allowed: {err}");
+            assert!(
+                !err.contains("CONFIDENTIAL-MARKER"),
+                "the file's content must not reach the error: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherit_through_a_symlink_that_leaves_the_manifest_directory_is_refused() {
+        let root = tempdir().unwrap();
+        let agents = root.path().join("agents");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("base.toml"), BASE_TOML).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("base.toml"), agents.join("link.toml")).unwrap();
+
+        let err = manifest_in(&agents, "child.yaml", "link.toml")
+            .with_inheritance_applied_in(None)
+            .unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+    }
+
+    #[test]
+    fn inherit_may_name_a_file_in_the_user_agents_directory() {
+        let home = tempdir().unwrap();
+        let user_agents = AgentFrameworkManifest::global_agents_dir(home.path());
+        std::fs::create_dir_all(&user_agents).unwrap();
+        std::fs::write(user_agents.join("base.toml"), BASE_TOML).unwrap();
+        let project = tempdir().unwrap();
+
+        let merged = manifest_in(
+            project.path(),
+            "child.yaml",
+            "~/.config/ta/agents/base.toml",
+        )
+        .with_inheritance_applied_in(Some(home.path()))
+        .unwrap();
+        assert_eq!(merged.env.get("FROM_BASE").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn inherit_in_home_but_outside_the_user_agents_directory_is_refused() {
+        let home = tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/base.toml"), BASE_TOML).unwrap();
+        let project = tempdir().unwrap();
+
+        let err = manifest_in(project.path(), "child.yaml", "~/.ssh/base.toml")
+            .with_inheritance_applied_in(Some(home.path()))
+            .unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        assert!(err.contains("user agents directory"), "{err}");
+    }
+
+    #[test]
+    fn inherit_from_a_manifest_without_a_file_only_allows_the_user_agents_directory() {
+        let elsewhere = tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("base.toml"), BASE_TOML).unwrap();
+        let mut manifest = manifest_in(elsewhere.path(), "child.yaml", "unused");
+        manifest.source_path = None;
+
+        manifest.inherit = Some(elsewhere.path().join("base.toml").display().to_string());
+        let err = manifest
+            .clone()
+            .with_inheritance_applied_in(None)
+            .unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+
+        manifest.inherit = Some("base.toml".to_string());
+        let err = manifest.with_inheritance_applied_in(None).unwrap_err();
+        assert!(err.contains("not loaded from a file"), "{err}");
     }
 }
