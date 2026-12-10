@@ -1,6 +1,6 @@
 # Review notes for the Trusted Autonomy risk register draft
 
-**Plain version.** `risk_register.yaml` in this folder is a draft list of 26 risks in Trusted
+**Plain version.** `risk_register.yaml` in this folder is a draft list of 27 risks in Trusted
 Autonomy (TA), made by a model and then checked claim by claim against the source by a second AI
 agent. It has not been confirmed by a maintainer. Nothing in it is evidence that TA is safe or
 unsafe, and it is not a compliance, certification or legal statement. It covers about 13 percent of
@@ -52,6 +52,17 @@ starts between two samples) applies on macOS and under Landlock alone.
 Rows `SEC-12` and `SEC-23` have their described defect closed in code but carry `partial` for
 that reason. Line numbers inside `reviewer_notes` were written against `81194e8` and are not
 updated; they are stale for every file changed since (use the function names).
+
+**Update 2026-12-10.** Verification gates (verify commands, required checks, smoke, serial-phase
+and wave gates, golden checks) now run in the OS sandbox and are refused when none is available
+(`SEC-07`); a malformed `workflow.toml` stops runs (`SEC-10`). A new row `SEC-24` records that text
+from outside the owner can act as an instruction on some TA and VT routes; it comes from a code
+read only, nothing was run. CI on `release/hardening`: Linux, macOS and ubuntu jobs pass; on the
+Windows runner the unit suite passes and 3 of 24 sandbox conformance tests failed (Credential
+Manager test control, toolchain execution inside the verification container, PowerShell cmdlet
+lookup), so the Windows verification container is not proven. Gates on the real tree after
+approval, release steps and `draft follow-up` are still outside the sandbox. A separate AI triage
+of about 2,000 drafted candidates is held privately and adds no public rows yet.
 
 **Nothing in this reconciliation is evidence that TA is safe.** A row marked `partial` still has
 the remaining exposure written in its `mitigations`; an `open` row has no change. The register

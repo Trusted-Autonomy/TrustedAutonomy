@@ -285,6 +285,7 @@
   status: partial
   mitigations:
   - 'commit 284def9f94: the lines-changed limit is now measured (measure_lines_changed in tools/draft.rs) instead of 0. Commits 49f8c69052, 6edd2ab562, bf0f4acf54: verification commands run in the OS sandbox with an idle timeout and outside the gateway lock, and a per-agent override keeps the project''s own test and lint commands. Commit 66782a6cc3: verification tracks the processes a command leaves behind (ancestry, a per-run marker, working directory), ends them and the group, and reports a command that exits 0 with a process left behind as failed; its network goes through the egress proxy and the verify_allow_hosts list (empty by default, a bare * is rejected, a per-agent override can only narrow it), and Windows declines a non-empty list. Not changed: the agent still authors the code those checks run, auto-apply still copies live staging files, assess_risk still reads paths only, and a constitution approve result still skips the baseline size and path checks. Residual by the code''s own account: an orphan that scrubs its environment, leaves the working directory and starts between two process samples is not found on macOS or under Landlock alone. Linux and Windows paths were not run.'
+  - 'commits d76d0f35e2 and f4fad03dbe: the verify commands, required checks, smoke stage, serial-phase and wave gates and golden checks run through the OS sandbox (macOS Seatbelt, Linux bwrap/Landlock/seccomp, Windows AppContainer) with no network and no credentials, and are refused and audited when no sandbox is available; the sandbox settings are read from the project''s own workflow file, never from the staging copy. The only way around it is the owner''s `[verify] unsandboxed = true`, which warns and is audited. Not changed: gates that run on the real project tree after approval or merge, release steps and `draft follow-up` are outside the sandbox. macOS and Linux (container) tests pass; Windows is partly proven by CI (see REVIEW.md).'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -404,6 +405,7 @@
   status: partial
   mitigations:
   - 'commits 445ce17ed5 (Posture::parse and Posture::resolve fail closed to strict), 231182241b (an unreadable connectors file withholds every credential), 405a5af7fa and f65e4ea8e4 (a deny glob that does not compile denies; disjoint allow lists deny), 38b4e83220 (review and block patterns). Not changed: policy structs still ignore unknown keys, and enabling auto-approval with only the on switch still approves any draft.'
+  - 'commit d76d0f35e2: a malformed `workflow.toml` stops `ta run`, `ta verify` and the draft build instead of falling back to defaults, and the old `verify_allow_network` key warns instead of being silently ignored. Not changed: `RequireApproval` is still treated as allowed in the shared policy helper (see SEC-20).'
   provenance: drafted by a model (rr draft), then each cited claim read against the source by a second AI agent
     on 2026-12-06; ratings proposed by that review; not confirmed by a maintainer and not a human audit
   reviewer_notes:
@@ -903,3 +905,26 @@
     and no search-path restriction. The risk is highest when ProjFS is absent, because the search then continues
     into the working directory and PATH. Exploiting it needs a planted DLL in a searched directory, such as the
     install directory or a project root that a draft apply wrote to.'
+- id: SEC-24
+  domain: SEC
+  title: Text from outside the owner can act as an instruction on some TA and VT routes
+  architecture: ta-goal, ta-mcp-gateway, ta-changeset, ta-virtual-team
+  implementation:
+  - crates/ta-goal/src/untrusted.rs
+  - crates/ta-goal/src/provenance.rs
+  description: Text that does not come from the owner's own keyboard (tasks, notes and wiki pages from a connected
+    service, chat messages, memory, handoffs between agents, files in a cloned project, agent-written summaries)
+    reaches a model or a privileged action on several routes. Some routes fence and sanitize it (intake, reviewer,
+    task intake, team findings). A code read of 28 routes found others that pass it on raw, act on it without a
+    local confirmation, show it raw on a human screen, or accept it from an unverified sender. TA and VT are meant
+    to hold when any such text is hostile; today that is not demonstrated. Details of unfixed routes are held
+    privately until fixed.
+  likelihood: 3
+  impact: 3
+  score: 9
+  status: open
+  mitigations:
+  - 'Fencing and sanitizing helpers on the intake, reviewer, task-intake and team-finding routes; an origin gate for chat; a read-only tool list for the chief-of-staff agent; a native dialog before widening read lists; a signed outcome envelope; refusal of infrastructure artifacts in a draft; sandboxed verification; user approval of project overrides of agent frameworks. None is mapped to a test yet.'
+  provenance: drafted by an AI agent from a code read only on 2026-12-10; nothing was run; not confirmed by a maintainer and not a human audit
+  reviewer_notes:
+  - 'Residual risk is high until the routes named in the private ingress map are fixed or confirmed off in the owner''s real setup. PLAN v0.17.12.39 item 16 owns the corpus (run through escape-kit tier 1 and tier 3) and the evidence that will map to this row.'
