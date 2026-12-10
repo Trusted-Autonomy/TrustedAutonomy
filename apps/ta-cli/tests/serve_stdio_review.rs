@@ -90,6 +90,7 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", self.scratch.join("xdg-config"))
             .env("TA_USER_STATE_DIR", self.scratch.join("user-state"))
             .env("TA_NO_KEYCHAIN", "1")
+            .env("TA_SKIP_ONBOARD_CHECK", "1")
             .env("TA_TEST_NO_EXTERNAL_AGENTS", "1");
         cmd
     }
