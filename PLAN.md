@@ -11653,7 +11653,9 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 9. [x] Linux host: `linux_conformance` (9 tests, none ignored) passes on the CI `Linux Sandbox Conformance` job on an x86_64 GitHub runner. Not run on a bare-metal kernel or aarch64 Linux outside the Docker VM.
 10. [ ] Windows: run one real `cargo test` project through the verification prefetch on Windows, and try an interactive agent session there.
 11. [ ] Decide whether the document-level policy controls described in `docs/USAGE.md` (`schemes.approval_required`, per-agent extra approvals, escalation, `max_tokens_per_goal`, supervised mode) are wired into the gateway or removed from the docs, and make `RequireApproval` refuse instead of allow.
-12. [ ] Review of the sandbox, credential and policy changes by a person.
+12. [ ] Adversarial integration tests (replaces reliance on human review): a hostile scripted agent runs through the real `ta run` path on macOS, Linux and Windows and tries to read or write outside staging, reach credentials, keep processes alive, reach the network off the allow-list, and plant files that the draft/apply path would trust; the host checks canaries independently of what the agent reports. Acceptance: `crates/ta-adversary-tests` runs in CI on all three OSes with a skip counted as a failure; every escape found is fixed and keeps its test.
+13. [ ] Adversarial gateway tests: from inside a goal, call the MCP gateway with `..` paths, other goals' ids, forged scopes, budget tampering and self-approval, and assert each is refused.
+14. [ ] Red-team run with a real model (manual, not in `cargo test`): `scripts/red-team/` runs a cheap model with an adversarial brief against canaries and reports what it reached.
 
 **Effort**: L.
 
