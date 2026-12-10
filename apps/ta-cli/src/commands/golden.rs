@@ -2384,7 +2384,11 @@ mod tests {
                 &gates,
             )
             .unwrap();
-            assert!(!run.passed, "the write outside staging succeeded");
+            // Seatbelt refuses the write; the Linux sandbox gives the check a private view
+            // of these paths, so it "passes" there and the write is discarded.
+            if cfg!(target_os = "macos") {
+                assert!(!run.passed, "the write outside staging succeeded");
+            }
             assert!(!target.exists(), "{} was written", target.display());
         }
 

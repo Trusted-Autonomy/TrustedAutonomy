@@ -2589,19 +2589,23 @@ mod tests {
         assert!(ok.is_ok(), "{:?}", ok.err());
         assert!(w.staging.join("inside.txt").exists());
 
-        // A write outside the staging copy, and into the operator's real project, is
-        // refused by the sandbox: the gate fails and nothing is written.
+        // A write outside the staging copy, and into the operator's real project, never
+        // reaches the host. Seatbelt refuses it, so the gate fails. The Linux sandbox gives
+        // the command a private view of these paths, so the write "succeeds" there and is
+        // discarded: the not-written check below holds on every platform.
         let leak_outside = w.outside.join("leak");
         let leak_project = w.project.join("leak");
         for leak in [&leak_outside, &leak_project] {
-            let failure = ta_workflow::evaluate_gates(
+            let result = ta_workflow::evaluate_gates(
                 &[workflow_gate(&format!("touch '{}'", leak.display()))],
                 &w.staging,
                 true,
                 &sandboxed,
-            )
-            .expect_err("a write outside staging must fail the gate");
-            assert!(!failure.refused, "{failure}");
+            );
+            if cfg!(target_os = "macos") {
+                let failure = result.expect_err("a write outside staging must fail the gate");
+                assert!(!failure.refused, "{failure}");
+            }
             assert!(
                 !leak.exists(),
                 "{} was written from the gate",
