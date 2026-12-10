@@ -58,9 +58,10 @@ and wave gates, golden checks) now run in the OS sandbox and are refused when no
 (`SEC-07`); a malformed `workflow.toml` stops runs (`SEC-10`). A new row `SEC-24` records that text
 from outside the owner can act as an instruction on some TA and VT routes; it comes from a code
 read only, nothing was run. CI on `release/hardening`: Linux, macOS and ubuntu jobs pass; on the
-Windows runner the unit suite passes and 3 of 24 sandbox conformance tests failed (Credential
-Manager test control, toolchain execution inside the verification container, PowerShell cmdlet
-lookup), so the Windows verification container is not proven. Gates on the real tree after
+Windows runner the unit suite passes and 23 of 24 sandbox conformance tests pass (the Credential
+Manager test and the PowerShell cmdlet lookup were fixed); the one failing test runs a Rust build
+inside the verification container, where the toolchain is still denied, so the Windows
+verification container is not proven for Rust projects. Gates on the real tree after
 approval, release steps and `draft follow-up` are still outside the sandbox. A separate AI triage
 of about 2,000 drafted candidates is held privately and adds no public rows yet.
 
