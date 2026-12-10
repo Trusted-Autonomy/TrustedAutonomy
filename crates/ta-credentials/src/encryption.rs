@@ -21,9 +21,7 @@ use age::x25519::Identity;
 use tracing::warn;
 
 use crate::error::VaultError;
-use crate::state::{
-    self, ControlSecret, CustodyOpts, Posture, ProjectState, SecretOrigin, StateLocator,
-};
+use crate::state::{self, ControlSecret, CustodyOpts, ProjectState, SecretOrigin, StateLocator};
 
 use crate::keychain::{VAULT_ITEM as KEYRING_USER, VAULT_SERVICE as KEYRING_SERVICE};
 
@@ -203,29 +201,26 @@ fn project_root_of(vault_dir: &Path) -> Option<PathBuf> {
 /// Fallback-file custody for a project vault: the owner-only
 /// `secrets/vault-key` in the per-user state directory. Reuses the control
 /// secret custody from `state.rs`: a leftover in-tree `credentials.key` is
-/// read with a loud warning in the default posture and refused under
-/// `strict`; `ta doctor --fix` migrates it with a verified copy.
+/// refused (never read) under every posture; `ta doctor --fix` migrates it
+/// with a verified copy.
 fn state_dir_identity(
     project_root: &Path,
     keychain_searched: bool,
     creation: &KeyCreation,
 ) -> Result<(Identity, KeyCustody), VaultError> {
     let locator = StateLocator::from_env().map_err(|e| VaultError::Other(e.to_string()))?;
-    let posture = Posture::resolve(&locator);
-    state_dir_identity_with(project_root, &locator, posture, keychain_searched, creation)
+    state_dir_identity_with(project_root, &locator, keychain_searched, creation)
 }
 
-/// [`state_dir_identity`] with the state locator and posture injected.
+/// [`state_dir_identity`] with the state locator injected.
 fn state_dir_identity_with(
     project_root: &Path,
     locator: &StateLocator,
-    posture: Posture,
     keychain_searched: bool,
     creation: &KeyCreation,
 ) -> Result<(Identity, KeyCustody), VaultError> {
     let opts = CustodyOpts {
         use_keychain: false,
-        posture,
     };
     let ps =
         ProjectState::open(project_root, locator).map_err(|e| VaultError::Other(e.to_string()))?;
@@ -233,7 +228,7 @@ fn state_dir_identity_with(
         .map_err(|e| VaultError::Other(e.to_string()))?;
     if let Some(found) = found {
         let path = match &found.origin {
-            SecretOrigin::StateFile(p) | SecretOrigin::Legacy(p) => p.clone(),
+            SecretOrigin::StateFile(p) => p.clone(),
             SecretOrigin::Keychain => ps.secrets_dir().join(ControlSecret::VaultKey.name()),
         };
         let identity =
@@ -241,11 +236,7 @@ fn state_dir_identity_with(
                 path: path.clone(),
                 reason: e.to_string(),
             })?;
-        let custody = match found.origin {
-            SecretOrigin::Legacy(p) => KeyCustody::InProjectFile(p),
-            _ => KeyCustody::FallbackFile(path),
-        };
-        return Ok((identity, custody));
+        return Ok((identity, KeyCustody::FallbackFile(path)));
     }
     if let KeyCreation::Forbidden { vault_path } = creation {
         return Err(VaultError::KeyMissing {
@@ -596,14 +587,9 @@ mod tests {
     #[test]
     fn project_vault_key_lives_in_the_state_dir_not_next_to_the_vault() {
         let (project, state, locator) = project_with_ta();
-        let (identity, custody) = state_dir_identity_with(
-            project.path(),
-            &locator,
-            Posture::Default,
-            false,
-            &KeyCreation::Allowed,
-        )
-        .unwrap();
+        let (identity, custody) =
+            state_dir_identity_with(project.path(), &locator, false, &KeyCreation::Allowed)
+                .unwrap();
         let KeyCustody::FallbackFile(path) = custody else {
             panic!("expected a fallback file, got {custody:?}");
         };
@@ -620,14 +606,9 @@ mod tests {
             assert_eq!(mode, 0o600, "the key file must be owner-only");
         }
         // Same identity on the next open.
-        let (again, _) = state_dir_identity_with(
-            project.path(),
-            &locator,
-            Posture::Default,
-            false,
-            &KeyCreation::Allowed,
-        )
-        .unwrap();
+        let (again, _) =
+            state_dir_identity_with(project.path(), &locator, false, &KeyCreation::Allowed)
+                .unwrap();
         assert_eq!(
             identity.to_public().to_string(),
             again.to_public().to_string()
@@ -645,52 +626,34 @@ mod tests {
     }
 
     #[test]
-    fn default_posture_reads_a_leftover_in_tree_key_and_reports_it_unsafe() {
-        let (project, _state, locator) = project_with_ta();
-        let legacy = plant_legacy_key(project.path());
-        let (identity, custody) = state_dir_identity_with(
-            project.path(),
-            &locator,
-            Posture::Default,
-            false,
-            &KeyCreation::Allowed,
-        )
-        .unwrap();
-        assert_eq!(
-            identity.to_public().to_string(),
-            legacy.to_public().to_string(),
-            "an existing vault must keep opening until it is migrated"
-        );
-        assert_eq!(
-            custody,
-            KeyCustody::InProjectFile(project.path().join(".ta").join(FALLBACK_KEY_FILENAME))
-        );
-        assert_eq!(
-            probe_project_file_custody(project.path(), &locator),
-            Some(custody)
-        );
-    }
-
-    #[test]
-    fn strict_posture_refuses_the_key_in_the_project_tree_with_the_fix() {
+    fn a_leftover_in_tree_vault_key_is_refused_and_no_replacement_key_is_made() {
         let (project, _state, locator) = project_with_ta();
         plant_legacy_key(project.path());
-        let err = state_dir_identity_with(
-            project.path(),
-            &locator,
-            Posture::Strict,
-            false,
-            &KeyCreation::Allowed,
-        )
-        .err()
-        .expect("strict must refuse");
+        let err = state_dir_identity_with(project.path(), &locator, false, &KeyCreation::Allowed)
+            .err()
+            .expect("an in-tree key must be refused, not read");
         let msg = err.to_string();
         assert!(msg.contains("credentials.key"), "{msg}");
-        assert!(msg.contains("strict"), "{msg}");
         assert!(msg.contains("ta doctor --fix"), "{msg}");
         assert!(
             project.path().join(".ta/credentials.key").exists(),
             "refusing must not delete anything"
+        );
+        let ps = ProjectState::locate(project.path(), &locator)
+            .unwrap()
+            .expect("the state dir exists after the attempt");
+        assert!(
+            !ps.secrets_dir()
+                .join(ControlSecret::VaultKey.name())
+                .exists(),
+            "no new vault key may be minted while the old one is unresolved"
+        );
+        // Detection for `ta doctor` still reports the in-tree key.
+        assert_eq!(
+            probe_project_file_custody(project.path(), &locator),
+            Some(KeyCustody::InProjectFile(
+                project.path().join(".ta").join(FALLBACK_KEY_FILENAME)
+            ))
         );
     }
 
@@ -715,14 +678,9 @@ mod tests {
         );
 
         // The vault still opens, now with the key from the state directory.
-        let (identity, custody) = state_dir_identity_with(
-            project.path(),
-            &locator,
-            Posture::Strict,
-            false,
-            &KeyCreation::Allowed,
-        )
-        .unwrap();
+        let (identity, custody) =
+            state_dir_identity_with(project.path(), &locator, false, &KeyCreation::Allowed)
+                .unwrap();
         assert!(
             matches!(custody, KeyCustody::FallbackFile(_)),
             "{custody:?}"

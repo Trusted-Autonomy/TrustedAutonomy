@@ -25,7 +25,10 @@
 //
 //   1. TA spawns the plugin binary: `ta-runtime-oci --session <id>`
 //   2. TA sends `handshake` to negotiate protocol version.
-//   3. TA sends `spawn` to start the agent.
+//   3. TA sends `spawn` to start the agent. `params.options` is the agent's
+//      `runtime.options` map exactly as configured (`{}` when there are
+//      none): TA does not interpret it, the plugin owns its meaning (image,
+//      registry, memory...). Values may hold secrets; TA never logs them.
 //   4. TA may send `status` and `stop` while the agent runs.
 //   5. When done (or on error), TA sends `shutdown` and the plugin exits.
 //
@@ -49,11 +52,24 @@
 // stdout and stderr; a protocol line, a `heartbeat` notification or any
 // stderr output counts as progress and restarts the idle timer. A call fails
 // when the plugin is silent for the method's idle limit, or when it has been
-// running for the absolute backstop. On failure TA kills the plugin's whole
-// process tree, releases the session lock and returns an error that names the
-// plugin, the method, the idle limit and the config key that sets it. See
-// [`PluginTimeouts`] for the keys and defaults, and docs/PLUGIN-AUTHORING.md
-// for the plugin-author view.
+// running for the absolute backstop. The error names the plugin, the method,
+// the idle limit and the config key that sets it. See [`PluginTimeouts`] for
+// the keys and defaults, and docs/PLUGIN-AUTHORING.md for the plugin-author
+// view.
+//
+// ## One slow call does not end the others
+//
+// The plugin is shared by every goal that uses the runtime, and the protocol
+// has no request ids and no cancel message. A call that times out therefore
+// fails ALONE: TA stops waiting for it, leaves the plugin running and drops
+// the late answer (answers come back in request order). Only when the plugin
+// also leaves the next call unanswered (it is stuck), or a handshake or
+// shutdown times out, or its stdout is not protocol JSON, does TA kill the
+// plugin's whole process tree. Calls on agents that process was running then
+// fail at once with a "plugin restarted" error, and the next `spawn` (the
+// next goal) starts and handshakes a fresh plugin. The agents (containers,
+// VMs) a killed plugin was running are not stopped by TA: the plugin was
+// their only supervisor.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -314,7 +330,7 @@ struct HandshakeResult {
 
 // ── Spawn ─────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct SpawnParams {
     agent_id: String,
     command: String,
@@ -323,7 +339,33 @@ struct SpawnParams {
     working_dir: String,
     stdin_mode: String,  // "null" | "inherited" | "piped"
     stdout_mode: String, // "inherited" | "piped"
+    /// The agent's `runtime.options` as configured (`{}` when there are none).
     options: serde_json::Value,
+}
+
+/// The names of `env` and `options` are useful in a log; their values can be
+/// secrets (a token handed to the agent, a registry password), so they are
+/// never printed.
+impl std::fmt::Debug for SpawnParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut env_keys: Vec<&String> = self.env.keys().collect();
+        env_keys.sort();
+        let option_keys: Vec<&String> = self
+            .options
+            .as_object()
+            .map(|o| o.keys().collect())
+            .unwrap_or_default();
+        f.debug_struct("SpawnParams")
+            .field("agent_id", &self.agent_id)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env_names", &env_keys)
+            .field("working_dir", &self.working_dir)
+            .field("stdin_mode", &self.stdin_mode)
+            .field("stdout_mode", &self.stdout_mode)
+            .field("option_names", &option_keys)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -537,6 +579,10 @@ fn kill_tree(child: &mut Child) {
 enum CallFailure {
     /// The plugin answered `ok:false`. The session stays usable.
     Reported(String),
+    /// The call ran out of time, but the plugin may only be slow on it. TA
+    /// stopped waiting for this one call and left the plugin running; its
+    /// late answer is discarded (see `PluginProcess::owed`).
+    Abandoned(String),
     /// The session can no longer be trusted or used; the plugin was stopped.
     Fatal(String),
 }
@@ -562,6 +608,12 @@ struct PluginProcess {
     limits: CallLimits,
     /// Why the plugin is no longer usable. `None` while it runs.
     stopped: Option<String>,
+    /// Calls TA gave up on whose answers have not arrived yet, oldest first.
+    /// The protocol has no request ids and no cancel message: answers come
+    /// back in request order, so the next `owed.len()` responses belong to
+    /// these calls and are dropped. A second timeout while any are owed means
+    /// the plugin is stuck, and it is then killed.
+    owed: Vec<String>,
 }
 
 impl PluginProcess {
@@ -622,6 +674,7 @@ impl PluginProcess {
             stderr_done,
             limits,
             stopped: None,
+            owed: Vec::new(),
         })
     }
 
@@ -678,22 +731,18 @@ impl PluginProcess {
 
     /// Send a request and wait for its response under the method's deadline.
     ///
-    /// A plugin that stays silent past the idle limit, or keeps talking past
-    /// the absolute limit, is killed with everything it started; the error says
-    /// which limit, for which method, and which config key raises it. After
-    /// that every call fails at once with the reason.
+    /// A call that stays silent past the idle limit, or keeps talking past
+    /// the absolute limit, fails alone: TA stops waiting for it and leaves the
+    /// plugin running, so other goals' calls are not affected (the protocol
+    /// has no request ids to cancel with, so its late answer is discarded).
+    /// Only a plugin that then also leaves the next call unanswered, a failed
+    /// handshake or shutdown, or a broken stream is killed with everything it
+    /// started. The error says which limit, for which method, and which config
+    /// key raises it. A killed plugin fails every call on the agents it was
+    /// running at once; the next `spawn` starts a fresh one (see
+    /// [`PluginSession`]).
     fn call(&mut self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        if let Some(reason) = &self.stopped {
-            return Err(RuntimeError::PluginError(format!(
-                "runtime plugin '{}' is no longer running ({reason}), so '{method}' was not sent. \
-                 TA starts a fresh plugin for each goal; start the goal again.",
-                self.name
-            )));
-        }
-
-        if let Some(failure) = self.discard_stale_events() {
-            let message = self.failure_message(method, failure);
-            self.stop(message.clone());
+        if let Some(message) = self.unavailable(method) {
             return Err(RuntimeError::PluginError(message));
         }
 
@@ -717,7 +766,9 @@ impl PluginProcess {
 
         match outcome {
             Ok(result) => Ok(result),
-            Err(CallFailure::Reported(message)) => Err(RuntimeError::PluginError(message)),
+            Err(CallFailure::Reported(message)) | Err(CallFailure::Abandoned(message)) => {
+                Err(RuntimeError::PluginError(message))
+            }
             Err(CallFailure::Fatal(message)) => {
                 self.stop(message.clone());
                 Err(RuntimeError::PluginError(message))
@@ -731,15 +782,17 @@ impl PluginProcess {
         let mut gone = None;
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Stdout(line) => {
-                    if let Incoming::Response(_) | Incoming::Malformed(_) = classify_line(&line) {
+                Event::Stdout(line) => match classify_line(&line) {
+                    Incoming::Response(_) if !self.owed.is_empty() => self.discard_owed_response(),
+                    Incoming::Response(_) | Incoming::Malformed(_) => {
                         warn!(
                             runtime = %self.name,
                             line = %sanitize(&line, 200),
                             "runtime plugin sent output with no request outstanding; ignored"
                         );
                     }
-                }
+                    _ => {}
+                },
                 Event::Stderr => {}
                 Event::StdoutClosed(err) => {
                     gone = Some(match err {
@@ -770,19 +823,16 @@ impl PluginProcess {
             let elapsed = now.duration_since(started);
             let silent_for = now.duration_since(last_progress);
             if elapsed >= max {
-                return Err(CallFailure::Fatal(self.backstop_message(
-                    method,
-                    limit,
-                    max,
-                    last_note.as_deref(),
-                )));
+                let note = last_note.as_deref();
+                return Err(self.timed_out(method, |this, consequence| {
+                    this.backstop_message(method, limit, max, note, consequence)
+                }));
             }
             if silent_for >= limit.idle {
-                return Err(CallFailure::Fatal(self.idle_message(
-                    method,
-                    limit,
-                    last_note.as_deref(),
-                )));
+                let note = last_note.as_deref();
+                return Err(self.timed_out(method, |this, consequence| {
+                    this.idle_message(method, limit, note, consequence)
+                }));
             }
             let wait = (limit.idle - silent_for).min(max - elapsed);
 
@@ -790,6 +840,13 @@ impl PluginProcess {
                 Ok(Event::Stdout(line)) => match classify_line(&line) {
                     Incoming::Blank => {}
                     Incoming::Response(response) => {
+                        if !self.owed.is_empty() {
+                            // The late answer to a call TA gave up on: proof the
+                            // plugin is alive, not the answer to this call.
+                            self.discard_owed_response();
+                            last_progress = Instant::now();
+                            continue;
+                        }
                         return if response.ok {
                             Ok(response.result)
                         } else {
@@ -854,13 +911,103 @@ impl PluginProcess {
         }
     }
 
-    fn idle_message(&self, method: &str, limit: MethodLimit, last_note: Option<&str>) -> String {
+    /// What a missed deadline does to the plugin, as a sentence for the error.
+    fn consequence_text(&self, abandon: bool) -> String {
+        if abandon {
+            "TA gave up on this call only and left the plugin running, so other goals' calls \
+             to it are not affected. If the plugin also leaves the next call unanswered, TA \
+             will conclude it is stuck and stop it."
+                .to_string()
+        } else if let Some(earlier) = self.owed.first() {
+            format!(
+                "An earlier '{earlier}' call had already gone unanswered, so TA concluded the \
+                 plugin is stuck and killed it and everything it started. Agents it was \
+                 running are lost: calls on them now fail with a 'plugin restarted' error, and \
+                 the next goal starts a fresh plugin."
+            )
+        } else {
+            "TA killed the plugin and everything it started. Agents it was running are lost: \
+             calls on them now fail with a 'plugin restarted' error, and the next goal starts a \
+             fresh plugin."
+                .to_string()
+        }
+    }
+
+    /// A call missed its deadline. It fails alone while the plugin has no
+    /// earlier unanswered call (a handshake or shutdown always kills: there is
+    /// no session to keep); otherwise the plugin is stuck and is killed.
+    fn timed_out(
+        &mut self,
+        method: &str,
+        describe: impl FnOnce(&Self, &str) -> String,
+    ) -> CallFailure {
+        let abandon = self.owed.is_empty() && !matches!(method, "handshake" | "shutdown");
+        let consequence = self.consequence_text(abandon);
+        let message = describe(self, &consequence);
+        if abandon {
+            self.owed.push(method.to_string());
+            warn!(
+                runtime = %self.name,
+                call = method,
+                "runtime plugin call timed out; the plugin was left running and the late answer \
+                 will be discarded"
+            );
+            CallFailure::Abandoned(message)
+        } else {
+            CallFailure::Fatal(message)
+        }
+    }
+
+    /// Drop the answer to the oldest call TA gave up on.
+    fn discard_owed_response(&mut self) {
+        let call = self.owed.remove(0);
+        debug!(
+            runtime = %self.name,
+            call = %call,
+            "runtime plugin answered a call TA had given up on; the answer was discarded"
+        );
+    }
+
+    /// Why a call cannot be sent now, if so: the plugin was stopped earlier,
+    /// or it turns out to have exited or broken its streams between calls
+    /// (which stops it).
+    fn unavailable(&mut self, method: &str) -> Option<String> {
+        if let Some(reason) = &self.stopped {
+            return Some(format!(
+                "runtime plugin '{}' is no longer running ({reason}), so '{method}' was not sent. \
+                 The agents it was running are lost. The next goal starts a fresh plugin \
+                 automatically; start the goal again.",
+                self.name
+            ));
+        }
+        if let Ok(Some(status)) = self.child.try_wait() {
+            self.settle_stderr();
+            let message = self.failure_message(
+                method,
+                format!("it exited between calls ({status}), so '{method}' was not sent"),
+            );
+            self.stop(message.clone());
+            return Some(message);
+        }
+        let failure = self.discard_stale_events()?;
+        let message = self.failure_message(method, failure);
+        self.stop(message.clone());
+        Some(message)
+    }
+
+    fn idle_message(
+        &self,
+        method: &str,
+        limit: MethodLimit,
+        last_note: Option<&str>,
+        consequence: &str,
+    ) -> String {
         format!(
             "runtime plugin '{}' made no progress on '{method}' for {} (the idle limit: no \
-             response, heartbeat or stderr output). TA killed the plugin and everything it \
-             started.{} If this step is legitimately quiet, raise `{TIMEOUT_KEY_PREFIX}.{}` \
-             (now {}) in the agent's `runtime:` block, or have the plugin send heartbeat \
-             notifications while it works.{}",
+             response, heartbeat or stderr output). {consequence}{} If this step is \
+             legitimately quiet, raise `{TIMEOUT_KEY_PREFIX}.{}` (now {}) in the agent's \
+             `runtime:` block, or have the plugin send heartbeat notifications while it \
+             works.{}",
             self.name,
             fmt_duration(limit.idle),
             last_note_text(last_note),
@@ -876,12 +1023,13 @@ impl PluginProcess {
         limit: MethodLimit,
         max: Duration,
         last_note: Option<&str>,
+        consequence: &str,
     ) -> String {
         format!(
             "runtime plugin '{}' was still working on '{method}' after {} (the absolute limit; \
-             it kept showing progress, so the {} idle limit never fired). TA killed the plugin \
-             and everything it started.{} If this call really needs longer, raise \
-             `{TIMEOUT_KEY_PREFIX}.max_call_secs` (now {}) in the agent's `runtime:` block.{}",
+             it kept showing progress, so the {} idle limit never fired). {consequence}{} If \
+             this call really needs longer, raise `{TIMEOUT_KEY_PREFIX}.max_call_secs` (now {}) \
+             in the agent's `runtime:` block.{}",
             self.name,
             fmt_duration(max),
             fmt_duration(limit.idle),
@@ -1015,21 +1163,151 @@ fn spawn_with_retry(cmd: &mut Command) -> std::io::Result<Child> {
     Err(last.unwrap_or_else(|| std::io::Error::other("spawn retries exhausted")))
 }
 
-/// Lock the plugin session. A call that panicked while holding the lock left
-/// the protocol in an unknown state, so the plugin is stopped (the next call
-/// then reports that) and the poison is cleared; this never panics.
-fn lock_session(session: &Mutex<PluginProcess>) -> MutexGuard<'_, PluginProcess> {
-    match session.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            session.clear_poison();
-            guard.stop(
-                "an earlier call panicked while using it, so its protocol state is unknown"
-                    .to_string(),
-            );
-            guard
+/// Start the plugin and run the handshake under `limits`.
+fn start_and_handshake(
+    plugin_path: &Path,
+    runtime_name: &str,
+    limits: CallLimits,
+) -> Result<(PluginProcess, HandshakeResult)> {
+    let mut process = PluginProcess::start(plugin_path, runtime_name, limits)?;
+
+    let handshake_params = serde_json::to_value(HandshakeParams {
+        protocol_version: RUNTIME_PLUGIN_PROTOCOL_VERSION,
+        ta_version: env!("CARGO_PKG_VERSION").to_string(),
+        heartbeat: true,
+        idle_limits_secs: IdleLimitsSecs {
+            spawn: limits.spawn_idle.as_secs(),
+            call: limits.call_idle.as_secs(),
+        },
+    })
+    .map_err(|e| RuntimeError::PluginError(format!("serialize handshake params: {e}")))?;
+
+    let result = process.call("handshake", handshake_params)?;
+    let handshake: HandshakeResult = serde_json::from_value(result)
+        .map_err(|e| RuntimeError::PluginError(format!("handshake parse: {}", e)))?;
+
+    if handshake.protocol_version != RUNTIME_PLUGIN_PROTOCOL_VERSION {
+        drop(process);
+        return Err(RuntimeError::PluginError(format!(
+            "Protocol version mismatch: TA requires v{}, plugin provides v{}",
+            RUNTIME_PLUGIN_PROTOCOL_VERSION, handshake.protocol_version,
+        )));
+    }
+
+    debug!(
+        runtime = runtime_name,
+        version = %handshake.plugin_version,
+        capabilities = ?handshake.capabilities,
+        "Runtime plugin handshake succeeded"
+    );
+
+    Ok((process, handshake))
+}
+
+/// A plugin process plus the number of the process, so that a call on an
+/// agent can tell when the process that started the agent is gone.
+struct SessionState {
+    process: PluginProcess,
+    /// 0 for the first process; +1 each time a stopped plugin is replaced.
+    generation: u64,
+    /// Why the previous process was stopped (for the "restarted" error).
+    previous_stop: Option<String>,
+}
+
+/// The plugin a runtime adapter talks to, shared with the handles of the
+/// agents it started.
+///
+/// Calls are serialized: the protocol has no request ids, so one request is
+/// outstanding at a time. A call that merely times out fails alone and leaves
+/// the plugin running (see [`PluginProcess::call`]). When the process does
+/// have to be killed, or exits on its own, it is replaced lazily by the next
+/// `spawn` (a new goal), which runs a fresh handshake. Calls on agents the old
+/// process was running fail at once with a "plugin restarted" error rather
+/// than being sent to a process that has never heard of them.
+struct PluginSession {
+    name: String,
+    path: PathBuf,
+    limits: CallLimits,
+    state: Mutex<SessionState>,
+}
+
+impl PluginSession {
+    /// Lock the state. A call that panicked while holding the lock left the
+    /// protocol in an unknown state, so the plugin is stopped (calls then
+    /// report that, and the next `spawn` replaces it) and the poison is
+    /// cleared; this never panics.
+    fn lock(&self) -> MutexGuard<'_, SessionState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                self.state.clear_poison();
+                guard.process.stop(
+                    "an earlier call panicked while using it, so its protocol state is unknown"
+                        .to_string(),
+                );
+                guard
+            }
         }
+    }
+
+    /// Call the plugin. `owner` is `(generation, agent_id)` of the agent the
+    /// call is about, or `None` for a `spawn`, which restarts a stopped plugin
+    /// first. Returns the answer and the generation it was answered under.
+    fn call(
+        &self,
+        owner: Option<(u64, &str)>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<(serde_json::Value, u64)> {
+        let mut state = self.lock();
+        match owner {
+            Some((generation, agent_id)) if generation != state.generation => {
+                return Err(RuntimeError::PluginError(format!(
+                    "runtime plugin '{}' was restarted after agent {agent_id} was started ({}), \
+                     and the restarted plugin does not know that agent, so '{method}' was not \
+                     sent. The agent was lost with the old plugin process; start the goal again.",
+                    self.name,
+                    state.previous_stop.as_deref().unwrap_or("it was stopped"),
+                )));
+            }
+            Some(_) => {}
+            None => {
+                if state.process.unavailable(method).is_some() {
+                    self.restart(&mut state)?;
+                }
+            }
+        }
+        let generation = state.generation;
+        let result = state.process.call(method, params)?;
+        Ok((result, generation))
+    }
+
+    /// Replace the stopped process with a freshly started and handshaken one.
+    fn restart(&self, state: &mut SessionState) -> Result<()> {
+        let reason = state
+            .process
+            .stopped
+            .clone()
+            .unwrap_or_else(|| "it was stopped".to_string());
+        let (process, _) =
+            start_and_handshake(&self.path, &self.name, self.limits).map_err(|e| {
+                RuntimeError::PluginError(format!(
+                    "runtime plugin '{}' had stopped ({reason}) and TA could not start a new one \
+                     for this goal: {e}",
+                    self.name
+                ))
+            })?;
+        warn!(
+            runtime = %self.name,
+            reason = %reason,
+            "restarted runtime plugin for a new goal; agents the previous process was running \
+             are lost"
+        );
+        state.process = process;
+        state.generation += 1;
+        state.previous_stop = Some(reason);
+        Ok(())
     }
 }
 
@@ -1042,13 +1320,14 @@ fn lock_session(session: &Mutex<PluginProcess>) -> MutexGuard<'_, PluginProcess>
 /// lifecycle. Dropping the last handle shuts the plugin down.
 pub struct ExternalRuntimeAdapter {
     runtime_name: String,
-    #[allow(dead_code)]
-    plugin_path: PathBuf,
     plugin_version: String,
     capabilities: Vec<String>,
     limits: CallLimits,
+    /// The agent's `runtime.options`, sent to the plugin in every `spawn`
+    /// request (always a JSON object).
+    options: serde_json::Value,
     /// Long-lived plugin process, shared with the handles of the agents it started.
-    process: Arc<Mutex<PluginProcess>>,
+    process: Arc<PluginSession>,
 }
 
 impl ExternalRuntimeAdapter {
@@ -1068,47 +1347,32 @@ impl ExternalRuntimeAdapter {
     }
 
     fn new_with_limits(plugin_path: &Path, runtime_name: &str, limits: CallLimits) -> Result<Self> {
-        let mut proc = PluginProcess::start(plugin_path, runtime_name, limits)?;
-
-        // Perform handshake.
-        let handshake_params = serde_json::to_value(HandshakeParams {
-            protocol_version: RUNTIME_PLUGIN_PROTOCOL_VERSION,
-            ta_version: env!("CARGO_PKG_VERSION").to_string(),
-            heartbeat: true,
-            idle_limits_secs: IdleLimitsSecs {
-                spawn: limits.spawn_idle.as_secs(),
-                call: limits.call_idle.as_secs(),
-            },
-        })
-        .map_err(|e| RuntimeError::PluginError(format!("serialize handshake params: {e}")))?;
-
-        let result = proc.call("handshake", handshake_params)?;
-        let handshake: HandshakeResult = serde_json::from_value(result)
-            .map_err(|e| RuntimeError::PluginError(format!("handshake parse: {}", e)))?;
-
-        if handshake.protocol_version != RUNTIME_PLUGIN_PROTOCOL_VERSION {
-            drop(proc);
-            return Err(RuntimeError::PluginError(format!(
-                "Protocol version mismatch: TA requires v{}, plugin provides v{}",
-                RUNTIME_PLUGIN_PROTOCOL_VERSION, handshake.protocol_version,
-            )));
-        }
-
-        debug!(
-            runtime = runtime_name,
-            version = %handshake.plugin_version,
-            capabilities = ?handshake.capabilities,
-            "Runtime plugin handshake succeeded"
-        );
+        let (process, handshake) = start_and_handshake(plugin_path, runtime_name, limits)?;
 
         Ok(ExternalRuntimeAdapter {
             runtime_name: runtime_name.to_string(),
-            plugin_path: plugin_path.to_path_buf(),
             plugin_version: handshake.plugin_version,
             capabilities: handshake.capabilities,
             limits,
-            process: Arc::new(Mutex::new(proc)),
+            options: serde_json::json!({}),
+            process: Arc::new(PluginSession {
+                name: runtime_name.to_string(),
+                path: plugin_path.to_path_buf(),
+                limits,
+                state: Mutex::new(SessionState {
+                    process,
+                    generation: 0,
+                    previous_stop: None,
+                }),
+            }),
         })
+    }
+
+    /// Send `options` (the agent's `runtime.options`) to the plugin in the
+    /// `options` field of every `spawn` request.
+    pub fn with_options(mut self, options: HashMap<String, serde_json::Value>) -> Self {
+        self.options = serde_json::Value::Object(options.into_iter().collect());
+        self
     }
 
     /// Resolve `name` through a manifest in the user-global plugin directory
@@ -1197,11 +1461,11 @@ impl RuntimeAdapter for ExternalRuntimeAdapter {
             working_dir: request.working_dir.to_string_lossy().into_owned(),
             stdin_mode: stdin_mode.to_string(),
             stdout_mode: stdout_mode.to_string(),
-            options: serde_json::json!({}),
+            options: self.options.clone(),
         })
         .map_err(|e| RuntimeError::PluginError(format!("serialize spawn params: {}", e)))?;
 
-        let result = lock_session(&self.process).call("spawn", params)?;
+        let (result, generation) = self.process.call(None, "spawn", params)?;
 
         let spawn_result: SpawnResult = serde_json::from_value(result)
             .map_err(|e| RuntimeError::PluginError(format!("parse spawn result: {}", e)))?;
@@ -1225,6 +1489,7 @@ impl RuntimeAdapter for ExternalRuntimeAdapter {
             agent_id,
             pid: spawn_result.pid,
             transport,
+            generation,
             adapter_process: Arc::clone(&self.process),
             limits: self.limits,
         }))
@@ -1261,15 +1526,20 @@ struct ExternalAgentHandle {
     agent_id: String,
     pid: Option<u32>,
     transport: TransportInfo,
+    /// The plugin process this agent was started by (see
+    /// [`PluginSession`]); calls fail once it has been replaced.
+    generation: u64,
     /// Shared plugin session. The handle keeps it alive, so it stays valid
     /// however the adapter that spawned this agent is moved or dropped.
-    adapter_process: Arc<Mutex<PluginProcess>>,
+    adapter_process: Arc<PluginSession>,
     limits: CallLimits,
 }
 
 impl ExternalAgentHandle {
     fn call_plugin(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        lock_session(&self.adapter_process).call(method, params)
+        self.adapter_process
+            .call(Some((self.generation, &self.agent_id)), method, params)
+            .map(|(result, _)| result)
     }
 }
 
@@ -1736,7 +2006,7 @@ done
         }
 
         #[test]
-        fn silent_plugin_is_killed_at_the_idle_limit() {
+        fn silent_call_fails_alone_and_a_plugin_that_stays_silent_is_then_killed() {
             let dir = tempfile::tempdir().unwrap();
             let script = plugin(dir.path(), r#"    *'"method":"status"'*) sleep 30 ;;"#);
             let adapter = adapter(&script, limits_ms(400, 20_000));
@@ -1752,7 +2022,20 @@ done
                 text.contains("runtime.plugin_timeouts.call_idle_secs"),
                 "names the key: {text}"
             );
-            assert!(gone_soon(pid_of(dir.path())), "plugin killed");
+            assert!(
+                text.contains("gave up on this call only"),
+                "says only this call failed: {text}"
+            );
+            assert!(
+                process_exists(pid_of(dir.path())),
+                "one timed-out call must not kill the shared plugin"
+            );
+
+            // The plugin leaves the next call unanswered too: it is stuck.
+            let text = error_text(handle.status());
+            assert!(text.contains("earlier 'status' call"), "{text}");
+            assert!(text.contains("plugin restarted"), "{text}");
+            assert!(gone_soon(pid_of(dir.path())), "stuck plugin killed");
         }
 
         #[test]
@@ -1802,7 +2085,7 @@ done
             // The backstop covers the handshake too, so it is lowered only once
             // the session is up; slow script startup is not what is tested here.
             let adapter = adapter(&script, limits_ms(2000, 20_000));
-            lock_session(&adapter.process).limits.max_call = Duration::from_millis(700);
+            adapter.process.lock().process.limits.max_call = Duration::from_millis(700);
             let mut handle = adapter.spawn(spawn_request(dir.path())).unwrap();
 
             let started = Instant::now();
@@ -1822,20 +2105,27 @@ done
                 text.contains("still going"),
                 "last progress message: {text}"
             );
+            assert!(
+                process_exists(pid_of(dir.path())),
+                "the backstop fails the call, not the plugin"
+            );
+            let text = error_text(handle.status());
+            assert!(text.contains("earlier 'status' call"), "{text}");
             assert!(gone_soon(pid_of(dir.path())), "plugin killed");
         }
 
         #[test]
-        fn session_lock_is_released_and_later_calls_fail_fast_after_a_timeout() {
+        fn session_lock_is_released_and_later_calls_fail_fast_after_a_kill() {
             let dir = tempfile::tempdir().unwrap();
             let script = plugin(dir.path(), r#"    *'"method":"status"'*) sleep 30 ;;"#);
             let adapter = adapter(&script, limits_ms(300, 20_000));
             let mut handle = adapter.spawn(spawn_request(dir.path())).unwrap();
             error_text(handle.status());
+            error_text(handle.status());
 
             // The lock is free (and not poisoned), and the next call neither
             // blocks nor panics: it says the plugin is gone.
-            assert!(adapter.process.try_lock().is_ok());
+            assert!(adapter.process.state.try_lock().is_ok());
             let started = Instant::now();
             let text = error_text(handle.status());
             assert!(started.elapsed() < Duration::from_secs(1), "{text}");
@@ -1966,6 +2256,7 @@ done
             let adapter = adapter(&script, limits_ms(400, 20_000));
             let mut handle = adapter.spawn(spawn_request(dir.path())).unwrap();
             error_text(handle.status());
+            error_text(handle.status());
             let child_pid: libc::pid_t = std::fs::read_to_string(dir.path().join("child-pid"))
                 .unwrap()
                 .trim()
@@ -1999,6 +2290,12 @@ done
             let started = Instant::now();
             let text = error_text(adapter.spawn(request));
             assert!(started.elapsed() < Duration::from_secs(10), "{text}");
+            // The first call fails alone; the plugin that leaves the second
+            // one unanswered as well is killed.
+            let mut second = spawn_request(dir.path());
+            second.env.insert("BIG".into(), "x".repeat(4 * 1024 * 1024));
+            let text2 = error_text(adapter.spawn(second));
+            assert!(started.elapsed() < Duration::from_secs(10), "{text2}");
             assert!(text.contains("'spawn'"), "{text}");
             assert!(
                 text.contains("runtime.plugin_timeouts.spawn_idle_secs"),
@@ -2016,17 +2313,17 @@ done
 
             let session = Arc::clone(&adapter.process);
             let panicked = std::thread::spawn(move || {
-                let _guard = session.lock().unwrap();
+                let _guard = session.state.lock().unwrap();
                 panic!("simulated panic while the session lock is held");
             })
             .join();
             assert!(panicked.is_err());
-            assert!(adapter.process.is_poisoned());
+            assert!(adapter.process.state.is_poisoned());
 
             let text = error_text(handle.status());
             assert!(text.contains("no longer running"), "{text}");
             assert!(text.contains("panicked"), "{text}");
-            assert!(!adapter.process.is_poisoned(), "poison cleared");
+            assert!(!adapter.process.state.is_poisoned(), "poison cleared");
             assert!(gone_soon(pid_of(dir.path())), "plugin stopped, not leaked");
         }
 
@@ -2136,12 +2433,174 @@ done
             let adapter = adapter(&script, limits_ms(300, 20_000));
             let mut handle = adapter.spawn(spawn_request(dir.path())).unwrap();
             error_text(handle.status());
+            error_text(handle.status());
             let pid = pid_of(dir.path());
             let started = Instant::now();
             drop(handle);
             drop(adapter);
             assert!(started.elapsed() < Duration::from_millis(500));
             assert!(!process_exists(pid));
+        }
+
+        /// Answers `status` slowly the first time (`delay` seconds), at once after.
+        fn slow_first_status(dir: &Path, delay: &str) -> PathBuf {
+            let marker = dir.join("seen-status");
+            plugin(
+                dir,
+                &format!(
+                    r#"    *'"method":"status"'*) if [ -e "{m}" ]; then echo '{{"ok":true,"result":{{"state":"running","exit_code":null}}}}'; else touch "{m}"; sleep {delay}; echo '{{"ok":true,"result":{{"state":"exited","exit_code":0}}}}'; fi ;;"#,
+                    m = marker.display()
+                ),
+            )
+        }
+
+        #[test]
+        fn one_slow_call_does_not_end_other_goals_calls() {
+            let dir = tempfile::tempdir().unwrap();
+            let script = slow_first_status(dir.path(), "1.5");
+            let adapter = adapter(&script, limits_ms(1000, 20_000));
+            let mut goal_a = adapter.spawn(spawn_request(dir.path())).unwrap();
+            let mut goal_b = adapter.spawn(spawn_request(dir.path())).unwrap();
+            let pid = pid_of(dir.path());
+
+            let text = error_text(goal_a.status());
+            assert!(text.contains("gave up on this call only"), "{text}");
+
+            // Goal B's call succeeds on the same plugin. It must get its own
+            // answer (`running`), not the late `exited` that belongs to goal A.
+            assert_eq!(goal_b.status().unwrap(), RuntimeStatus::Running);
+            assert!(process_exists(pid), "the plugin was never killed");
+            assert_eq!(pid_of(dir.path()), pid, "and never restarted");
+        }
+
+        #[test]
+        fn a_late_answer_between_calls_is_dropped_not_given_to_the_next_call() {
+            let dir = tempfile::tempdir().unwrap();
+            let script = slow_first_status(dir.path(), "0.8");
+            let adapter = adapter(&script, limits_ms(400, 20_000));
+            let mut goal_a = adapter.spawn(spawn_request(dir.path())).unwrap();
+            let mut goal_b = adapter.spawn(spawn_request(dir.path())).unwrap();
+            error_text(goal_a.status());
+            // Let the late `exited` answer arrive while no call is waiting.
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(goal_b.status().unwrap(), RuntimeStatus::Running);
+        }
+
+        #[test]
+        fn a_killed_plugin_is_replaced_for_the_next_goal_and_old_agents_get_a_restart_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let script = plugin(dir.path(), r#"    *'"method":"status"'*) sleep 30 ;;"#);
+            let adapter = adapter(&script, limits_ms(400, 20_000));
+            let mut goal_a = adapter.spawn(spawn_request(dir.path())).unwrap();
+            let mut goal_b = adapter.spawn(spawn_request(dir.path())).unwrap();
+            let old_pid = pid_of(dir.path());
+
+            error_text(goal_a.status());
+            let text = error_text(goal_b.status());
+            assert!(text.contains("plugin restarted"), "{text}");
+            assert!(gone_soon(old_pid), "stuck plugin killed");
+
+            // The next goal gets a fresh plugin instead of a permanent error.
+            let mut goal_c = adapter.spawn(spawn_request(dir.path())).unwrap();
+            let new_pid = pid_of(dir.path());
+            assert_ne!(new_pid, old_pid, "a new process was started");
+            assert!(process_exists(new_pid));
+            goal_c.stop().unwrap();
+
+            // Goals A and B were running under the old process: their calls
+            // say so at once, and are not sent to the new plugin.
+            let started = Instant::now();
+            let text = error_text(goal_a.stop());
+            assert!(started.elapsed() < Duration::from_secs(1), "{text}");
+            assert!(text.contains("restarted"), "{text}");
+            assert!(text.contains("start the goal again"), "{text}");
+            assert!(error_text(goal_b.stop()).contains("restarted"));
+        }
+
+        #[test]
+        fn a_plugin_that_exited_between_goals_is_replaced_by_the_next_spawn() {
+            let dir = tempfile::tempdir().unwrap();
+            let script = plugin(
+                dir.path(),
+                r#"    *'"method":"stop"'*) echo '{"ok":true,"result":{}}'; exit 0 ;;"#,
+            );
+            let adapter = adapter(&script, limits_ms(5000, 20_000));
+            let mut goal_a = adapter.spawn(spawn_request(dir.path())).unwrap();
+            let old_pid = pid_of(dir.path());
+            goal_a.stop().unwrap();
+            assert!(gone_soon(old_pid), "the plugin exited");
+
+            let mut goal_b = adapter.spawn(spawn_request(dir.path())).unwrap();
+            assert_ne!(pid_of(dir.path()), old_pid);
+            assert_eq!(
+                goal_b.status().unwrap(),
+                RuntimeStatus::Exited { exit_code: Some(0) }
+            );
+        }
+
+        /// The plugin records the `spawn` request it receives.
+        fn recording_plugin(dir: &Path) -> (PathBuf, PathBuf) {
+            let seen = dir.join("spawn-request");
+            let script = plugin(
+                dir,
+                &format!(
+                    r#"    *'"method":"spawn"'*) printf '%s\n' "$line" > "{}"; echo '{{"ok":true,"result":{{"agent_id":"a","pid":null,"transport":{{"type":"stdio"}}}}}}' ;;"#,
+                    seen.display()
+                ),
+            );
+            (script, seen)
+        }
+
+        #[test]
+        fn runtime_options_reach_the_plugin_in_the_spawn_request() {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, seen) = recording_plugin(dir.path());
+            let adapter = adapter(&script, limits_ms(5000, 20_000)).with_options(HashMap::from([
+                (
+                    "image".to_string(),
+                    serde_json::json!("registry.example/agent:1"),
+                ),
+                ("memory_mb".to_string(), serde_json::json!(2048)),
+            ]));
+            adapter.spawn(spawn_request(dir.path())).unwrap();
+
+            let line = std::fs::read_to_string(&seen).unwrap();
+            let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(request["method"], "spawn");
+            assert_eq!(
+                request["params"]["options"],
+                serde_json::json!({"image": "registry.example/agent:1", "memory_mb": 2048})
+            );
+        }
+
+        #[test]
+        fn without_options_the_spawn_request_carries_an_empty_object() {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, seen) = recording_plugin(dir.path());
+            let adapter = adapter(&script, limits_ms(5000, 20_000));
+            adapter.spawn(spawn_request(dir.path())).unwrap();
+            let line = std::fs::read_to_string(&seen).unwrap();
+            let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(request["params"]["options"], serde_json::json!({}));
+        }
+
+        #[test]
+        fn option_and_env_values_never_appear_in_debug_output() {
+            let secret = format!("{}{}", "hunter", "2".repeat(12));
+            let params = SpawnParams {
+                agent_id: "a".into(),
+                command: "agent".into(),
+                args: vec![],
+                env: HashMap::from([("API_TOKEN".to_string(), secret.clone())]),
+                working_dir: "/w".into(),
+                stdin_mode: "null".into(),
+                stdout_mode: "piped".into(),
+                options: serde_json::json!({"registry_password": secret}),
+            };
+            let shown = format!("{params:?}");
+            assert!(!shown.contains(&secret), "{shown}");
+            assert!(shown.contains("registry_password"), "names stay: {shown}");
+            assert!(shown.contains("API_TOKEN"), "names stay: {shown}");
         }
 
         #[test]

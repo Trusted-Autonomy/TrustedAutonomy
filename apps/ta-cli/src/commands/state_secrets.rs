@@ -21,7 +21,6 @@ use ta_mcp_gateway::GatewayConfig;
 
 /// What `ta doctor` needs to know about secrets in the project tree.
 pub struct SecretsSummary {
-    pub posture: Posture,
     pub legacy: Vec<LegacyFinding>,
     /// Files that still carry a live bearer token inside the project tree.
     pub token_files: Vec<PathBuf>,
@@ -46,9 +45,7 @@ impl SecretsSummary {
 }
 
 pub fn summarize(project_root: &Path) -> SecretsSummary {
-    let locator = StateLocator::from_env().ok();
     SecretsSummary {
-        posture: locator.map(|l| Posture::resolve(&l)).unwrap_or_default(),
         legacy: state::legacy_findings(project_root),
         token_files: token_bearing_files(project_root),
         cred_files: plaintext_cred_files(project_root),
@@ -284,7 +281,40 @@ pub fn apply_fix(config: &GatewayConfig) -> anyhow::Result<SecretsFixOutcome> {
             }
         }
     }
-    let problems = report.problems().len() + token_problems;
+    // Daemon tokens: a plaintext entry in the (moved) token file is no longer
+    // accepted. Hash it in place; the secrets stay the same, so no client is
+    // locked out. Reported and audited like the other migrations.
+    let mut token_file_problems = 0usize;
+    let mut hashed = 0usize;
+    let dt_path = ps.daemon_tokens_path();
+    match ta_credentials::daemon_tokens::migrate_file(&dt_path) {
+        Ok(out) if !out.migrated.is_empty() => {
+            hashed = out.migrated.len();
+            println!(
+                "  ok  daemon tokens: {hashed} plaintext token(s) in {} now stored as SHA-256 \
+                 digests only; the secrets are unchanged",
+                dt_path.display()
+            );
+            audit_migration(
+                config,
+                &ps.project_id,
+                &MigrationReport {
+                    items: vec![state::MigrationItem {
+                        name: "daemon-tokens-hashed".to_string(),
+                        from: dt_path.clone(),
+                        to: dt_path.display().to_string(),
+                        status: MigrationStatus::Migrated,
+                    }],
+                },
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            token_file_problems += 1;
+            println!("  FAILED {e}");
+        }
+    }
+    let problems = report.problems().len() + token_problems + token_file_problems;
     if problems > 0 {
         println!(
             "  {problems} item(s) need attention (nothing was deleted that could not be verified). \
@@ -298,7 +328,7 @@ pub fn apply_fix(config: &GatewayConfig) -> anyhow::Result<SecretsFixOutcome> {
         );
     }
     Ok(SecretsFixOutcome {
-        moved: moved + scrubbed,
+        moved: moved + scrubbed + hashed,
         problems,
     })
 }
@@ -451,9 +481,11 @@ pub(crate) fn show_state_with(
     );
     println!(
         "  Posture:          {}",
-        match opts.posture {
-            Posture::Strict => "strict (old-location secrets are refused)",
-            Posture::Default => "default (old-location secrets are read with a warning)",
+        match Posture::resolve(locator) {
+            Posture::Strict => {
+                "strict (the daemon refuses to start when the keychain cannot be read in time)"
+            }
+            Posture::Default => "default (the daemon starts degraded if the keychain is slow)",
         }
     );
     println!(

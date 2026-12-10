@@ -626,7 +626,14 @@ fn gate_and_execute_auto_action(
         requesting_agent_id,
         credential_vault_use_keychain,
     ) {
-        ConnectorAuthorization::Error(e) => return Err(e),
+        ConnectorAuthorization::Error(e) => {
+            let audit_log = state
+                .lock()
+                .map(|s| s.config.audit_log.clone())
+                .unwrap_or_else(|_| workspace_root.join(".ta").join("audit.jsonl"));
+            audit_connector_refusal(&audit_log, requesting_agent_id, params, &e);
+            return Err(e);
+        }
         ConnectorAuthorization::ScopeDeficit {
             connector_id,
             credential_id,
@@ -855,6 +862,68 @@ enum ConnectorAuthorization {
     Error(McpError),
 }
 
+/// Longest underlying error text carried into a connector failure.
+const CONNECTOR_ERROR_DETAIL_MAX: usize = 1000;
+
+/// The underlying error text of a failed connector step, redacted of
+/// credential-shaped strings and bounded in length, so it is safe to return
+/// to the agent and to write to the audit log.
+fn redacted_detail(err: &dyn std::fmt::Display) -> String {
+    let text = crate::secret_redact::redact_text(&err.to_string());
+    if text.chars().count() > CONNECTOR_ERROR_DETAIL_MAX {
+        let cut: String = text.chars().take(CONNECTOR_ERROR_DETAIL_MAX).collect();
+        format!("{cut}...")
+    } else {
+        text
+    }
+}
+
+/// A broker-mediated connector could not be served because a step failed
+/// inside the gateway (vault, broker). Says which step and why, so the owner
+/// can act on it; the cause is redacted.
+fn connector_failure(connector_id: &str, what: &str, cause: &dyn std::fmt::Display) -> McpError {
+    McpError::internal_error(
+        format!(
+            "connector '{connector_id}' is broker_mediated but {what}: {}",
+            redacted_detail(cause)
+        ),
+        None,
+    )
+}
+
+/// Record a refused connector authorization in the audit log, with the same
+/// redacted text the agent receives. A failed write is logged, never hidden.
+fn audit_connector_refusal(
+    audit_log: &Path,
+    agent_id: Option<&str>,
+    params: &ExternalActionParams,
+    refusal: &McpError,
+) {
+    let connector = params.connector.as_deref().unwrap_or("-");
+    let result = ta_audit::AuditLog::open(audit_log).and_then(|mut log| {
+        let mut event = ta_audit::AuditEvent::new(
+            agent_id.unwrap_or("ta-mcp-gateway"),
+            ta_audit::AuditAction::Error,
+        )
+        .with_target(format!("connector://{connector}"))
+        .with_metadata(serde_json::json!({
+            "operation": "connector_authorization_refused",
+            "connector": connector,
+            "action_type": params.action_type,
+            "error": redacted_detail(&refusal.message),
+        }));
+        log.append(&mut event)
+    });
+    if let Err(e) = result {
+        tracing::warn!(
+            audit_log = %audit_log.display(),
+            connector,
+            error = %e,
+            "could not record the refused connector authorization in the audit log"
+        );
+    }
+}
+
 /// Authorize `params.connector` for an auto-policy dispatch and, on
 /// success, resolve the real secret to attach to the gateway's own
 /// outbound call (v0.17.6.3 items 1/2/4).
@@ -907,15 +976,19 @@ fn resolve_connector_authorization(
     };
     let mut cred_config = ta_credentials::CredentialsConfig::for_project(workspace_root);
     cred_config.use_keychain = credential_vault_use_keychain;
-    let Ok(vault) = ta_credentials::FileVault::open(&cred_config) else {
-        return ConnectorAuthorization::Error(McpError::internal_error(
-            format!(
-                "connector '{connector_id}' is broker_mediated but the credential vault at \
-                 {} could not be opened",
-                cred_config.vault_path.display()
-            ),
-            None,
-        ));
+    let vault = match ta_credentials::FileVault::open(&cred_config) {
+        Ok(v) => v,
+        Err(e) => {
+            return ConnectorAuthorization::Error(connector_failure(
+                connector_id,
+                &format!(
+                    "the credential vault at {} could not be opened. Run `ta doctor` for key \
+                     custody details",
+                    cred_config.vault_path.display()
+                ),
+                &e,
+            ));
+        }
     };
 
     // v0.17.6.4: the presented `session_token` is now a biscuit grant minted
@@ -930,17 +1003,19 @@ fn resolve_connector_authorization(
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| workspace_root.join(".ta"));
-    let Ok(broker) = ta_credential_broker::CredentialBroker::open_for_project(workspace_root)
-    else {
-        return ConnectorAuthorization::Error(McpError::internal_error(
-            format!(
-                "connector '{connector_id}' is broker_mediated but the credential broker at \
-                 {} could not be opened. Check that the TA state directory is writable \
-                 (or run `ta doctor`)",
-                broker_dir.display()
-            ),
-            None,
-        ));
+    let broker = match ta_credential_broker::CredentialBroker::open_for_project(workspace_root) {
+        Ok(b) => b,
+        Err(e) => {
+            return ConnectorAuthorization::Error(connector_failure(
+                connector_id,
+                &format!(
+                    "the credential broker at {} could not be opened. Check that the TA state \
+                     directory is writable (or run `ta doctor`)",
+                    broker_dir.display()
+                ),
+                &e,
+            ));
+        }
     };
 
     let grant = match broker.verify(session_token) {
@@ -948,8 +1023,9 @@ fn resolve_connector_authorization(
         Err(e) => {
             return ConnectorAuthorization::Error(McpError::invalid_params(
                 format!(
-                    "session_token for connector '{connector_id}' failed verification: {e} \
-                     (grants expire — mint a fresh one via `ta credentials grant`)"
+                    "session_token for connector '{connector_id}' failed verification: {} \
+                     (grants expire — mint a fresh one via `ta credentials grant`)",
+                    redacted_detail(&e)
                 ),
                 None,
             ));
@@ -973,7 +1049,10 @@ fn resolve_connector_authorization(
         Ok(c) => c,
         Err(e) => {
             return ConnectorAuthorization::Error(McpError::internal_error(
-                format!("failed to resolve credential for connector '{connector_id}': {e}"),
+                format!(
+                    "failed to resolve credential for connector '{connector_id}': {}",
+                    redacted_detail(&e)
+                ),
                 None,
             ));
         }
@@ -1935,6 +2014,69 @@ else:
             "expected an actionable 'session_token is required' error: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn an_unopenable_vault_error_reaches_the_agent_and_the_audit_log() {
+        let dir = tempdir().unwrap();
+        let ta_dir = dir.path().join(".ta");
+        std::fs::create_dir_all(&ta_dir).unwrap();
+        std::fs::write(
+            ta_dir.join("workflow.toml"),
+            b"[actions.\"connector.execute\"]\npolicy = \"auto\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ta_dir.join("connectors.toml"),
+            b"[connectors.paper-trading]\n\
+              credential_name = \"PAPER_API_KEY\"\n\
+              broker_mediated = true\n",
+        )
+        .unwrap();
+        // A plaintext file where the encrypted vault should be: the vault
+        // refuses to open it, and says why.
+        std::fs::write(ta_dir.join("credentials.json"), b"{\"credentials\":[]}").unwrap();
+        write_broker_test_plugin(dir.path());
+        write_routing_decision(dir.path(), "auto");
+
+        let state = make_state(dir.path());
+        let params = ExternalActionParams {
+            action_type: "connector.execute".into(),
+            payload: json!({}),
+            goal_run_id: None,
+            target_uri: None,
+            dry_run: false,
+            budget: None,
+            connector: Some("paper-trading".into()),
+            session_token: Some("any-session-token".into()),
+        };
+
+        let err = handle_external_action(&state, params).unwrap_err();
+        let msg = err.message.to_string();
+        assert!(msg.contains("could not be opened"), "{msg}");
+        assert!(
+            msg.contains("not age-encrypted"),
+            "the vault's own error text must reach the caller: {msg}"
+        );
+        let audit = std::fs::read_to_string(ta_dir.join("audit.jsonl"))
+            .expect("the refusal must be audited");
+        assert!(audit.contains("connector_authorization_refused"), "{audit}");
+        assert!(audit.contains("paper-trading"), "{audit}");
+        assert!(audit.contains("not age-encrypted"), "{audit}");
+    }
+
+    #[test]
+    fn connector_failure_text_is_redacted_and_bounded() {
+        let secret = format!("{}{}", "sk-ant-", "a1B2c3D4".repeat(6));
+        let cause = format!("backend said: token {secret} rejected");
+        let err = connector_failure("paper-trading", "the vault could not be opened", &cause);
+        let msg = err.message.to_string();
+        assert!(!msg.contains(&secret), "a secret leaked: {msg}");
+        assert!(msg.contains("rejected"), "{msg}");
+
+        let long = "x".repeat(CONNECTOR_ERROR_DETAIL_MAX * 3);
+        let detail = redacted_detail(&long);
+        assert!(detail.chars().count() <= CONNECTOR_ERROR_DETAIL_MAX + 3);
     }
 
     #[test]

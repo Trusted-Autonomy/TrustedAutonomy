@@ -52,6 +52,13 @@ pub enum TokenCommands {
         #[arg(long, value_enum, default_value = "daemon")]
         kind: TokenKind,
     },
+    /// Rewrite old plaintext daemon-token entries as SHA-256 digests (one time).
+    /// The secrets stay the same, so clients that hold them keep working.
+    Migrate {
+        /// Only daemon tokens need migrating.
+        #[arg(long, value_enum, default_value = "daemon")]
+        kind: TokenKind,
+    },
     /// Clean up expired approval tokens.
     Cleanup,
 }
@@ -94,6 +101,16 @@ pub fn execute(cmd: &TokenCommands, config: &GatewayConfig) -> anyhow::Result<()
             print!("{report}");
             Ok(())
         }
+        TokenCommands::Migrate { kind } => {
+            if *kind != TokenKind::Daemon {
+                anyhow::bail!(
+                    "only daemon tokens have a plaintext format to migrate. Run `ta token migrate --kind daemon`."
+                );
+            }
+            let path = daemon_tokens_path(&config.workspace_root)?;
+            print!("{}", daemon_migrate(&path, Some(&config.audit_log))?);
+            Ok(())
+        }
         other => {
             let tokens_dir = tokens_dir(&config.workspace_root)?;
             let store = TokenStore::new(&tokens_dir);
@@ -117,26 +134,22 @@ pub fn execute(cmd: &TokenCommands, config: &GatewayConfig) -> anyhow::Result<()
                 }
                 TokenCommands::List { .. } => list_tokens(&store),
                 TokenCommands::Cleanup => cleanup_tokens(&store),
-                TokenCommands::Revoke { .. } => unreachable!("handled above"),
+                TokenCommands::Revoke { .. } | TokenCommands::Migrate { .. } => {
+                    unreachable!("handled above")
+                }
             }
         }
     }
 }
 
-/// The daemon token store in the per-user state directory (the file the
-/// daemon reads). An old-location `.ta/daemon-tokens.json` is used, with a
-/// warning, in the default posture until `ta doctor --fix` moves it.
+/// The daemon token store in the per-user TA state directory (the file the
+/// daemon reads). An old-location `.ta/daemon-tokens.json` is refused under
+/// every posture until `ta doctor --fix` moves it.
 fn daemon_tokens_path(project_root: &Path) -> anyhow::Result<PathBuf> {
-    use ta_credentials::state::{
-        resolve_moved_path, MovedItem, Posture, ProjectState, StateLocator,
-    };
+    use ta_credentials::state::{resolve_moved_path, MovedItem, ProjectState, StateLocator};
     let locator = StateLocator::from_env()?;
     let ps = ProjectState::open(project_root, &locator)?;
-    Ok(resolve_moved_path(
-        &ps,
-        MovedItem::DaemonTokens,
-        Posture::resolve(&locator),
-    )?)
+    Ok(resolve_moved_path(&ps, MovedItem::DaemonTokens)?)
 }
 
 fn audit_daemon_token(audit_log: Option<&Path>, action: AuditAction, rec: &TokenRecord, op: &str) {
@@ -231,7 +244,7 @@ fn daemon_status(r: &TokenRecord, now: chrono::DateTime<chrono::Utc>) -> &'stati
 }
 
 fn daemon_list(path: &Path) -> anyhow::Result<String> {
-    let records = dt::load_file(path).map_err(|e| anyhow::anyhow!(e))?;
+    let records = dt::load_file_raw(path).map_err(|e| anyhow::anyhow!(e))?;
     if records.is_empty() {
         return Ok(format!(
             "No daemon tokens in {}.\nCreate one with: ta token create --kind daemon --scope relay --label <name>\n",
@@ -256,8 +269,8 @@ fn daemon_list(path: &Path) -> anyhow::Result<String> {
                 .map(|e| e.format("%Y-%m-%d %H:%M UTC").to_string())
                 .unwrap_or_else(|| "never".into()),
             r.short_digest(),
-            if r.is_legacy_plaintext() {
-                "  (legacy plaintext entry; replace with a minted token)"
+            if r.carries_plaintext_secret() {
+                "  (plaintext entry: REFUSED, it does not authenticate; run `ta token migrate --kind daemon`)"
             } else {
                 ""
             },
@@ -314,21 +327,59 @@ fn daemon_revoke(path: &Path, key: &str, audit_log: Option<&Path>) -> anyhow::Re
     ))
 }
 
+/// One-time rewrite of old plaintext daemon-token entries to hashed ones.
+/// The secrets stay the same, so no client is locked out.
+fn daemon_migrate(path: &Path, audit_log: Option<&Path>) -> anyhow::Result<String> {
+    let outcome = dt::migrate_file(path).map_err(|e| anyhow::anyhow!(e))?;
+    if outcome.migrated.is_empty() {
+        return Ok(format!(
+            "Nothing to migrate: {} holds no plaintext daemon tokens ({} hashed entr{}).\n",
+            path.display(),
+            outcome.already_hashed,
+            if outcome.already_hashed == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        ));
+    }
+    if let Some(log_path) = audit_log {
+        let result = AuditLog::open(log_path).and_then(|mut log| {
+            let mut event = AuditEvent::new("ta-token", AuditAction::SecretMigration)
+                .with_target("daemon-token://migrate".to_string())
+                .with_metadata(serde_json::json!({
+                    "operation": "migrate-plaintext-to-digest",
+                    "ids": outcome.migrated,
+                    "store": path.display().to_string(),
+                }));
+            log.append(&mut event)
+        });
+        if let Err(e) = result {
+            eprintln!(
+                "[warn] The tokens were migrated but the audit log at {} could not be written ({e}). \
+                 Check the file's permissions.",
+                log_path.display()
+            );
+        }
+    }
+    Ok(format!(
+        "Migrated {} daemon token(s) in {} from plaintext to SHA-256 digests: {}.\n\
+         The secrets are unchanged, so every client that holds one keeps working. \
+         No copy of the plaintext was kept.\n",
+        outcome.migrated.len(),
+        path.display(),
+        outcome.migrated.join(", ")
+    ))
+}
+
 /// Approval tokens live in the per-user TA state directory, not the project
 /// tree, so an agent cannot read them with `../../`. An old-location
-/// `.ta/tokens` is still used (with a warning) in the default posture until
-/// `ta doctor --fix` moves it.
+/// `.ta/tokens` is refused under every posture until `ta doctor --fix` moves it.
 fn tokens_dir(project_root: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
-    use ta_credentials::state::{
-        resolve_moved_path, MovedItem, Posture, ProjectState, StateLocator,
-    };
+    use ta_credentials::state::{resolve_moved_path, MovedItem, ProjectState, StateLocator};
     let locator = StateLocator::from_env()?;
     let ps = ProjectState::open(project_root, &locator)?;
-    Ok(resolve_moved_path(
-        &ps,
-        MovedItem::Tokens,
-        Posture::resolve(&locator),
-    )?)
+    Ok(resolve_moved_path(&ps, MovedItem::Tokens)?)
 }
 
 fn parse_token_duration(s: &str) -> anyhow::Result<chrono::Duration> {
@@ -515,22 +566,63 @@ mod tests {
         assert!(!log.contains(&secret));
     }
 
-    #[test]
-    fn legacy_plaintext_entry_is_preserved_and_listed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = store_path(&dir);
+    const OLD_PLAIN: &str = "ta_old_plain_for_test";
+
+    fn write_plaintext_store(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
-            &path,
-            r#"[{"token":"ta_old_plain","scope":"read","created_at":"2026-01-01T00:00:00Z","label":"old"}]"#,
+            path,
+            format!(
+                r#"[{{"token":"{OLD_PLAIN}","scope":"read","created_at":"2026-01-01T00:00:00Z","label":"old"}}]"#
+            ),
         )
         .unwrap();
-        daemon_create(&path, Some("relay"), Some("new"), None, None).unwrap();
+    }
+
+    #[test]
+    fn a_plaintext_entry_is_listed_as_refused_and_blocks_writers_without_changing_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(&dir);
+        write_plaintext_store(&path);
+        let before = std::fs::read_to_string(&path).unwrap();
         let list = daemon_list(&path).unwrap();
-        assert!(list.contains("legacy plaintext"));
-        assert!(!list.contains("ta_old_plain"));
+        assert!(list.contains("REFUSED"), "{list}");
+        assert!(list.contains("ta token migrate --kind daemon"), "{list}");
+        assert!(!list.contains(OLD_PLAIN));
+        let err = daemon_create(&path, Some("relay"), Some("new"), None, None).unwrap_err();
+        assert!(
+            err.to_string().contains("ta token migrate --kind daemon"),
+            "{err}"
+        );
+        let err = daemon_revoke(&path, "old", None).unwrap_err();
+        assert!(err.to_string().contains("ta token migrate"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn migrate_keeps_the_secret_working_then_create_and_revoke_work_and_it_is_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(&dir);
+        let audit = dir.path().join("audit.jsonl");
+        write_plaintext_store(&path);
+        let report = daemon_migrate(&path, Some(&audit)).unwrap();
+        assert!(report.contains("Migrated 1 daemon token"), "{report}");
+        assert!(!report.contains(OLD_PLAIN));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(OLD_PLAIN), "{raw}");
         let recs = dt::load_file(&path).unwrap();
-        assert!(dt::verify(&recs, "ta_old_plain", chrono::Utc::now()).is_some());
+        assert!(dt::verify(&recs, OLD_PLAIN, chrono::Utc::now()).is_some());
+        let log = std::fs::read_to_string(&audit).unwrap();
+        assert!(log.contains("migrate-plaintext-to-digest"), "{log}");
+        assert!(!log.contains(OLD_PLAIN));
+        // Second run: nothing to do.
+        assert!(daemon_migrate(&path, Some(&audit))
+            .unwrap()
+            .contains("Nothing to migrate"));
+        daemon_create(&path, Some("relay"), Some("new"), None, None).unwrap();
+        daemon_revoke(&path, "old", None).unwrap();
+        let recs = dt::load_file(&path).unwrap();
+        assert!(dt::verify(&recs, OLD_PLAIN, chrono::Utc::now()).is_none());
     }
 
     #[test]

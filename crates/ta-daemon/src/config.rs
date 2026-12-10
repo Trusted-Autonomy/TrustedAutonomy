@@ -1871,10 +1871,14 @@ impl Clone for TokenStore {
 
 impl TokenStore {
     pub fn new(project_root: &Path) -> Self {
-        Self {
+        let store = Self {
             tokens_path: Self::resolve_path(project_root),
             cache: std::sync::Arc::new(std::sync::Mutex::new(TokenCache::default())),
-        }
+        };
+        // Read once at startup so a refused plaintext entry is logged now,
+        // with the migration command, not on the first request.
+        let _ = store.load();
+        store
     }
 
     #[cfg(test)]
@@ -1886,9 +1890,7 @@ impl TokenStore {
     }
 
     fn resolve_path(project_root: &Path) -> PathBuf {
-        use ta_credentials::state::{
-            resolve_moved_path, MovedItem, Posture, ProjectState, StateLocator,
-        };
+        use ta_credentials::state::{resolve_moved_path, MovedItem, ProjectState, StateLocator};
         let locator = match StateLocator::from_env() {
             Ok(l) => l,
             Err(e) => {
@@ -1900,12 +1902,11 @@ impl TokenStore {
                 return project_root.join(".ta").join("daemon-tokens.json");
             }
         };
-        let posture = Posture::resolve(&locator);
         match ProjectState::open(project_root, &locator) {
-            Ok(ps) => match resolve_moved_path(&ps, MovedItem::DaemonTokens, posture) {
+            Ok(ps) => match resolve_moved_path(&ps, MovedItem::DaemonTokens) {
                 Ok(path) => path,
                 Err(e) => {
-                    // Strict posture with an old-location file: do NOT read it.
+                    // An old-location file exists: do NOT read it (any posture).
                     tracing::error!(error = %e, "daemon API tokens unavailable");
                     MovedItem::DaemonTokens.new_path(&ps)
                 }
@@ -1943,9 +1944,21 @@ impl TokenStore {
         tokens
     }
 
+    /// The records the daemon verifies against. An old plaintext entry is
+    /// skipped (it never authenticates) and reported at error level with the
+    /// exact command that fixes it; the hashed entries keep working.
     fn load_from_disk(&self) -> Vec<TokenRecord> {
-        match ta_credentials::daemon_tokens::load_file(&self.tokens_path) {
-            Ok(t) => t,
+        match ta_credentials::daemon_tokens::load_file_for_verify(&self.tokens_path) {
+            Ok((records, refusal)) => {
+                if let Some(refusal) = refusal {
+                    tracing::error!(
+                        path = %self.tokens_path.display(),
+                        command = ta_credentials::daemon_tokens::MIGRATE_COMMAND,
+                        "{refusal}"
+                    );
+                }
+                records
+            }
             Err(e) => {
                 tracing::error!(
                     path = %self.tokens_path.display(),
@@ -1955,6 +1968,13 @@ impl TokenStore {
                 vec![]
             }
         }
+    }
+
+    /// The records a writer must start from: the strict read, so a file that
+    /// holds a plaintext entry (or is unreadable) is never rewritten from a
+    /// partial view of it.
+    fn load_for_write(&self) -> std::io::Result<Vec<TokenRecord>> {
+        ta_credentials::daemon_tokens::load_file(&self.tokens_path).map_err(std::io::Error::other)
     }
 
     /// Persist `records` (digest-only for minted entries) and refresh the cache.
@@ -1982,11 +2002,7 @@ impl TokenStore {
     #[allow(dead_code)]
     pub fn create(&self, scope: TokenScope, label: Option<String>) -> std::io::Result<TokenRecord> {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let mut records = guard
-            .records
-            .clone()
-            .filter(|_| guard.stamp == self.disk_stamp())
-            .unwrap_or_else(|| self.load_from_disk());
+        let mut records = self.load_for_write()?;
 
         let (stored, secret) = ta_credentials::daemon_tokens::mint(scope, label, None);
         records.push(stored.clone());
@@ -2008,11 +2024,7 @@ impl TokenStore {
     #[allow(dead_code)]
     pub fn revoke(&self, token: &str) -> std::io::Result<bool> {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let mut records = guard
-            .records
-            .clone()
-            .filter(|_| guard.stamp == self.disk_stamp())
-            .unwrap_or_else(|| self.load_from_disk());
+        let mut records = self.load_for_write()?;
         let len_before = records.len();
         records.retain(|t| !t.matches(token));
         if records.len() < len_before {
@@ -2735,27 +2747,66 @@ mod tests {
         assert!(raw.contains(&dt::digest_of(&rec.token)));
         assert_eq!(store.validate(&rec.token).unwrap().scope, TokenScope::Relay);
 
-        // An external writer (ta token create) adds expired and revoked
-        // entries, and a legacy plaintext one; the running store sees them.
+        // An external writer (ta token create) adds expired and revoked entries;
+        // the running store sees them.
         let mut records = dt::load_file(&path).unwrap();
         let (expired, expired_secret) =
             dt::mint(TokenScope::Read, None, Some(Duration::minutes(-5)));
         let (mut revoked, revoked_secret) = dt::mint(TokenScope::Write, None, None);
         revoked.revoked_at = Some(chrono::Utc::now());
-        let legacy: TokenRecord = serde_json::from_str(
-            r#"{"token":"ta_legacy_plain","scope":"write","created_at":"2026-01-01T00:00:00Z","label":"old"}"#,
-        )
-        .unwrap();
-        records.extend([expired, revoked, legacy]);
+        records.extend([expired, revoked]);
         dt::save_file(&path, &records).unwrap();
 
         assert!(store.validate(&expired_secret).is_none());
         assert!(store.validate(&revoked_secret).is_none());
+        assert!(store.validate(&rec.token).is_some());
+    }
+
+    #[test]
+    fn token_store_refuses_a_plaintext_entry_but_keeps_hashed_ones_and_never_rewrites_the_file() {
+        use ta_credentials::daemon_tokens as dt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon-tokens.json");
+        let store = TokenStore::with_path(path.clone());
+        let hashed = store
+            .create(TokenScope::Relay, Some("poller".into()))
+            .unwrap();
+
+        // An old-format plaintext entry appears next to the hashed one.
+        let legacy_secret = format!("ta_legacy_{}", "x".repeat(8));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value.as_array_mut().unwrap().push(serde_json::json!({
+            "token": legacy_secret,
+            "scope": "write",
+            "created_at": "2026-01-01T00:00:00Z",
+            "label": "old",
+        }));
+        std::fs::write(&path, value.to_string()).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        assert!(
+            store.validate(&legacy_secret).is_none(),
+            "a plaintext entry must not authenticate"
+        );
+        assert!(
+            store.validate(&hashed.token).is_some(),
+            "hashed tokens keep working"
+        );
+        // Writers refuse instead of rewriting the file from a partial view.
+        let err = store
+            .create(TokenScope::Read, Some("another".into()))
+            .unwrap_err();
+        assert!(err.to_string().contains(dt::MIGRATE_COMMAND), "{err}");
+        assert!(store.revoke(&hashed.token).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // After the migration the same legacy secret works again.
+        dt::migrate_file(&path).unwrap();
         assert_eq!(
-            store.validate("ta_legacy_plain").unwrap().scope,
+            store.validate(&legacy_secret).unwrap().scope,
             TokenScope::Write
         );
-        assert!(store.validate(&rec.token).is_some());
     }
 
     #[test]

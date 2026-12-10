@@ -30,9 +30,7 @@
 // backups of the project tree. The OS sandbox phases (v0.17.12.6 onward) deny
 // the state directory itself.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -82,10 +80,10 @@ pub enum StateError {
         reason: String,
     },
     #[error(
-        "the old-location secret {path} ({what}) is still inside the project tree and the \
-         strict posture refuses it. A copy inside the project is reachable by any agent with \
-         `../../`. Run `ta doctor --fix` to move it to {new_home} (the copy is verified before \
-         the old one is removed), then retry."
+        "the old-location secret {path} ({what}) is still inside the project tree. TA no \
+         longer reads secrets from there under any posture: a copy inside the project is \
+         reachable by any agent with `../../`. Run `ta doctor --fix` to move it to {new_home} \
+         (the copy is verified before the old one is removed), then retry."
     )]
     LegacyRefused {
         path: PathBuf,
@@ -427,13 +425,16 @@ fn human_write(path: &Path, contents: &str) -> Result<(), StateError> {
 
 // ── Posture ────────────────────────────────────────────────────────────────
 
-/// How hard TA is on old-location secrets.
+/// How strictly the daemon treats a secret store it cannot reach at start.
+///
+/// This no longer selects how an old in-project secret is treated: such a copy
+/// is refused under every posture (see [`load_secret`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Posture {
-    /// Keep reading an old-location secret, with a loud warning.
+    /// Start degraded when the OS keychain cannot be read in time.
     #[default]
     Default,
-    /// Refuse any old-location secret.
+    /// Refuse to start when the OS keychain cannot be read in time.
     Strict,
 }
 
@@ -523,7 +524,6 @@ impl ControlSecret {
         match self {
             ControlSecret::VaultKey => CustodyOpts {
                 use_keychain: false,
-                ..opts
             },
             _ => opts,
         }
@@ -557,30 +557,23 @@ impl ControlSecret {
     }
 }
 
-/// Custody options: whether the keychain may be used and how strict to be.
+/// Custody options: whether the keychain may be used.
 #[derive(Debug, Clone, Copy)]
 pub struct CustodyOpts {
     pub use_keychain: bool,
-    pub posture: Posture,
 }
 
 impl CustodyOpts {
-    pub fn from_env(locator: &StateLocator) -> Self {
+    pub fn from_env(_locator: &StateLocator) -> Self {
         Self {
             use_keychain: crate::custody::use_keychain(),
-            posture: Posture::resolve(locator),
         }
     }
-    /// File custody and the default posture: what tests use.
+    /// File custody: what tests use.
     pub fn file_only() -> Self {
         Self {
             use_keychain: false,
-            posture: Posture::Default,
         }
-    }
-    pub fn strict(mut self) -> Self {
-        self.posture = Posture::Strict;
-        self
     }
 }
 
@@ -589,8 +582,6 @@ impl CustodyOpts {
 pub enum SecretOrigin {
     Keychain,
     StateFile(PathBuf),
-    /// The old in-project location (default posture only).
-    Legacy(PathBuf),
 }
 
 impl SecretOrigin {
@@ -598,7 +589,6 @@ impl SecretOrigin {
         match self {
             SecretOrigin::Keychain => "the OS keychain".to_string(),
             SecretOrigin::StateFile(p) => p.display().to_string(),
-            SecretOrigin::Legacy(p) => format!("{} (old in-project location)", p.display()),
         }
     }
 }
@@ -620,32 +610,6 @@ fn secret_file(ps: &ProjectState, which: ControlSecret) -> PathBuf {
 
 fn legacy_secret_file(ps: &ProjectState, which: ControlSecret) -> PathBuf {
     ps.project_root.join(".ta").join(which.legacy_filename())
-}
-
-/// Emit a legacy-location warning once per process per path: on stderr (so a
-/// CLI user sees it without a log subscriber) and as a structured log.
-fn warn_legacy_once(path: &Path, what: &str, new_home: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    let first = seen
-        .lock()
-        .map(|mut s| s.insert(path.to_path_buf()))
-        .unwrap_or(true);
-    if !first {
-        return;
-    }
-    tracing::warn!(
-        path = %path.display(),
-        secret = what,
-        new_home,
-        "control-plane secret is still in the project tree; run `ta doctor --fix` to move it"
-    );
-    eprintln!(
-        "[warn] {what} is still stored inside the project at {}. Any agent that can run `cat ../../` \
-         can read it. It now belongs in {new_home}. Run `ta doctor --fix` to move it safely \
-         (the copy is verified before the old one is removed).",
-        path.display()
-    );
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -712,10 +676,11 @@ fn new_home_text(ps: &ProjectState, which: ControlSecret, opts: CustodyOpts) -> 
     }
 }
 
-/// Load a secret: new home first, then (default posture only) the old
-/// in-project file with a loud warning. The strict posture refuses an
-/// old-location copy even when a new one exists, since the leftover is still
-/// reachable by an agent.
+/// Load a secret from its new home (keychain, then state file). A copy still
+/// inside the project tree is refused under every posture, even when a new
+/// copy exists: the leftover is reachable by an agent, and trusting a key that
+/// an agent could have planted would let it sign for TA. `ta doctor --fix`
+/// moves the old copy (verified) and is the only code that reads it.
 pub fn load_secret(
     ps: &ProjectState,
     which: ControlSecret,
@@ -723,8 +688,7 @@ pub fn load_secret(
 ) -> Result<Option<LoadedSecret>, StateError> {
     let opts = which.custody(opts);
     let legacy_path = legacy_secret_file(ps, which);
-    let legacy_exists = legacy_path.is_file();
-    if legacy_exists && opts.posture == Posture::Strict {
+    if legacy_path.is_file() {
         return Err(StateError::LegacyRefused {
             path: legacy_path,
             what: which.describe().to_string(),
@@ -733,34 +697,14 @@ pub fn load_secret(
     }
     let (found, keychain_error) = read_new_home(ps, which, opts);
     if let Some(found) = found {
-        if legacy_exists {
-            warn_legacy_once(
-                &legacy_path,
-                &format!("a stale copy of {}", which.describe()),
-                &new_home_text(ps, which, opts),
-            );
-        }
         return Ok(Some(found));
     }
     if let Some(reason) = keychain_error {
-        if !legacy_exists {
-            return Err(StateError::KeychainUnavailable {
-                what: which.describe().to_string(),
-                item: format!("{KEYRING_SERVICE}/{}", keychain_user(ps, which)),
-                reason,
-            });
-        }
-    }
-    if legacy_exists {
-        warn_legacy_once(
-            &legacy_path,
-            which.describe(),
-            &new_home_text(ps, which, opts),
-        );
-        return Ok(read_trimmed(&legacy_path).map(|value| LoadedSecret {
-            value,
-            origin: SecretOrigin::Legacy(legacy_path),
-        }));
+        return Err(StateError::KeychainUnavailable {
+            what: which.describe().to_string(),
+            item: format!("{KEYRING_SERVICE}/{}", keychain_user(ps, which)),
+            reason,
+        });
     }
     Ok(None)
 }
@@ -903,29 +847,20 @@ impl MovedItem {
     }
 }
 
-/// Resolve where to read or write a moved item right now. The new home when
-/// it exists or nothing old exists; the old location (with a warning) only in
-/// the default posture and only when the new home has nothing.
-pub fn resolve_moved_path(
-    ps: &ProjectState,
-    item: MovedItem,
-    posture: Posture,
-) -> Result<PathBuf, StateError> {
+/// Resolve where to read or write a moved item. Always the new home in the
+/// state directory. A leftover in the old in-project location is refused (it
+/// is never read, under any posture) until `ta doctor --fix` moves it.
+pub fn resolve_moved_path(ps: &ProjectState, item: MovedItem) -> Result<PathBuf, StateError> {
     let new = item.new_path(ps);
     let legacy = item.legacy_path(ps);
-    let legacy_exists = legacy.exists();
-    if legacy_exists && posture == Posture::Strict {
+    if legacy.exists() {
         return Err(StateError::LegacyRefused {
             path: legacy,
             what: item.describe().to_string(),
             new_home: new.display().to_string(),
         });
     }
-    if new.exists() || !legacy_exists {
-        return Ok(new);
-    }
-    warn_legacy_once(&legacy, item.describe(), &new.display().to_string());
-    Ok(legacy)
+    Ok(new)
 }
 
 // ── Startup posture check ──────────────────────────────────────────────────
@@ -962,10 +897,11 @@ pub fn legacy_findings(project_root: &Path) -> Vec<LegacyFinding> {
     out
 }
 
-/// Daemon startup check. In the default posture each old-location secret is
-/// warned about; under `strict` the daemon must refuse to start, and this
-/// returns the refusal text (what, where, and the fix).
-pub fn startup_check(project_root: &Path, posture: Posture) -> Result<(), String> {
+/// Daemon startup check. A control-plane secret still inside the project tree
+/// is refused under every posture: the daemon must not start (it would either
+/// read the copy an agent can reach, or fail later with a less clear message).
+/// Returns the refusal text (what, where, and the fix).
+pub fn startup_check(project_root: &Path) -> Result<(), String> {
     let findings = legacy_findings(project_root);
     if findings.is_empty() {
         return Ok(());
@@ -975,21 +911,12 @@ pub fn startup_check(project_root: &Path, posture: Posture) -> Result<(), String
         .map(|f| format!("{} ({})", f.path.display(), f.what))
         .collect::<Vec<_>>()
         .join("; ");
-    match posture {
-        Posture::Strict => Err(format!(
-            "the strict posture refuses control-plane secrets inside the project tree: {list}. \
-             Any agent can read these with `../../`. Run `ta doctor --fix` to move them to the TA \
-             state directory (copies are verified before the old ones are removed), then start \
-             the daemon again."
-        )),
-        Posture::Default => {
-            tracing::warn!(
-                project = %project_root.display(),
-                "control-plane secrets are still inside the project tree: {list}. Run `ta doctor --fix` to move them out"
-            );
-            Ok(())
-        }
-    }
+    Err(format!(
+        "control-plane secrets are still inside the project tree: {list}. TA no longer reads \
+         them from there (any agent can read them with `../../`). Run `ta doctor --fix` to move \
+         them to the TA state directory (copies are verified before the old ones are removed), \
+         then start the daemon again."
+    ))
 }
 
 // ── Migration ──────────────────────────────────────────────────────────────
@@ -1480,43 +1407,76 @@ mod tests {
     }
 
     #[test]
-    fn default_posture_reads_legacy_key_and_strict_refuses_it() {
+    fn an_in_project_key_is_never_read_and_never_replaced() {
         let (p, _s, loc) = fixture();
         let ps = ProjectState::open(p.path(), &loc).unwrap();
-        std::fs::write(p.path().join(".ta/audit.key"), "legacyvalue\n").unwrap();
-        let got = load_secret(&ps, ControlSecret::AuditKey, CustodyOpts::file_only())
-            .unwrap()
-            .unwrap();
-        assert_eq!(got.value, "legacyvalue");
-        assert!(matches!(got.origin, SecretOrigin::Legacy(_)));
-        let err = load_secret(
-            &ps,
-            ControlSecret::AuditKey,
-            CustodyOpts::file_only().strict(),
-        )
-        .unwrap_err()
-        .to_string();
+        let legacy = p.path().join(".ta/audit.key");
+        std::fs::write(&legacy, "plantedvalue\n").unwrap();
+        let opts = CustodyOpts::file_only();
+        let err = load_secret(&ps, ControlSecret::AuditKey, opts)
+            .expect_err("an old-location key must be refused, not read")
+            .to_string();
         assert!(err.contains("ta doctor --fix"), "{err}");
-        assert!(err.contains("strict"), "{err}");
+        assert!(err.contains("audit.key"), "{err}");
+        // Refusing must not fall through to minting a replacement key either.
+        let created =
+            load_or_create_secret(&ps, ControlSecret::AuditKey, opts, || "fresh".to_string());
+        assert!(created.is_err());
+        assert!(
+            !secret_file(&ps, ControlSecret::AuditKey).exists(),
+            "no new key may be created while an old one is unresolved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&legacy).unwrap(),
+            "plantedvalue\n",
+            "refusing must not touch the old file"
+        );
     }
 
     #[test]
-    fn strict_also_refuses_a_stale_legacy_copy_next_to_a_new_key() {
+    fn a_stale_in_project_copy_is_refused_even_next_to_a_new_key() {
         let (p, _s, loc) = fixture();
         let ps = ProjectState::open(p.path(), &loc).unwrap();
         store_secret(&ps, ControlSecret::AuditKey, "v", CustodyOpts::file_only()).unwrap();
         std::fs::write(p.path().join(".ta/audit.key"), "v").unwrap();
-        assert!(load_secret(
-            &ps,
-            ControlSecret::AuditKey,
-            CustodyOpts::file_only().strict()
-        )
-        .is_err());
-        // Default posture prefers the new copy.
-        let got = load_secret(&ps, ControlSecret::AuditKey, CustodyOpts::file_only())
+        assert!(load_secret(&ps, ControlSecret::AuditKey, CustodyOpts::file_only()).is_err());
+    }
+
+    #[test]
+    fn doctor_migration_moves_an_in_project_key_so_it_loads_again() {
+        let (p, _s, loc) = fixture();
+        let ps = ProjectState::open(p.path(), &loc).unwrap();
+        let opts = CustodyOpts::file_only();
+        std::fs::write(p.path().join(".ta/audit.key"), "keep-this-value\n").unwrap();
+        assert!(load_secret(&ps, ControlSecret::AuditKey, opts).is_err());
+        let report = migrate_project(&ps, opts);
+        assert!(report.problems().is_empty(), "{:?}", report.problems());
+        let got = load_secret(&ps, ControlSecret::AuditKey, opts)
             .unwrap()
             .unwrap();
+        assert_eq!(
+            got.value, "keep-this-value",
+            "the same key survives the move"
+        );
         assert!(matches!(got.origin, SecretOrigin::StateFile(_)));
+        assert!(!p.path().join(".ta/audit.key").exists());
+    }
+
+    #[test]
+    fn an_in_project_daemon_token_file_is_refused_until_it_is_moved() {
+        let (p, _s, loc) = fixture();
+        let ps = ProjectState::open(p.path(), &loc).unwrap();
+        std::fs::write(p.path().join(".ta/daemon-tokens.json"), "[]").unwrap();
+        let err = resolve_moved_path(&ps, MovedItem::DaemonTokens)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ta doctor --fix"), "{err}");
+        let report = migrate_project(&ps, CustodyOpts::file_only());
+        assert!(report.problems().is_empty(), "{:?}", report.problems());
+        assert_eq!(
+            resolve_moved_path(&ps, MovedItem::DaemonTokens).unwrap(),
+            ps.daemon_tokens_path()
+        );
     }
 
     /// Old-layout fixture: every control-plane secret in the project tree.
@@ -1593,10 +1553,9 @@ mod tests {
                 .value,
             "audit-key-sentinel"
         );
-        // Strict now has nothing to refuse.
-        assert!(load_secret(&ps, ControlSecret::AuditKey, opts.strict())
-            .unwrap()
-            .is_some());
+        // The old locations are gone, so nothing is refused any more.
+        assert!(startup_check(p.path()).is_ok());
+        assert!(resolve_moved_path(&ps, MovedItem::DaemonTokens).is_ok());
     }
 
     #[test]
@@ -1646,15 +1605,11 @@ mod tests {
     }
 
     #[test]
-    fn startup_check_warns_by_default_and_refuses_under_strict() {
+    fn startup_check_refuses_every_in_project_secret_and_names_the_fix() {
         let (p, _s, _loc) = fixture();
-        assert!(
-            startup_check(p.path(), Posture::Strict).is_ok(),
-            "clean tree"
-        );
+        assert!(startup_check(p.path()).is_ok(), "clean tree");
         old_layout(p.path());
-        assert!(startup_check(p.path(), Posture::Default).is_ok());
-        let err = startup_check(p.path(), Posture::Strict).unwrap_err();
+        let err = startup_check(p.path()).unwrap_err();
         assert!(
             err.contains("broker_root.key") && err.contains("ta doctor --fix"),
             "{err}"
@@ -1663,12 +1618,11 @@ mod tests {
     }
 
     #[test]
-    fn strict_startup_refuses_the_vault_key_in_the_project_tree() {
+    fn startup_refuses_the_vault_key_in_the_project_tree() {
         let (p, _s, _loc) = fixture();
         std::fs::create_dir_all(p.path().join(".ta")).unwrap();
         std::fs::write(p.path().join(".ta/credentials.key"), "AGE-SECRET-KEY-1X").unwrap();
-        assert!(startup_check(p.path(), Posture::Default).is_ok());
-        let err = startup_check(p.path(), Posture::Strict).unwrap_err();
+        let err = startup_check(p.path()).unwrap_err();
         assert!(
             err.contains("credentials.key") && err.contains("ta doctor --fix"),
             "{err}"

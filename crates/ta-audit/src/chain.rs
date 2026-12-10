@@ -39,8 +39,8 @@ fn state_err(e: StateError) -> AuditError {
 
 /// The per-project audit HMAC key. It lives in the daemon-only state
 /// directory (OS keychain or an owner-only file there), not next to the log
-/// it signs. A legacy `.ta/audit.key` is still read in the default posture,
-/// with a loud warning, and refused under `strict`.
+/// it signs. A legacy `.ta/audit.key` is refused under every posture (it is
+/// reachable by an agent); `ta doctor --fix` moves it with a verified copy.
 pub struct AuditHmacKey {
     raw: Vec<u8>,
     path: PathBuf,
@@ -79,8 +79,8 @@ impl AuditHmacKey {
         project_root.join(".ta").join("audit.key")
     }
 
-    /// Load the project's audit key from the state directory (or the legacy
-    /// location in the default posture). `Ok(None)` when no key exists.
+    /// Load the project's audit key from the state directory. An old in-project
+    /// copy is refused with an error that names `ta doctor --fix`. `Ok(None)` when no key exists.
     pub fn load_for_project(project_root: &Path) -> Result<Option<Self>, AuditError> {
         let locator = StateLocator::from_env().map_err(state_err)?;
         let Some(ps) = ProjectState::locate(project_root, &locator).map_err(state_err)? else {

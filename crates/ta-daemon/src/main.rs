@@ -267,15 +267,15 @@ async fn main() -> Result<()> {
     }
 
     // Control-plane secrets belong in the per-user state directory, not the
-    // project tree. Warn about old-location copies; refuse under `strict`.
+    // project tree. An old-location copy is refused under every posture;
+    // `ta doctor --fix` moves it.
     let posture = {
         let locator = ta_credentials::state::StateLocator::from_env()
             .map_err(|e| anyhow::anyhow!("Refusing to start: {e}"))?;
-        let posture = ta_credentials::state::Posture::resolve(&locator);
-        if let Err(e) = ta_credentials::state::startup_check(&project_root, posture) {
+        if let Err(e) = ta_credentials::state::startup_check(&project_root) {
             anyhow::bail!("Refusing to start: {e}");
         }
-        posture
+        ta_credentials::state::Posture::resolve(&locator)
     };
 
     // Read every keychain item this daemon needs NOW, on a blocking thread

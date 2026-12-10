@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use ta_credential_broker::CredentialBroker;
 use ta_credentials::keychain::{self, KeychainBackend, CONTROL_PLANE_SERVICE};
-use ta_credentials::state::{ControlSecret, CustodyOpts, Posture, ProjectState, StateLocator};
+use ta_credentials::state::{ControlSecret, CustodyOpts, ProjectState, StateLocator};
 use ta_credentials::{CredentialVault, CredentialsConfig, FileVault};
 
 /// The keychain state is process-wide; serialize the tests in this binary.
@@ -52,10 +52,7 @@ impl KeychainBackend for PanicAfterStartup {
 }
 
 fn keychain_opts() -> CustodyOpts {
-    CustodyOpts {
-        use_keychain: true,
-        posture: Posture::Default,
-    }
+    CustodyOpts { use_keychain: true }
 }
 
 #[test]

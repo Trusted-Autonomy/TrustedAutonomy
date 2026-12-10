@@ -593,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn old_location_key_still_verifies_in_default_posture_and_strict_refuses_it() {
+    fn old_location_key_is_refused_under_every_posture_until_it_is_migrated() {
         let project = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
         let loc = StateLocator::at(state.path());
@@ -604,17 +604,21 @@ mod tests {
         let g = old
             .grant(Uuid::new_v4(), "agent", vec!["s".into()], 60)
             .unwrap();
-        let broker = CredentialBroker::open_with_state(&ta, &ps, CustodyOpts::file_only()).unwrap();
-        broker.verify(&g.token).unwrap();
-        assert!(
-            ta.join("broker_root.key").exists(),
-            "reading must not move it"
-        );
-        let err = CredentialBroker::open_with_state(&ta, &ps, CustodyOpts::file_only().strict())
+        let err = CredentialBroker::open_with_state(&ta, &ps, CustodyOpts::file_only())
             .err()
-            .expect("strict must refuse")
+            .expect("an in-project key must be refused, not read")
             .to_string();
         assert!(err.contains("ta doctor --fix"), "{err}");
+        assert!(
+            ta.join("broker_root.key").exists(),
+            "refusing must not move or delete it"
+        );
+        // The documented fix moves the key, and the old grant verifies again.
+        let report = ta_credentials::state::migrate_project(&ps, CustodyOpts::file_only());
+        assert!(report.problems().is_empty(), "{:?}", report.problems());
+        let broker = CredentialBroker::open_with_state(&ta, &ps, CustodyOpts::file_only()).unwrap();
+        broker.verify(&g.token).unwrap();
+        assert!(!ta.join("broker_root.key").exists());
     }
 
     #[test]

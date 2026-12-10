@@ -886,7 +886,8 @@ fn ledger_verify(
     }
 
     // Load the HMAC key if the project has one (high-security projects). It
-    // lives in the state directory; an old in-project copy is read with a warning.
+    // lives in the state directory; an old in-project copy is refused with an
+    // error that names `ta doctor --fix`.
     let hmac_key = ta_audit::AuditHmacKey::load_for_project(&config.workspace_root);
 
     let plan = if skip_checkpoints {

@@ -44,7 +44,7 @@ use crate::plugin::{ExternalRuntimeAdapter, PluginTimeouts};
 /// Runtime selection embedded in agent/workflow configuration.
 ///
 /// Deserialised from agent YAML or daemon.toml `[agents.<id>.runtime]` blocks.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
     /// Which runtime backend to use.
     ///
@@ -53,11 +53,16 @@ pub struct RuntimeConfig {
     #[serde(default = "default_runtime_name")]
     pub name: String,
 
-    /// Optional backend-specific options forwarded to the adapter.
+    /// Optional backend-specific options forwarded to the runtime plugin in
+    /// the `options` field of its `spawn` request (see `plugin.rs`). The
+    /// built-in `process` runtime ignores them.
     ///
     /// For OCI: `image`, `registry`, `pull_policy`, `mounts`…
     /// For VM:  `machine_type`, `vcpus`, `memory_mb`…
-    /// For process: currently unused (reserved for future cgroup config).
+    ///
+    /// Values may carry secrets (a registry password, a token), so `Debug`
+    /// and [`RuntimeConfig::redacted`] show the option names only, never the
+    /// values. Anything that logs or audits a config must use one of those.
     #[serde(default)]
     pub options: HashMap<String, serde_json::Value>,
 
@@ -78,6 +83,9 @@ fn default_runtime_name() -> String {
     "process".to_string()
 }
 
+/// What replaces an option value in `Debug` output and audit records.
+pub const REDACTED_OPTION_VALUE: &str = "[redacted]";
+
 impl RuntimeConfig {
     /// Convenience constructor for the default bare-process runtime.
     pub fn bare_process() -> Self {
@@ -86,6 +94,44 @@ impl RuntimeConfig {
             options: HashMap::new(),
             plugin_timeouts: PluginTimeouts::default(),
         }
+    }
+
+    /// This config as JSON that is safe to log or put in an audit record:
+    /// every option value is replaced by [`REDACTED_OPTION_VALUE`], the option
+    /// names stay.
+    pub fn redacted(&self) -> serde_json::Value {
+        let mut keys: Vec<&String> = self.options.keys().collect();
+        keys.sort();
+        let options: serde_json::Map<String, serde_json::Value> = keys
+            .into_iter()
+            .map(|k| {
+                (
+                    k.clone(),
+                    serde_json::Value::String(REDACTED_OPTION_VALUE.to_string()),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "name": self.name,
+            "options": options,
+            "plugin_timeouts": self.plugin_timeouts,
+        })
+    }
+}
+
+impl std::fmt::Debug for RuntimeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut keys: Vec<&String> = self.options.keys().collect();
+        keys.sort();
+        let options: std::collections::BTreeMap<&String, &str> = keys
+            .into_iter()
+            .map(|k| (k, REDACTED_OPTION_VALUE))
+            .collect();
+        f.debug_struct("RuntimeConfig")
+            .field("name", &self.name)
+            .field("options", &options)
+            .field("plugin_timeouts", &self.plugin_timeouts)
+            .finish()
     }
 }
 
@@ -105,6 +151,8 @@ pub struct RuntimeRegistry {
     plugin_dirs: Vec<PathBuf>,
     /// Deadlines for the plugins started by `resolve()`.
     plugin_timeouts: PluginTimeouts,
+    /// `runtime.options`, sent to every plugin this registry starts.
+    options: HashMap<String, serde_json::Value>,
 }
 
 impl RuntimeRegistry {
@@ -114,6 +162,7 @@ impl RuntimeRegistry {
             adapters: HashMap::new(),
             plugin_dirs: Vec::new(),
             plugin_timeouts: PluginTimeouts::default(),
+            options: HashMap::new(),
         };
         reg.register(Arc::new(BareProcessRuntime::new()));
         reg
@@ -133,6 +182,13 @@ impl RuntimeRegistry {
     /// agent's `runtime.plugin_timeouts`).
     pub fn with_plugin_timeouts(mut self, timeouts: PluginTimeouts) -> Self {
         self.plugin_timeouts = timeouts;
+        self
+    }
+
+    /// The agent's `runtime.options`, sent to every plugin this registry
+    /// starts in the `options` field of its `spawn` request.
+    pub fn with_options(mut self, options: HashMap<String, serde_json::Value>) -> Self {
+        self.options = options;
         self
     }
 
@@ -181,7 +237,7 @@ impl RuntimeRegistry {
                     name,
                     &self.plugin_timeouts,
                 ) {
-                    Ok(adapter) => return Ok(Arc::new(adapter)),
+                    Ok(adapter) => return Ok(Arc::new(adapter.with_options(self.options.clone()))),
                     Err(e) => note_failure("in a plugin directory", &candidate, e),
                 }
             }
@@ -191,7 +247,7 @@ impl RuntimeRegistry {
         if let Ok(path) = which::which(&binary_name) {
             debug!(path = %path.display(), "Found runtime plugin on $PATH");
             match ExternalRuntimeAdapter::new_with_timeouts(&path, name, &self.plugin_timeouts) {
-                Ok(adapter) => return Ok(Arc::new(adapter)),
+                Ok(adapter) => return Ok(Arc::new(adapter.with_options(self.options.clone()))),
                 Err(e) => note_failure("on $PATH", &path, e),
             }
         }
@@ -369,6 +425,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn debug_and_redacted_show_option_names_but_never_values() {
+        let secret = format!("{}{}", "s3cret-", "9".repeat(10));
+        let cfg = RuntimeConfig {
+            name: "oci".into(),
+            options: HashMap::from([
+                ("registry_password".to_string(), serde_json::json!(secret)),
+                (
+                    "auth".to_string(),
+                    serde_json::json!({"token": secret.clone()}),
+                ),
+            ]),
+            plugin_timeouts: PluginTimeouts::default(),
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains(&secret), "{debug}");
+        assert!(
+            debug.contains("registry_password") && debug.contains("auth"),
+            "{debug}"
+        );
+        // A struct that embeds the config inherits the redaction.
+        let nested = format!("{:?}", Some(&cfg));
+        assert!(!nested.contains(&secret), "{nested}");
+
+        let audit = cfg.redacted().to_string();
+        assert!(!audit.contains(&secret), "{audit}");
+        assert!(audit.contains("registry_password"), "{audit}");
+        assert_eq!(cfg.redacted()["options"]["auth"], REDACTED_OPTION_VALUE);
+        // Redaction is for logs: the real config still round-trips.
+        let round: RuntimeConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            round.options["registry_password"],
+            serde_json::json!(secret)
+        );
+    }
+
     #[cfg(unix)]
     mod plugin_failures {
         use super::*;
@@ -378,6 +471,50 @@ mod tests {
             let path = dir.join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        #[test]
+        fn registry_forwards_runtime_options_to_the_plugin_spawn_request() {
+            let dir = tempfile::tempdir().unwrap();
+            let seen = dir.path().join("spawn-request");
+            script(
+                dir.path(),
+                "ta-runtime-opt",
+                &format!(
+                    r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"handshake"'*) echo '{{"ok":true,"result":{{"protocol_version":1,"plugin_version":"t","capabilities":[]}}}}' ;;
+    *'"method":"spawn"'*) printf '%s\n' "$line" > "{}"; echo '{{"ok":true,"result":{{"agent_id":"a","pid":null,"transport":{{"type":"stdio"}}}}}}' ;;
+    *'"method":"shutdown"'*) echo '{{"ok":true,"result":{{}}}}'; exit 0 ;;
+    *) echo '{{"ok":true,"result":{{}}}}' ;;
+  esac
+done"#,
+                    seen.display()
+                ),
+            );
+            let mut reg = RuntimeRegistry::new().with_options(HashMap::from([(
+                "image".to_string(),
+                serde_json::json!("registry.example/agent:2"),
+            )]));
+            reg.add_plugin_dir(dir.path());
+            let runtime = reg.resolve("opt").expect("plugin resolves");
+            runtime
+                .spawn(crate::adapter::SpawnRequest {
+                    command: "agent".into(),
+                    args: vec![],
+                    env: HashMap::new(),
+                    working_dir: dir.path().to_path_buf(),
+                    stdin_mode: crate::adapter::StdinMode::Null,
+                    stdout_mode: crate::adapter::StdoutMode::Piped,
+                    clear_env: false,
+                })
+                .expect("spawn succeeds");
+            let line = std::fs::read_to_string(&seen).unwrap();
+            let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(
+                request["params"]["options"],
+                serde_json::json!({"image": "registry.example/agent:2"})
+            );
         }
 
         #[test]

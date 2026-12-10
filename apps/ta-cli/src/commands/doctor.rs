@@ -351,9 +351,9 @@ fn check_state_dir_with(d: &ta_credentials::state_dir::Diagnosis) -> CheckResult
 }
 
 /// Old-location keys, tokens and NATS data inside the project tree, or bearer
-/// tokens left in team-session state. Fails under the `strict` posture.
+/// tokens left in team-session state. Fails when TA would refuse to read an
+/// old-location key or file (every posture); other findings warn.
 fn check_control_plane_secrets(config: &GatewayConfig) -> CheckResult {
-    use ta_credentials::state::Posture;
     let summary = super::state_secrets::summarize(&config.workspace_root);
     if summary.is_clean() {
         return CheckResult::ok(
@@ -397,10 +397,13 @@ fn check_control_plane_secrets(config: &GatewayConfig) -> CheckResult {
         fix.push('\n');
         fix.push_str(&unignored_cred_fix(&unignored));
     }
-    if summary.posture == Posture::Strict {
-        CheckResult::fail("secrets", detail, fix)
-    } else {
+    // TA refuses to read an old-location key, token file or NATS directory
+    // under every posture, so those findings are failures, not warnings. A
+    // plaintext `*.cred` file or a team-session token is only a warning.
+    if summary.legacy.is_empty() {
         CheckResult::warn("secrets", detail, fix)
+    } else {
+        CheckResult::fail("secrets", detail, fix)
     }
 }
 
@@ -2728,22 +2731,16 @@ fn check_credential_vault_key_custody_with(
             "encrypted at rest; key held in the OS keychain",
         ),
         Some(ta_credentials::KeyCustody::InProjectFile(path)) => {
-            use ta_credentials::state::{Posture, StateLocator};
             let detail = format!(
                 "the vault's encryption key {} sits next to the vault inside the project \
-                 tree, so any agent that can read the project can decrypt every credential",
+                 tree, so any agent that can read the project can decrypt every credential. \
+                 TA no longer reads the key from there, so the vault will not open until it \
+                 is moved",
                 path.display()
             );
             let fix = "Run: ta doctor --fix --only secrets   (moves the key to the per-user state \
                        directory with a verified copy before removing this one)";
-            if StateLocator::from_env()
-                .map(|l| Posture::resolve(&l) == Posture::Strict)
-                .unwrap_or(false)
-            {
-                CheckResult::fail("Credential vault", detail, fix)
-            } else {
-                CheckResult::warn("Credential vault", detail, fix)
-            }
+            CheckResult::fail("Credential vault", detail, fix)
         }
         Some(ta_credentials::KeyCustody::FallbackFile(path)) => CheckResult::warn(
             "Credential vault",
