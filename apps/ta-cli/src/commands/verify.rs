@@ -198,6 +198,119 @@ fn run_verification_in_staging_with(
     })
 }
 
+/// The longest a workflow gate or golden check may run, however much progress it shows.
+/// These run a whole build and test of the tree, so the ceiling is high; the limit that
+/// ends a stuck command is the no-output one (`[verify] no_output_timeout_secs`).
+const AD_HOC_GATE_CEILING: Duration = Duration::from_secs(6 * 3600);
+
+/// Runs commands the owner (or a workflow definition) wrote against a goal's staging
+/// directory, outside the `[verify]` command list: the serial-phase and wave gates of
+/// `ta run --workflow`, and the check command of `ta golden`.
+///
+/// Same path as `[verify]`: in the OS sandbox unless the project's
+/// `[verify] unsandboxed = true`, a refusal audited as `gate://<goal>/<what>` and
+/// never replaced by a host run. The `[verify]` settings are read from the owner's
+/// project, never from the staging copy.
+pub(crate) struct AdHocGates<'a> {
+    gateway: &'a GatewayConfig,
+    goal_id: String,
+    what: &'static str,
+    verify: VerifyConfig,
+    provider: SandboxProvider,
+    announced: std::cell::Cell<bool>,
+}
+
+impl<'a> AdHocGates<'a> {
+    /// Gates for goal `goal_id` of `gateway`'s project, with that project's `[verify]`
+    /// settings. A project file that cannot be parsed is reported and gives the
+    /// defaults: sandbox on, no network, no opt-out.
+    pub(crate) fn new(
+        gateway: &'a GatewayConfig,
+        goal_id: impl ToString,
+        what: &'static str,
+    ) -> Self {
+        let verify = load_trusted_workflow(&gateway.workspace_root).verify;
+        Self::with(
+            gateway,
+            goal_id,
+            what,
+            verify,
+            verify_sandbox::detect_provider(),
+        )
+    }
+
+    pub(crate) fn with(
+        gateway: &'a GatewayConfig,
+        goal_id: impl ToString,
+        what: &'static str,
+        verify: VerifyConfig,
+        provider: SandboxProvider,
+    ) -> Self {
+        Self {
+            gateway,
+            goal_id: goal_id.to_string(),
+            what,
+            verify,
+            provider,
+            announced: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Run `command` (a shell line) with `staging` as its working directory.
+    pub(crate) fn run_command(&self, staging: &Path, command: &str) -> GateRun {
+        let ctx = GateContext::for_goal(self.gateway, &self.goal_id, staging);
+        if !self.announced.replace(true) {
+            announce_gate(&ctx, &self.verify, self.what);
+            println!("  Gates run {}.", mode_line(&self.verify, &self.provider));
+        }
+        let limits = CommandLimits {
+            timeout: AD_HOC_GATE_CEILING,
+            no_output_timeout: self
+                .verify
+                .command_no_output_timeout(&VerifyCommand {
+                    run: command.to_string(),
+                    timeout_secs: None,
+                    no_output_timeout_secs: None,
+                })
+                .map(Duration::from_secs),
+            heartbeat_interval: Duration::from_secs(self.verify.heartbeat_interval_secs.max(1)),
+        };
+        run_gate_command(
+            &ctx,
+            &self.verify,
+            self.what,
+            command,
+            command,
+            &limits,
+            (1, 1),
+            self.provider.clone(),
+        )
+    }
+}
+
+impl ta_workflow::GateRunner for AdHocGates<'_> {
+    fn run(
+        &self,
+        gate: &ta_workflow::WorkflowGate,
+        staging_dir: &Path,
+    ) -> Result<ta_workflow::GateResult, ta_workflow::GateError> {
+        let (passed, exit_code, output, elapsed) = match self
+            .run_command(staging_dir, &gate.command_str())
+        {
+            GateRun::Done(out) => (out.success, out.exit_code, out.combined_output, out.elapsed),
+            GateRun::Aborted(why) => (false, None, why, Duration::ZERO),
+            GateRun::Refused(why) => return Err(ta_workflow::GateError::Refused(why)),
+        };
+        Ok(ta_workflow::GateResult {
+            gate: gate.clone(),
+            passed,
+            exit_code,
+            output,
+            elapsed_secs: elapsed.as_secs_f64(),
+        })
+    }
+}
+
 /// The longest a `required_checks` command may run, however much progress it shows.
 const REQUIRED_CHECK_CEILING: Duration = Duration::from_secs(3600);
 
@@ -2409,5 +2522,152 @@ mod tests {
         assert!(r.refused);
         assert!(ta_policy::document::removed_verify_keys_seen()
             .contains(&"verify_allow_network".to_string()));
+    }
+
+    // ── Workflow gates (`ta run --workflow`, wave integration gates) ──────────────
+
+    #[cfg(unix)]
+    fn workflow_gate(command: &str) -> ta_workflow::WorkflowGate {
+        ta_workflow::WorkflowGate::Custom {
+            command: command.to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn unsandboxed_cfg() -> VerifyConfig {
+        VerifyConfig {
+            unsandboxed: true,
+            ..VerifyConfig::default()
+        }
+    }
+
+    /// Whether this host can run a sandboxed workflow gate. Skips (or fails when
+    /// `TA_REQUIRE_SANDBOX_CONFORMANCE=1`) on a host that cannot.
+    #[cfg(unix)]
+    fn workflow_sandbox_usable(w: &GateWorld, gateway: &GatewayConfig) -> bool {
+        let gates = AdHocGates::with(
+            gateway,
+            "g1",
+            "workflow_gate",
+            VerifyConfig::default(),
+            verify_sandbox::detect_provider(),
+        );
+        if matches!(gates.run_command(&w.staging, "true"), GateRun::Done(o) if o.success) {
+            return true;
+        }
+        assert!(
+            std::env::var("TA_REQUIRE_SANDBOX_CONFORMANCE").as_deref() != Ok("1"),
+            "no usable sandbox here, but TA_REQUIRE_SANDBOX_CONFORMANCE=1 requires it"
+        );
+        eprintln!("SKIP: no usable OS sandbox on this host");
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workflow_gate_is_confined_to_the_goals_staging_copy() {
+        let w = gate_world();
+        let gateway = GatewayConfig::for_project(&w.project);
+        if !workflow_sandbox_usable(&w, &gateway) {
+            return;
+        }
+        let sandboxed = AdHocGates::with(
+            &gateway,
+            "g1",
+            "workflow_gate",
+            VerifyConfig::default(),
+            verify_sandbox::detect_provider(),
+        );
+
+        // Positive control: the gate can write the tree under test.
+        let ok = ta_workflow::evaluate_gates(
+            &[workflow_gate("touch inside.txt")],
+            &w.staging,
+            true,
+            &sandboxed,
+        );
+        assert!(ok.is_ok(), "{:?}", ok.err());
+        assert!(w.staging.join("inside.txt").exists());
+
+        // A write outside the staging copy, and into the operator's real project, is
+        // refused by the sandbox: the gate fails and nothing is written.
+        let leak_outside = w.outside.join("leak");
+        let leak_project = w.project.join("leak");
+        for leak in [&leak_outside, &leak_project] {
+            let failure = ta_workflow::evaluate_gates(
+                &[workflow_gate(&format!("touch '{}'", leak.display()))],
+                &w.staging,
+                true,
+                &sandboxed,
+            )
+            .expect_err("a write outside staging must fail the gate");
+            assert!(!failure.refused, "{failure}");
+            assert!(
+                !leak.exists(),
+                "{} was written from the gate",
+                leak.display()
+            );
+        }
+
+        // Control: the same gate run as the owner's opt-out succeeds and writes, so the
+        // denial above is the sandbox, not a bad command.
+        let host = AdHocGates::with(
+            &gateway,
+            "g1",
+            "workflow_gate",
+            unsandboxed_cfg(),
+            verify_sandbox::detect_provider(),
+        );
+        let control = ta_workflow::evaluate_gates(
+            &[workflow_gate(&format!(
+                "touch '{}'",
+                leak_outside.display()
+            ))],
+            &w.staging,
+            true,
+            &host,
+        );
+        assert!(control.is_ok(), "{:?}", control.err());
+        assert!(leak_outside.exists());
+        let audit = std::fs::read_to_string(&gateway.audit_log).unwrap_or_default();
+        assert!(
+            audit.contains("unsandboxed-opt-out"),
+            "the opt-out must be audited: {audit}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workflow_gate_is_refused_and_audited_when_the_sandbox_is_unavailable() {
+        let w = gate_world();
+        let gateway = GatewayConfig::for_project(&w.project);
+        let none = AdHocGates::with(
+            &gateway,
+            "g1",
+            "workflow_gate",
+            VerifyConfig::default(),
+            SandboxProvider::None,
+        );
+        let marker = w.staging.join("ran.txt");
+        let failure = ta_workflow::evaluate_gates(
+            &[
+                workflow_gate(&format!("touch '{}'", marker.display())),
+                workflow_gate("true"),
+            ],
+            &w.staging,
+            true,
+            &none,
+        )
+        .expect_err("with no sandbox the gate must not pass");
+        assert!(failure.refused, "{failure}");
+        assert!(!marker.exists(), "the gate ran on the host after all");
+        // A refusal is for a human: an agent fix goal cannot help.
+        assert_eq!(
+            failure.action(ta_workflow::GateFailureMode::AutoFix, 1, 3),
+            ta_workflow::GateFailureAction::EscalateToHuman
+        );
+        let audit = std::fs::read_to_string(&gateway.audit_log).unwrap_or_default();
+        assert!(audit.contains("gate://g1/workflow_gate"), "{audit}");
+        assert!(audit.contains("refused"), "{audit}");
     }
 }

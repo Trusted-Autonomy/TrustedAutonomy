@@ -73,8 +73,8 @@ pub use task_graph::{impact_tags_overlap, plan_waves, WaveError, WaveNode};
 pub use error::WorkflowError;
 pub use interaction::{AwaitHumanConfig, InteractionRequest, InteractionResponse};
 pub use serial_phases::{
-    decide_gate_failure_action, evaluate_gates, run_gate, GateFailure, GateFailureAction,
-    GateFailureMode, GateResult, SerialPhasesState, StepState, WorkflowGate,
+    decide_gate_failure_action, evaluate_gates, GateError, GateFailure, GateFailureAction,
+    GateFailureMode, GateResult, GateRunner, SerialPhasesState, StepState, WorkflowGate,
 };
 pub use step_action::{
     ActionRouter, CollectingActionRouter, NoopActionRouter, StepAction, KNOWN_TA_ACTIONS,

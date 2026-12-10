@@ -1643,15 +1643,12 @@ pub fn execute_serial_phases(
             if !quiet {
                 println!("  Evaluating {} gate(s)...", gate_specs.len());
             }
-            match ta_workflow::evaluate_gates(&gate_specs, &staging_path, quiet) {
+            let gate_runner = super::verify::AdHocGates::new(config, &goal_id, "workflow_gate");
+            match ta_workflow::evaluate_gates(&gate_specs, &staging_path, quiet, &gate_runner) {
                 Ok(()) => break (goal_id, staging_path),
                 Err(failure) => {
                     let attempt = state.gate_fix_attempts[i] + 1;
-                    let action = ta_workflow::decide_gate_failure_action(
-                        on_gate_failure,
-                        attempt,
-                        retry_cap,
-                    );
+                    let action = failure.action(on_gate_failure, attempt, retry_cap);
 
                     state.steps[i] = ta_workflow::StepState::GateFailed {
                         goal_id: goal_id.clone(),
@@ -1663,8 +1660,16 @@ pub fn execute_serial_phases(
 
                     match action {
                         ta_workflow::GateFailureAction::EscalateToHuman => {
+                            let refusal = if failure.refused {
+                                format!(
+                                    "\n  The gate was REFUSED, not run (no code was at fault):\n  {}",
+                                    failure.output
+                                )
+                            } else {
+                                String::new()
+                            };
                             anyhow::bail!(
-                                "Gate '{}' failed after phase {} (auto-fix attempt {}/{}).\n  \
+                                "Gate '{}' failed after phase {} (auto-fix attempt {}/{}).{}\n  \
                                  Staging: {}\n  \
                                  Fix the issue, then resume with:\n  \
                                  ta run --workflow serial-phases --resume-workflow {}",
@@ -1672,6 +1677,7 @@ pub fn execute_serial_phases(
                                 phase,
                                 attempt.saturating_sub(1),
                                 retry_cap,
+                                refusal,
                                 staging_path.display(),
                                 workflow_id
                             );
@@ -2505,7 +2511,11 @@ fn run_one_swarm_sub_goal(
     let staging_path = goal.workspace_path.clone();
 
     if !gate_specs.is_empty() {
-        if let Err(failure) = ta_workflow::evaluate_gates(gate_specs, &staging_path, quiet) {
+        let gate_config = GatewayConfig::for_project(workspace_root);
+        let gate_runner = super::verify::AdHocGates::new(&gate_config, &goal_id, "workflow_gate");
+        if let Err(failure) =
+            ta_workflow::evaluate_gates(gate_specs, &staging_path, quiet, &gate_runner)
+        {
             return ta_workflow::SubGoalStatus::GateFailed {
                 goal_id,
                 staging_path,
@@ -2569,6 +2579,9 @@ fn run_wave_integration_gate(
         return Ok(());
     }
 
+    let gate_config = GatewayConfig::for_project(source_root);
+    let gate_runner =
+        super::verify::AdHocGates::new(&gate_config, primary_goal_id, "workflow_gate");
     let mut attempt = 0u32;
     loop {
         if !quiet {
@@ -2578,7 +2591,7 @@ fn run_wave_integration_gate(
                 primary_goal_id
             );
         }
-        match ta_workflow::evaluate_gates(gate_specs, primary_staging, quiet) {
+        match ta_workflow::evaluate_gates(gate_specs, primary_staging, quiet, &gate_runner) {
             Ok(()) => {
                 if !quiet {
                     println!(
@@ -2591,12 +2604,20 @@ fn run_wave_integration_gate(
             }
             Err(failure) => {
                 attempt += 1;
-                match ta_workflow::decide_gate_failure_action(on_gate_failure, attempt, retry_cap) {
+                match failure.action(on_gate_failure, attempt, retry_cap) {
                     ta_workflow::GateFailureAction::EscalateToHuman => {
+                        let refusal = if failure.refused {
+                            format!(
+                                "\n  The gate was REFUSED, not run (no code was at fault):\n  {}",
+                                failure.output
+                            )
+                        } else {
+                            String::new()
+                        };
                         anyhow::bail!(
                             "Wave integration gate '{}' failed after merging {} concurrently-run \
                              sub-goals (auto-fix attempt {}/{}). This is real API drift between \
-                             parallel phases the upfront overlap check didn't catch.\n  \
+                             parallel phases the upfront overlap check didn't catch.{}\n  \
                              Staging: {}\n  \
                              Fix the issue there, then re-run gates with:\n  \
                              ta draft build --goal {}",
@@ -2604,6 +2625,7 @@ fn run_wave_integration_gate(
                             wave_members.len(),
                             attempt.saturating_sub(1),
                             retry_cap,
+                            refusal,
                             primary_staging.display(),
                             primary_goal_id
                         );

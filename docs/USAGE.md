@@ -2610,6 +2610,8 @@ ta run "Implement feature" \
   --gates clippy
 ```
 
+Gates run in the OS sandbox (see "Gates run in the sandbox"): no network, no credential stores, writes only in the staging directory. Because of that, a gate that needs `./dev` or `nix`, or a download, is refused or fails unless you set `[verify] allow_hosts` or `unsandboxed = true`.
+
 When all phases pass, build the combined draft:
 
 ```bash
@@ -2922,7 +2924,9 @@ Most Rust projects need no `allow_hosts`, because `prefetch` vendors the depende
 
 **If `./dev` or other `nix` commands are refused.** `nix develop` needs the Nix daemon socket and the Nix store, which the sandbox does not grant, so a gate such as `./dev 'cargo test'` is refused. You have three choices: change the gate to call `cargo` directly (with `prefetch = true` the dependencies are vendored for you); set `on_failure = "warn"` or run `ta run --skip-verify` for one goal; or set `[verify] unsandboxed = true` and accept that the gate runs agent-written code with your full access. This repository's own `.ta/workflow.toml` uses `./dev` wrappers, so it needs one of these.
 
-**What is not sandboxed.** `[[smoke.cases]]` are sandboxed too (see "Smoke Cases"). Gates that run after you approve, in your real project (the apply-time gate and the release-set gate), still run directly on your machine. They run code an agent wrote, with your full access, and TA does not audit them as unsandboxed. Hooks, build adapters and other commands you define in `workflow.toml` also run unsandboxed in your real project. Treat them as code you run yourself. On Windows a non-empty `allow_hosts` is declined, as for auto-approve verification.
+**Workflow gates are sandboxed too.** The `--gates` of `ta run --workflow serial-phases` and the integration gate of a `--sub-goals` swarm wave run each gate (`build`, `test`, `clippy` or your own command line) in the same sandbox, with the project's `[verify]` keys (`allow_hosts`, `prefetch`, `unsandboxed`). A custom gate is now run by `sh -c` inside the sandbox rather than split into words, so quoting and `&&` work. A gate the sandbox cannot run is refused, audited as `gate://<goal>/workflow_gate`, and never retried by an agent: `--on-gate-failure=auto-fix` does not launch a fix goal for a refusal, because no code is at fault. The workflow stops with the reason and the resume command.
+
+**What is not sandboxed.** `[[smoke.cases]]` are sandboxed too (see "Smoke Cases"). Gates that run after you approve, in your real project (the apply-time gate and the release-set gate), still run directly on your machine. They run code an agent wrote, with your full access, and TA does not audit them as unsandboxed. Hooks, build adapters, the post-sync build steps of a governed workflow, release pipeline steps, plugin build commands and other commands you define in `workflow.toml` also run unsandboxed in your real project. Treat them as code you run yourself. `ta draft follow-up` starts the agent as an ordinary process in your project directory, outside TA's agent sandbox. On Windows a non-empty `allow_hosts` is declined, as for auto-approve verification.
 
 #### Constitution Pattern Scan
 
@@ -16566,7 +16570,9 @@ ta golden report fix-the-thing-98a823ac
 
 `report` shows, per replay, input, output, cache-read and cache-creation tokens, cost, outcome, the check result (command, exit code, test counts), the files and lines changed, diff similarity and when it ran (`run_index` orders the replays of an entry). Replays under the same optimizer settings are summarised together as mean, min, max and sample count; one sample is printed as "n=1, not a distribution". Tokens are the primary metric. `cost_usd` is as reported by the agent runtime and does not reconcile with tokens at fixed prices, so treat it as secondary.
 
-Each replay record under `.ta/golden/<id>/replays/<run-id>.json` holds its own check result: the command line, start and finish times, exit code, the last 4 KB of stdout and stderr, and parsed `cargo test` counts. Records are keyed by the unique run id and are never overwritten; a collision is an error.
+Each replay record under `.ta/golden/<id>/replays/<run-id>.json` holds its own check result: the command line, start and finish times, exit code, the last 4 KB of output, and parsed `cargo test` counts. Records are keyed by the unique run id and are never overwritten; a collision is an error.
+
+The check command runs the code of the goal's staging copy, so it runs in the same OS sandbox as the `[verify]` gates: it can write only that copy, cannot read your credential stores, and has no network unless `[verify] allow_hosts` lists hosts. The sandbox gives one combined output stream, so the record keeps it as the stdout tail and the stderr tail is empty. If the sandbox cannot be used, the check is not run: `ta golden capture` notes that the check could not be run and records no result, a replay is recorded as failed with the reason, and the refusal is audited as `gate://<goal>/golden_check`. `[verify] unsandboxed = true` runs the check on your machine instead.
 
 Diffs are stored as real unified diffs with 3 lines of context, and their counts equal `git diff --numstat`. Entries captured before this was fixed hold changed-lines-only diffs whose counts were inflated for files with large test modules. `ta golden recompute <id> --dry-run` shows what would change; without `--dry-run` it writes the corrected numbers to a separate `recomputed` field and leaves the original numbers alone. A diff without context is flagged, not guessed, unless you pass `--reconstruct`, which rebuilds the real changes from the stored changed lines and labels them as reconstructed.
 

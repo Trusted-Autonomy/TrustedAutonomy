@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
+use super::verify::{AdHocGates, GateRun};
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
@@ -386,7 +387,11 @@ fn capture(
     let mut check_run: Option<CheckRun> = None;
     let check_passed = match check {
         Some(_) if result_commit.is_some() => None,
-        Some(cmd) => match run_check(cmd, &goal.workspace_path) {
+        Some(cmd) => match run_check(
+            cmd,
+            &goal.workspace_path,
+            &AdHocGates::new(config, &goal_id, "golden_check"),
+        ) {
             Ok(run) => {
                 let pass = run.passed;
                 check_run = Some(run);
@@ -900,7 +905,8 @@ fn replay(
                     record.similarity = Some(diff_similarity(&store.load_baseline_diff(id)?, &d));
                     diff = Some(d);
                     if let Some(cmd) = &entry.check_command {
-                        match run_check(cmd, &goal.workspace_path) {
+                        let gates = AdHocGates::new(config, goal.goal_run_id, "golden_check");
+                        match run_check(cmd, &goal.workspace_path, &gates) {
                             Ok(run) => {
                                 record.check_passed = Some(run.passed);
                                 record.check_run = Some(run);
@@ -1692,36 +1698,29 @@ fn draft_commit_sha(config: &GatewayConfig, goal_id: &str) -> Option<String> {
     best.map(|(_, s)| s)
 }
 
-/// Run a check command in `dir` and return the full record of the run: the command line,
-/// start and finish times, exit code, bounded output tails and parsed test counts. An `Err`
-/// means the command could not be started at all.
-fn run_check(cmd: &str, dir: &Path) -> anyhow::Result<CheckRun> {
-    #[cfg(windows)]
-    let mut c = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut c = {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
-        c
-    };
+/// Run a check command in `dir` (the goal's staging directory) and return the full record
+/// of the run: the command line, start and finish times, exit code, bounded output tails
+/// and parsed test counts.
+///
+/// The check runs agent-written code, so it goes through `gates`: in the OS sandbox unless
+/// the project's `[verify] unsandboxed = true`. The sandbox returns one interleaved output
+/// stream, which is recorded as the stdout tail (the stderr tail is empty). An `Err` means
+/// the command did not run to an exit: it was refused (no sandbox), could not be started,
+/// or was stopped for producing no output.
+fn run_check(cmd: &str, dir: &Path, gates: &AdHocGates<'_>) -> anyhow::Result<CheckRun> {
     let started_at = Utc::now();
-    let out = c.current_dir(dir).output().map_err(|e| {
-        anyhow::anyhow!(
-            "could not start `{cmd}` in {}: {e}. Run it by hand to see why.",
-            dir.display()
-        )
-    })?;
+    let out = match gates.run_command(dir, cmd) {
+        GateRun::Done(out) => out,
+        GateRun::Aborted(why) => anyhow::bail!("`{cmd}` was stopped in {}: {why}", dir.display()),
+        GateRun::Refused(why) => anyhow::bail!("`{cmd}` was not run in {}: {why}", dir.display()),
+    };
     let run = CheckRun::from_output(
         cmd,
         started_at,
         Utc::now(),
-        out.status.code(),
-        &out.stdout,
-        &out.stderr,
+        out.exit_code,
+        out.combined_output.as_bytes(),
+        b"",
     );
     tracing::info!(command = %cmd, exit_code = ?run.exit_code, passed = run.passed, "golden check finished");
     Ok(run)
@@ -1787,6 +1786,13 @@ mod tests {
         let config = GatewayConfig::for_project(p);
         std::fs::create_dir_all(&config.goals_dir).unwrap();
         std::fs::create_dir_all(&config.pr_packages_dir).unwrap();
+        // These tests are about what is recorded, not about confinement, so they run the
+        // check on the host as the owner's explicit opt-out. Confinement has its own tests.
+        std::fs::write(
+            p.join(".ta/workflow.toml"),
+            "[verify]\nunsandboxed = true\n",
+        )
+        .unwrap();
         Fixture {
             project,
             config,
@@ -2295,7 +2301,8 @@ mod tests {
             assert!(c.command.contains("echo checking"));
             assert_eq!(c.exit_code, Some(0));
             assert!(c.passed && c.stdout_tail.contains("checking"));
-            assert!(c.stderr_tail.contains("oops"));
+            // The sandbox gives one interleaved stream, kept as the stdout tail.
+            assert!(c.stdout_tail.contains("oops"));
             assert!(c.finished_at >= c.started_at);
             assert_eq!((r.lines_added, r.lines_removed), (Some(2), Some(1)));
             assert!(r.completed_at.unwrap() >= r.started_at);
@@ -2308,6 +2315,7 @@ mod tests {
 
     #[test]
     fn a_failing_check_is_recorded_with_its_exit_code_and_output() {
+        let f = fixture();
         let dir = tempfile::tempdir().unwrap();
         let run = run_check(
             &portable_cmd(
@@ -2315,12 +2323,117 @@ mod tests {
                 "echo bad& echo test result: FAILED. 1 passed; 2 failed; 0 ignored;& exit 3",
             ),
             dir.path(),
+            &AdHocGates::new(&f.config, "g1", "golden_check"),
         )
         .unwrap();
         assert_eq!(run.exit_code, Some(3));
         assert!(!run.passed);
         assert!(run.stdout_tail.contains("bad"));
         assert_eq!(run.tests.map(|t| (t.passed, t.failed)), Some((1, 2)));
+    }
+
+    /// A sandboxed check gate for goal `g1`, or `None` (a skip) on a host with no sandbox.
+    /// Fails instead of skipping when `TA_REQUIRE_SANDBOX_CONFORMANCE=1`.
+    #[cfg(unix)]
+    fn sandboxed_gates(
+        f: &Fixture,
+        provider: ta_runtime::SandboxProvider,
+    ) -> Option<AdHocGates<'_>> {
+        let gates = AdHocGates::with(
+            &f.config,
+            "g1",
+            "golden_check",
+            ta_submit::config::VerifyConfig::default(),
+            provider,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        if run_check("true", dir.path(), &gates).is_ok() {
+            return Some(gates);
+        }
+        assert!(
+            std::env::var("TA_REQUIRE_SANDBOX_CONFORMANCE").as_deref() != Ok("1"),
+            "no usable sandbox here, but TA_REQUIRE_SANDBOX_CONFORMANCE=1 requires it"
+        );
+        eprintln!("SKIP: no usable OS sandbox on this host");
+        None
+    }
+
+    /// The check command runs code from the staging copy. In the sandbox it can write
+    /// that copy and nothing else; the owner's opt-out is the only way around it.
+    #[cfg(unix)]
+    #[test]
+    fn a_golden_check_cannot_write_outside_its_staging_copy() {
+        let f = fixture();
+        let g = finished_goal(&f, "Confined check");
+        let Some(gates) = sandboxed_gates(&f, ta_runtime::verify_sandbox::detect_provider()) else {
+            return;
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let leak = outside.path().join("leak");
+        let into_project = f.project.path().join("leak");
+
+        // Positive control: the check can write the tree under test.
+        let ok = run_check("touch inside.txt", &g.workspace_path, &gates).unwrap();
+        assert!(ok.passed);
+        assert!(g.workspace_path.join("inside.txt").exists());
+
+        for target in [&leak, &into_project] {
+            let run = run_check(
+                &format!("touch '{}'", target.display()),
+                &g.workspace_path,
+                &gates,
+            )
+            .unwrap();
+            assert!(!run.passed, "the write outside staging succeeded");
+            assert!(!target.exists(), "{} was written", target.display());
+        }
+
+        // Control: with the owner's opt-out the same check writes, so the denial above
+        // came from the sandbox.
+        let host = AdHocGates::with(
+            &f.config,
+            "g1",
+            "golden_check",
+            ta_submit::config::VerifyConfig {
+                unsandboxed: true,
+                ..Default::default()
+            },
+            ta_runtime::verify_sandbox::detect_provider(),
+        );
+        let run = run_check(
+            &format!("touch '{}'", leak.display()),
+            &g.workspace_path,
+            &host,
+        )
+        .unwrap();
+        assert!(run.passed && leak.exists());
+    }
+
+    /// With no sandbox the check is not run, the capture/replay says why, and the refusal
+    /// is in the audit log under `gate://<goal>/golden_check`.
+    #[cfg(unix)]
+    #[test]
+    fn a_golden_check_is_refused_and_audited_when_the_sandbox_is_unavailable() {
+        let f = fixture();
+        let g = finished_goal(&f, "Refused check");
+        let none = AdHocGates::with(
+            &f.config,
+            "g1",
+            "golden_check",
+            ta_submit::config::VerifyConfig::default(),
+            ta_runtime::SandboxProvider::None,
+        );
+        let marker = g.workspace_path.join("ran.txt");
+        let err = run_check(
+            &format!("touch '{}'", marker.display()),
+            &g.workspace_path,
+            &none,
+        )
+        .expect_err("no sandbox: the check must not run");
+        assert!(err.to_string().contains("not run"), "{err}");
+        assert!(!marker.exists(), "the check ran on the host after all");
+        let audit = std::fs::read_to_string(&f.config.audit_log).unwrap_or_default();
+        assert!(audit.contains("gate://g1/golden_check"), "{audit}");
     }
 
     #[test]

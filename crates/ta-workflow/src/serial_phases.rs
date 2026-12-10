@@ -116,7 +116,7 @@ pub enum GateFailureAction {
 
 /// Pure decision function for what to do about a gate failure — kept free of
 /// subprocess/goal-store dependencies so it's unit-testable without either
-/// (mirrors `evaluate_gates`/`run_gate` keeping subprocess use at the edges).
+/// (mirrors `evaluate_gates`, which runs commands only through an injected `GateRunner`).
 ///
 /// `attempt` is 1-based: the attempt number about to be spent on this
 /// failure (i.e. `existing_fix_attempts_for_this_step + 1`).
@@ -302,56 +302,55 @@ pub struct GateResult {
     pub elapsed_secs: f64,
 }
 
-/// Run a single gate command in the given staging directory.
-///
-/// Returns Ok(GateResult) with `passed=false` if the command exits non-zero.
-/// Returns Err if the command could not be spawned.
-pub fn run_gate(gate: &WorkflowGate, staging_dir: &Path) -> Result<GateResult, std::io::Error> {
-    let cmd_str = gate.command_str();
-    let start = std::time::Instant::now();
-
-    // Split command string into program + args for cross-platform compatibility.
-    let mut parts = shlex::split(&cmd_str).unwrap_or_else(|| vec![cmd_str.clone()]);
-    if parts.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "empty gate command",
-        ));
-    }
-    let program = parts.remove(0);
-
-    let output = std::process::Command::new(&program)
-        .args(&parts)
-        .current_dir(staging_dir)
-        .output()?;
-
-    let elapsed = start.elapsed().as_secs_f64();
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    Ok(GateResult {
-        gate: gate.clone(),
-        passed: output.status.success(),
-        exit_code: output.status.code(),
-        output: combined,
-        elapsed_secs: elapsed,
-    })
+/// Why a gate command was not run to a verdict.
+#[derive(Debug)]
+pub enum GateError {
+    /// The runner declined to run the command and ran nothing in its place (for
+    /// example the OS sandbox is unavailable). The text says why and what to do.
+    /// Retrying, or asking an agent to fix the code, cannot help.
+    Refused(String),
+    /// The command could not be started.
+    Spawn(std::io::Error),
 }
 
-/// Evaluate all gates in sequence. Returns Ok(()) if all pass, Err with detail on first failure.
+impl std::fmt::Display for GateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GateError::Refused(why) => write!(f, "{why}"),
+            GateError::Spawn(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for GateError {}
+
+/// Runs one gate command for [`evaluate_gates`].
+///
+/// The commands are things like `cargo test` in a directory an agent has just
+/// written, so running them is the caller's decision: this crate has no way to run
+/// a gate itself. The CLI passes a runner that confines the command in the OS
+/// sandbox, audits refusals and honours the owner's opt-out.
+pub trait GateRunner {
+    /// Run `gate` with `staging_dir` as its working directory. `Ok` with
+    /// `passed = false` means the command ran and failed; `Err` means it did not
+    /// run to a verdict.
+    fn run(&self, gate: &WorkflowGate, staging_dir: &Path) -> Result<GateResult, GateError>;
+}
+
+/// Evaluate all gates in sequence through `runner`. Returns Ok(()) if all pass, Err
+/// with detail on first failure. A gate the runner refuses to run is a failure
+/// (`GateFailure::refused`), never a pass.
 pub fn evaluate_gates(
     gates: &[WorkflowGate],
     staging_dir: &Path,
     quiet: bool,
+    runner: &dyn GateRunner,
 ) -> Result<(), GateFailure> {
     for gate in gates {
         if !quiet {
             print!("  Gate [{}]: {} ... ", gate.name(), gate.command_str());
         }
-        match run_gate(gate, staging_dir) {
+        match runner.run(gate, staging_dir) {
             Ok(result) => {
                 if result.passed {
                     if !quiet {
@@ -366,7 +365,7 @@ pub fn evaluate_gates(
                         );
                         // Print last 2000 chars of output.
                         let out = if result.output.len() > 2000 {
-                            format!("...{}", &result.output[result.output.len() - 2000..])
+                            format!("...{}", tail_on_char_boundary(&result.output, 2000))
                         } else {
                             result.output.clone()
                         };
@@ -379,23 +378,37 @@ pub fn evaluate_gates(
                         command: gate.command_str(),
                         exit_code: result.exit_code,
                         output: result.output,
+                        refused: false,
                     });
                 }
             }
             Err(e) => {
                 if !quiet {
-                    println!("ERROR: {}", e);
+                    match &e {
+                        GateError::Refused(why) => println!("REFUSED: {why}"),
+                        GateError::Spawn(e) => println!("ERROR: {e}"),
+                    }
                 }
                 return Err(GateFailure {
                     gate_name: gate.name().to_string(),
                     command: gate.command_str(),
                     exit_code: None,
                     output: e.to_string(),
+                    refused: matches!(e, GateError::Refused(_)),
                 });
             }
         }
     }
     Ok(())
+}
+
+/// The last `max` bytes of `s`, moved forward to a character boundary.
+fn tail_on_char_boundary(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }
 
 /// Details about a gate failure.
@@ -405,53 +418,36 @@ pub struct GateFailure {
     pub command: String,
     pub exit_code: Option<i32>,
     pub output: String,
+    /// The gate did not run (see [`GateError::Refused`]); `output` says why.
+    pub refused: bool,
+}
+
+impl GateFailure {
+    /// What to do about this failure. A refusal is always escalated: the code is not
+    /// at fault, so a follow-up agent goal cannot fix it, and retrying changes nothing.
+    /// Anything else follows [`decide_gate_failure_action`].
+    pub fn action(&self, mode: GateFailureMode, attempt: u32, retry_cap: u32) -> GateFailureAction {
+        if self.refused {
+            return GateFailureAction::EscalateToHuman;
+        }
+        decide_gate_failure_action(mode, attempt, retry_cap)
+    }
 }
 
 impl std::fmt::Display for GateFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.refused {
+            return write!(
+                f,
+                "gate '{}' ({}) was refused and not run: {}",
+                self.gate_name, self.command, self.output
+            );
+        }
         write!(
             f,
             "gate '{}' ({}) failed with exit code {:?}",
             self.gate_name, self.command, self.exit_code
         )
-    }
-}
-
-// ── shlex helper (inline, no extra dep) ────────────────────────────────────
-
-mod shlex {
-    /// Minimally split a shell-like command string into tokens.
-    ///
-    /// Handles double-quoted strings and basic escapes. Returns None only if
-    /// the input is empty; otherwise always returns at least one token.
-    pub fn split(s: &str) -> Option<Vec<String>> {
-        if s.trim().is_empty() {
-            return None;
-        }
-        let mut tokens = Vec::new();
-        let mut current = String::new();
-        let mut in_quote = false;
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => in_quote = !in_quote,
-                '\\' if in_quote => {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    }
-                }
-                ' ' | '\t' if !in_quote => {
-                    if !current.is_empty() {
-                        tokens.push(std::mem::take(&mut current));
-                    }
-                }
-                _ => current.push(c),
-            }
-        }
-        if !current.is_empty() {
-            tokens.push(current);
-        }
-        Some(tokens)
     }
 }
 
@@ -592,57 +588,109 @@ mod tests {
         assert_eq!(state.next_pending_step(), Some(2));
     }
 
-    #[test]
-    fn run_gate_passing_command() {
-        let dir = tempdir().unwrap();
-        let gate = WorkflowGate::Custom {
-            command: "echo hello".to_string(),
-        };
-        let result = run_gate(&gate, dir.path()).unwrap();
-        assert!(result.passed);
-        assert_eq!(result.exit_code, Some(0));
+    /// A runner that answers from a script and records what it was asked to run, so the
+    /// tests need no host process.
+    struct Scripted {
+        answers: std::cell::RefCell<Vec<Result<GateResult, GateError>>>,
+        asked: std::cell::RefCell<Vec<String>>,
     }
 
-    #[test]
-    fn run_gate_failing_command() {
-        let dir = tempdir().unwrap();
-        // Use a command that exits non-zero.
-        let gate = WorkflowGate::Custom {
-            command: "false".to_string(),
-        };
-        let result = run_gate(&gate, dir.path()).unwrap();
-        assert!(!result.passed);
+    impl Scripted {
+        fn new(answers: Vec<Result<GateResult, GateError>>) -> Self {
+            Self {
+                answers: std::cell::RefCell::new(answers),
+                asked: Default::default(),
+            }
+        }
+    }
+
+    impl GateRunner for Scripted {
+        fn run(&self, gate: &WorkflowGate, _staging: &Path) -> Result<GateResult, GateError> {
+            self.asked.borrow_mut().push(gate.command_str());
+            self.answers.borrow_mut().remove(0)
+        }
+    }
+
+    fn answer(gate: &WorkflowGate, passed: bool) -> Result<GateResult, GateError> {
+        Ok(GateResult {
+            gate: gate.clone(),
+            passed,
+            exit_code: Some(if passed { 0 } else { 1 }),
+            output: String::new(),
+            elapsed_secs: 0.0,
+        })
+    }
+
+    fn custom(command: &str) -> WorkflowGate {
+        WorkflowGate::Custom {
+            command: command.to_string(),
+        }
     }
 
     #[test]
     fn evaluate_gates_all_pass() {
         let dir = tempdir().unwrap();
-        let gates = vec![
-            WorkflowGate::Custom {
-                command: "echo gate1".to_string(),
-            },
-            WorkflowGate::Custom {
-                command: "echo gate2".to_string(),
-            },
-        ];
-        assert!(evaluate_gates(&gates, dir.path(), true).is_ok());
+        let gates = vec![custom("one"), custom("two")];
+        let runner = Scripted::new(vec![answer(&gates[0], true), answer(&gates[1], true)]);
+        assert!(evaluate_gates(&gates, dir.path(), true, &runner).is_ok());
+        assert_eq!(*runner.asked.borrow(), ["one", "two"]);
     }
 
     #[test]
     fn evaluate_gates_first_failure_stops() {
         let dir = tempdir().unwrap();
-        let gates = vec![
-            WorkflowGate::Custom {
-                command: "false".to_string(),
-            },
-            WorkflowGate::Custom {
-                command: "echo should_not_run".to_string(),
-            },
-        ];
-        let result = evaluate_gates(&gates, dir.path(), true);
-        assert!(result.is_err());
-        let failure = result.unwrap_err();
+        let gates = vec![custom("one"), custom("two")];
+        let runner = Scripted::new(vec![answer(&gates[0], false)]);
+        let failure = evaluate_gates(&gates, dir.path(), true, &runner).unwrap_err();
         assert_eq!(failure.gate_name, "custom");
+        assert!(!failure.refused);
+        assert_eq!(*runner.asked.borrow(), ["one"], "gate two must not run");
+    }
+
+    #[test]
+    fn a_refused_gate_fails_the_run_and_is_never_fixed_by_an_agent() {
+        let dir = tempdir().unwrap();
+        let gates = vec![custom("one"), custom("two")];
+        let runner = Scripted::new(vec![Err(GateError::Refused("no sandbox here".into()))]);
+        let failure = evaluate_gates(&gates, dir.path(), true, &runner).unwrap_err();
+        assert!(failure.refused);
+        assert!(failure.output.contains("no sandbox here"));
+        assert_eq!(*runner.asked.borrow(), ["one"], "gate two must not run");
+        // Even in auto-fix mode with attempts left, an agent cannot fix a refusal.
+        assert_eq!(
+            failure.action(GateFailureMode::AutoFix, 1, 5),
+            GateFailureAction::EscalateToHuman
+        );
+        // A failing gate is still fixable.
+        let failed = GateFailure {
+            refused: false,
+            ..failure
+        };
+        assert_eq!(
+            failed.action(GateFailureMode::AutoFix, 1, 5),
+            GateFailureAction::LaunchFollowUpFix
+        );
+    }
+
+    #[test]
+    fn a_gate_that_could_not_start_is_a_failure_not_a_pass() {
+        let dir = tempdir().unwrap();
+        let gates = vec![custom("one")];
+        let runner = Scripted::new(vec![Err(GateError::Spawn(std::io::Error::other("boom")))]);
+        let failure = evaluate_gates(&gates, dir.path(), true, &runner).unwrap_err();
+        assert!(!failure.refused);
+        assert!(failure.output.contains("boom"));
+    }
+
+    #[test]
+    fn long_multibyte_output_is_tailed_without_panicking() {
+        let dir = tempdir().unwrap();
+        let gates = vec![custom("one")];
+        let mut failing = answer(&gates[0], false).unwrap();
+        failing.output = "é".repeat(3000);
+        let runner = Scripted::new(vec![Ok(failing)]);
+        // Not quiet, so the tail is cut and printed: byte 2000 from the end is inside an `é`.
+        assert!(evaluate_gates(&gates, dir.path(), false, &runner).is_err());
     }
 
     #[test]
@@ -735,19 +783,5 @@ mod tests {
         std::fs::write(dir.path().join("serial-workflow-wf-old.json"), json).unwrap();
         let loaded = SerialPhasesState::load(dir.path(), "wf-old").unwrap();
         assert_eq!(loaded.gate_fix_attempts, Vec::<u32>::new());
-    }
-
-    #[test]
-    fn shlex_split_basic() {
-        let tokens = shlex::split("cargo build --workspace").unwrap();
-        assert_eq!(tokens, ["cargo", "build", "--workspace"]);
-    }
-
-    #[test]
-    fn shlex_split_quoted() {
-        let tokens = shlex::split("cargo clippy -- -D \"some warning\"").unwrap();
-        assert_eq!(tokens[0], "cargo");
-        assert_eq!(tokens[3], "-D");
-        assert_eq!(tokens[4], "some warning");
     }
 }
