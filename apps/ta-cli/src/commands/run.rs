@@ -5340,11 +5340,60 @@ pub fn execute(
     // 6b. Pre-draft verification gate (v0.10.8).
     //     Runs [verify] commands from workflow.toml before creating the draft.
     let verification_warnings = if !skip_verify {
+        // A workflow.toml that does not parse would run the goal with every gate off
+        // (an empty default config). Stop instead, unless the owner skipped the gates.
+        if let Some(why) = super::verify::workflow_load_error(&config.workspace_root) {
+            tracing::error!(goal_id = %goal.goal_run_id, "{why}");
+            println!();
+            println!("Verification could not start. Draft NOT created.");
+            println!("  {}", why);
+            return Ok(());
+        }
         let workflow_config = super::verify::load_trusted_workflow(&config.workspace_root);
 
         if !workflow_config.verify.commands.is_empty() {
+            let gate_ctx =
+                super::verify::GateContext::for_goal(config, goal.goal_run_id, &staging_path);
             let mut result =
-                super::verify::run_verification_in_staging(&workflow_config.verify, &staging_path);
+                super::verify::run_verification_in_staging(&workflow_config.verify, &gate_ctx);
+
+            // A refused gate did not run anything. Re-entering the agent cannot fix it;
+            // only the owner can (a sandbox on this host, the config, or an explicit
+            // opt-out), so say so and stop, unless the owner chose to continue on failures.
+            if result.refused
+                && !matches!(
+                    workflow_config.verify.on_failure,
+                    ta_submit::VerifyOnFailure::Warn
+                )
+            {
+                println!();
+                println!(
+                    "Verification was REFUSED: a gate command did not run. Draft NOT created."
+                );
+                for w in &result.warnings {
+                    println!();
+                    println!("--- {} (not run) ---", w.command);
+                    for line in w.output.lines() {
+                        println!("  {}", line);
+                    }
+                    println!("---");
+                }
+                println!();
+                println!("Nothing failed and nothing ran, so the agent has nothing to fix.");
+                println!("To go on, do one of:");
+                println!(
+                    "  - make the change the message above names, then `ta verify {}`",
+                    &goal_id[..8]
+                );
+                println!("  - set `on_failure = \"warn\"` under [verify] in .ta/workflow.toml (the draft is then created with this refusal as a warning)");
+                println!("  - `ta run --skip-verify` to skip the [verify] gates on purpose");
+                super::notify::verification_failed(
+                    &workflow_config.notify,
+                    result.warnings.len(),
+                    workflow_config.verify.commands.len(),
+                );
+                return Ok(());
+            }
 
             if !result.passed {
                 match workflow_config.verify.on_failure {
@@ -5475,7 +5524,7 @@ pub fn execute(
                                     // Re-run verification after the fix.
                                     let recheck = super::verify::run_verification_in_staging(
                                         &workflow_config.verify,
-                                        &staging_path,
+                                        &gate_ctx,
                                     );
                                     if !recheck.passed {
                                         println!();
@@ -5535,6 +5584,11 @@ pub fn execute(
                     ta_submit::VerifyOnFailure::Warn => {
                         println!();
                         println!("Verification failed — creating draft with warnings.");
+                        if result.refused {
+                            println!(
+                                "A gate command was REFUSED (it did not run); the refusal is recorded as a warning in the draft."
+                            );
+                        }
                         // Continue to draft build, passing warnings.
                     }
                     ta_submit::VerifyOnFailure::Agent => {
@@ -5605,7 +5659,7 @@ pub fn execute(
                         // Re-run verification after the fix.
                         let recheck = super::verify::run_verification_in_staging(
                             &workflow_config.verify,
-                            &staging_path,
+                            &gate_ctx,
                         );
                         if !recheck.passed {
                             println!();
@@ -5671,42 +5725,13 @@ pub fn execute(
             ));
             println!();
             println!("Running required_checks ({} checks)...", checks.len());
-            let mut entries = Vec::new();
-            for cmd_str in checks {
-                let started = std::time::Instant::now();
-                // Split command into program + args.
-                let parts: Vec<&str> = cmd_str.split_whitespace().collect();
-                if parts.is_empty() {
-                    continue;
-                }
-                let output = std::process::Command::new(parts[0])
-                    .args(&parts[1..])
-                    .current_dir(&staging_path)
-                    .output();
-                let duration_secs = started.elapsed().as_secs();
-                let (exit_code, stdout_tail) = match output {
-                    Ok(out) => {
-                        let combined = format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&out.stdout),
-                            String::from_utf8_lossy(&out.stderr)
-                        );
-                        let lines: Vec<&str> = combined.lines().collect();
-                        let tail_start = lines.len().saturating_sub(20);
-                        let tail = lines[tail_start..].join("\n");
-                        (out.status.code().unwrap_or(-1), tail)
-                    }
-                    Err(e) => (-1, format!("Failed to run command: {}", e)),
-                };
-                let pass = if exit_code == 0 { "+" } else { "x" };
-                println!("  [{}] {} ({}s)", pass, cmd_str, duration_secs);
-                entries.push(ta_changeset::draft_package::ValidationEntry {
-                    command: cmd_str.clone(),
-                    exit_code,
-                    duration_secs,
-                    stdout_tail,
-                });
-            }
+            // In the OS sandbox, with the [verify] allow_hosts / prefetch / unsandboxed
+            // settings. A check the sandbox cannot run is recorded as failed with the
+            // refusal text, never run unconfined.
+            let gate_ctx =
+                super::verify::GateContext::for_goal(config, goal.goal_run_id, &staging_path);
+            let entries =
+                super::verify::run_required_checks(checks, &workflow_config.verify, &gate_ctx);
             let failed_count = entries.iter().filter(|e| e.exit_code != 0).count();
             if failed_count > 0 {
                 println!(
@@ -7613,9 +7638,11 @@ fn launch_agent_via_runtime(
     }
 
     // Resolve the runtime (default: "process"). Calls to a runtime plugin use the
-    // deadlines from the agent's `runtime.plugin_timeouts`.
-    let registry =
-        RuntimeRegistry::new().with_plugin_timeouts(config.runtime.plugin_timeouts.clone());
+    // deadlines from the agent's `runtime.plugin_timeouts` and receive the agent's
+    // `runtime.options`.
+    let registry = RuntimeRegistry::new()
+        .with_plugin_timeouts(config.runtime.plugin_timeouts.clone())
+        .with_options(config.runtime.options.clone());
     let runtime = match registry.resolve(&config.runtime.name) {
         Ok(rt) => rt,
         Err(e) => {

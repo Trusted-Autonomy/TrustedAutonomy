@@ -13,15 +13,18 @@
 // duration is summarised at the end.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ta_changeset::draft_package::VerificationWarning;
+use ta_changeset::draft_package::{ValidationEntry, VerificationWarning};
 use ta_goal::GoalRunStore;
 use ta_mcp_gateway::GatewayConfig;
-use ta_submit::config::VerifyConfig;
+use ta_runtime::verify_sandbox::{self, VerifyExtras, VerifyLimits, VerifyOutcome, VerifyRequest};
+use ta_runtime::SandboxProvider;
+use ta_submit::config::{VerifyCommand, VerifyConfig};
 
 /// Result of running verification commands.
 #[derive(Debug)]
@@ -29,7 +32,13 @@ pub struct VerificationResult {
     /// Whether all commands passed.
     pub passed: bool,
     /// Warnings for commands that failed (populated regardless of on_failure mode).
+    /// For a refused step the warning's `output` is the refusal text: what happened,
+    /// why, and what the owner can do.
     pub warnings: Vec<VerificationWarning>,
+    /// A step was REFUSED: it did not run at all (no usable OS sandbox on this host, an
+    /// invalid `[verify] allow_hosts`, a failed dependency prefetch). Re-running the
+    /// agent cannot fix a refusal; the owner has to change the host or the config.
+    pub refused: bool,
 }
 
 /// Load `.ta/workflow.toml` from the operator's project, never from a goal's staging copy.
@@ -39,31 +48,695 @@ pub struct VerificationResult {
 /// writable workspace and does not receive the project's `.ta/workflow.toml`, so a
 /// staging read silently ran no gates, and a `workflow.toml` the agent wrote there
 /// would have chosen the commands the host executes (and could switch the gates off).
+///
+/// A file that exists but cannot be parsed is reported on stderr (and in the log) and
+/// yields the default config, which has no gates. Callers that must not run a goal
+/// with the gates silently off check [`workflow_load_error`] first.
 pub fn load_trusted_workflow(project_root: &Path) -> ta_submit::WorkflowConfig {
+    if let Some(why) = workflow_load_error(project_root) {
+        tracing::error!(project = %project_root.display(), "{why}");
+        eprintln!("ERROR: {why}");
+        return ta_submit::WorkflowConfig::default();
+    }
     ta_submit::WorkflowConfig::load_or_default(&project_root.join(".ta/workflow.toml"))
 }
 
-/// Run verification commands in the given directory.
+/// Why `<project_root>/.ta/workflow.toml` (with its local override) cannot be read, or
+/// `None` when it is absent (no gates configured) or parses.
 ///
-/// Returns a `VerificationResult` with pass/fail status and any warnings.
-/// The caller decides what to do based on `on_failure` mode.
-pub fn run_verification(config: &VerifyConfig, staging_dir: &Path) -> VerificationResult {
-    run_verification_with_env(config, staging_dir, &[])
+/// Reading it with a silent fallback to defaults would turn a typo into "no gates":
+/// the draft would be built with the checks quietly off.
+pub fn workflow_load_error(project_root: &Path) -> Option<String> {
+    let path = project_root.join(".ta/workflow.toml");
+    if !path.exists() {
+        return None;
+    }
+    ta_submit::WorkflowConfig::load(&path).err().map(|e| {
+        format!(
+            "{} could not be read ({e}). Its [verify] and required_checks gates would be \
+             skipped silently, so TA does not continue. Fix the TOML, or run with \
+             --skip-verify to skip the [verify] gates on purpose.",
+            path.display()
+        )
+    })
 }
 
-/// Run verification commands inside a goal's staging directory.
+/// Where a goal's gates run and where their refusals are recorded.
+#[derive(Debug, Clone)]
+pub struct GateContext {
+    /// The operator's project: denied to the commands, and the place their config
+    /// is read from.
+    pub project_root: PathBuf,
+    /// The goal's staging directory: the commands' working directory and the only
+    /// project location they may write.
+    pub staging: PathBuf,
+    /// The goal id, used for the audit trail and the sandbox's denial log.
+    pub goal_id: String,
+    /// Audit log to append gate refusals and opt-outs to. `None` skips auditing.
+    pub audit_log: Option<PathBuf>,
+    /// TA's state directory for this project: denied to the commands.
+    pub state_dir: Option<PathBuf>,
+    /// The owner's home directory, whose credential stores are denied to the commands.
+    pub user_home: Option<PathBuf>,
+}
+
+impl GateContext {
+    /// The context for a goal run from `config`'s project.
+    pub fn for_goal(config: &GatewayConfig, goal_id: impl ToString, staging: &Path) -> Self {
+        let env = ta_mcp_gateway::chat_launch::read_env(&config.workspace_root);
+        Self {
+            project_root: config.workspace_root.clone(),
+            staging: staging.to_path_buf(),
+            goal_id: goal_id.to_string(),
+            audit_log: Some(config.audit_log.clone()),
+            state_dir: env.state_dir,
+            user_home: env.home,
+        }
+    }
+}
+
+/// How one gate command ended.
+pub(crate) enum GateRun {
+    /// It ran and exited (zero or not).
+    Done(CommandOutput),
+    /// It ran and was stopped or lost track of (hung, over the ceiling, left
+    /// background processes). The text says what happened and what to change.
+    Aborted(String),
+    /// It did not run, and nothing was run in its place: the text says why and what
+    /// the owner can do.
+    Refused(String),
+}
+
+/// Run the `[verify]` commands on the host, in `dir`, unconfined and with the caller's
+/// whole environment.
 ///
-/// Cargo is pointed at the goal's build directory: the project's shared build cache
-/// when `ta run` chose it for this goal, otherwise the goal's own `<staging>/target`.
-/// Never the source project's `target/`: artifacts compiled in staging bake the
-/// staging path into test binaries (`env!("CARGO_MANIFEST_DIR")`), which break once
-/// staging is cleaned.
-pub fn run_verification_in_staging(
+/// For the owner's own commands in the owner's own tree after approval (`ta draft apply`,
+/// a release gate). The gate that runs on a goal's staging copy before the draft exists
+/// ([`run_verification_in_staging`]) runs the agent-written code, so it uses the OS
+/// sandbox; this one does not.
+pub fn run_verification(config: &VerifyConfig, dir: &Path) -> VerificationResult {
+    run_steps(
+        config,
+        "unconfined, on the host",
+        &mut |cmd, limits, position| match run_single_command_ext(
+            &cmd.run,
+            dir,
+            limits,
+            position,
+            &[],
+        ) {
+            Ok(out) => GateRun::Done(out),
+            Err(e) => GateRun::Aborted(e.to_string()),
+        },
+    )
+}
+
+/// Run verification commands inside a goal's staging directory, in the OS sandbox.
+///
+/// The commands run with: no network (unless `[verify] allow_hosts` lists hosts, which
+/// are reached only through TA's logging egress proxy), no access to the project, TA's
+/// state or the home directory's credential stores, writes only inside staging and a
+/// scratch directory, a filtered environment, and every process they start tracked
+/// and killed when they finish. Time is limited by progress (`no_output_timeout_secs`:
+/// no output and no file activity), with `timeout` as the ceiling.
+///
+/// Cargo builds into the goal's own `<staging>/target`, never the project's shared
+/// build cache (the sandbox cannot write under `.ta/`).
+///
+/// A host with no usable sandbox does not run the commands: the step is refused,
+/// audited, and the result is flagged `refused`. `[verify] unsandboxed = true` is the
+/// owner's explicit opt-out; it is announced on every run.
+pub fn run_verification_in_staging(config: &VerifyConfig, ctx: &GateContext) -> VerificationResult {
+    run_verification_in_staging_with(config, ctx, verify_sandbox::detect_provider())
+}
+
+fn run_verification_in_staging_with(
     config: &VerifyConfig,
-    staging_dir: &Path,
+    ctx: &GateContext,
+    provider: SandboxProvider,
 ) -> VerificationResult {
-    let env = goal_cargo_env(staging_dir);
-    run_verification_with_env(config, staging_dir, &env)
+    if config.commands.is_empty() {
+        return VerificationResult {
+            passed: true,
+            warnings: Vec::new(),
+            refused: false,
+        };
+    }
+    announce_gate(ctx, config, "verify");
+    let mode = mode_line(config, &provider);
+    run_steps(config, &mode, &mut |cmd, limits, position| {
+        run_gate_command(
+            ctx,
+            config,
+            "verify",
+            &cmd.run,
+            &cmd.run,
+            limits,
+            position,
+            provider.clone(),
+        )
+    })
+}
+
+/// The longest a `required_checks` command may run, however much progress it shows.
+const REQUIRED_CHECK_CEILING: Duration = Duration::from_secs(3600);
+
+/// Run the `required_checks` in the goal's staging directory, in the same OS sandbox
+/// as the `[verify]` commands (same `[verify] allow_hosts`, `prefetch`, `unsandboxed`).
+///
+/// Each check is a program and arguments split on whitespace: no shell syntax is
+/// interpreted. A check that cannot run (no usable sandbox) is recorded with exit code
+/// -1 and the refusal text in `stdout_tail`, so the draft's validation log shows it
+/// failed and `ta draft approve` stays blocked until the owner decides.
+pub fn run_required_checks(
+    checks: &[String],
+    config: &VerifyConfig,
+    ctx: &GateContext,
+) -> Vec<ValidationEntry> {
+    run_required_checks_with(checks, config, ctx, verify_sandbox::detect_provider())
+}
+
+fn run_required_checks_with(
+    checks: &[String],
+    config: &VerifyConfig,
+    ctx: &GateContext,
+    provider: SandboxProvider,
+) -> Vec<ValidationEntry> {
+    if checks.iter().all(|c| c.split_whitespace().next().is_none()) {
+        return Vec::new();
+    }
+    announce_gate(ctx, config, "required_check");
+    println!("  Required checks run {}.", mode_line(config, &provider));
+    let total = checks.len();
+    let mut entries = Vec::new();
+    for (i, check) in checks.iter().enumerate() {
+        let parts: Vec<&str> = check.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let command = argv_command(&parts);
+        let limits = CommandLimits {
+            timeout: REQUIRED_CHECK_CEILING,
+            no_output_timeout: config
+                .command_no_output_timeout(&VerifyCommand {
+                    run: check.clone(),
+                    timeout_secs: None,
+                    no_output_timeout_secs: None,
+                })
+                .map(Duration::from_secs),
+            heartbeat_interval: Duration::from_secs(config.heartbeat_interval_secs.max(1)),
+        };
+        let started = Instant::now();
+        let run = run_gate_command(
+            ctx,
+            config,
+            "required_check",
+            check,
+            &command,
+            &limits,
+            (i + 1, total),
+            provider.clone(),
+        );
+        let duration_secs = started.elapsed().as_secs();
+        let (exit_code, tail) = match run {
+            GateRun::Done(out) => {
+                let lines: Vec<String> = out.combined_output.lines().map(str::to_string).collect();
+                (out.exit_code.unwrap_or(-1), last_lines(&lines, 20).0)
+            }
+            GateRun::Aborted(text) => (-1, text),
+            GateRun::Refused(text) => (-1, format!("REFUSED, not run: {text}")),
+        };
+        let pass = if exit_code == 0 { "+" } else { "x" };
+        println!("  [{}] {} ({}s)", pass, check, duration_secs);
+        entries.push(ValidationEntry {
+            command: check.clone(),
+            exit_code,
+            duration_secs,
+            stdout_tail: tail,
+        });
+    }
+    entries
+}
+
+/// One command line that runs `parts[0]` with the rest as plain arguments, so a
+/// `required_checks` entry keeps the no-shell meaning it always had: `$HOME`, `&&`,
+/// `;`, backticks and globs reach the program as text.
+#[cfg(not(windows))]
+fn argv_command(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Windows: `cmd.exe` has no quoting that stops its own operators for every program,
+/// so the entry is passed as written.
+#[cfg(windows)]
+fn argv_command(parts: &[&str]) -> String {
+    parts.join(" ")
+}
+
+/// What the gate runs under, for the step header.
+fn mode_line(config: &VerifyConfig, provider: &SandboxProvider) -> String {
+    if config.unsandboxed {
+        return "UNSANDBOXED (`[verify] unsandboxed = true`): with your full environment, \
+                credentials and network"
+            .to_string();
+    }
+    let net = if config.allow_hosts.is_empty() {
+        "no network".to_string()
+    } else {
+        format!("network only to {}", config.allow_hosts.join(", "))
+    };
+    format!("in the OS sandbox ({provider:?}; {net}; writes only in staging)")
+}
+
+/// Things the owner must hear once at the start of a gate run: a removed policy key
+/// that is still in `.ta/policy.yaml`, and the unsandboxed opt-out.
+pub(crate) fn announce_gate(ctx: &GateContext, config: &VerifyConfig, what: &str) {
+    // The same key written into `[verify]` of workflow.toml (a plausible guess for an
+    // owner who remembers the policy key) is silently dropped by the lenient loader.
+    if let Some(value) = std::fs::read_to_string(ctx.project_root.join(".ta/workflow.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|t| {
+            t.get("verify")?
+                .get(ta_policy::document::REMOVED_VERIFY_ALLOW_NETWORK)
+                .cloned()
+        })
+    {
+        let json = serde_json::to_value(&value).unwrap_or(serde_json::Value::Null);
+        if ta_policy::document::note_removed_verify_key(
+            ta_policy::document::REMOVED_VERIFY_ALLOW_NETWORK,
+            &json,
+        ) {
+            audit_gate(
+                ctx,
+                "removed-key-ignored",
+                what,
+                "",
+                &format!(
+                    "`.ta/workflow.toml` [verify] has the removed key `{}` = {json}; it is \
+                     ignored. Network for gate commands is `[verify] allow_hosts = [\"host\"]`.",
+                    ta_policy::document::REMOVED_VERIFY_ALLOW_NETWORK,
+                ),
+            );
+        }
+    }
+    for hit in ta_policy::document::check_policy_file_for_removed_keys(&ctx.project_root) {
+        if hit.announced {
+            audit_gate(
+                ctx,
+                "removed-key-ignored",
+                what,
+                "",
+                &format!(
+                    "`.ta/policy.yaml` table `{}` still has the removed key `{}` = {}; it is \
+                     ignored. Network for gate commands is `[verify] allow_hosts` in \
+                     .ta/workflow.toml; for auto-approve verification it is \
+                     `verify_allow_hosts: [\"host\"]` in the policy.",
+                    hit.path,
+                    ta_policy::document::REMOVED_VERIFY_ALLOW_NETWORK,
+                    hit.value
+                ),
+            );
+        }
+    }
+    if config.unsandboxed {
+        let why = "`[verify] unsandboxed = true` is set in .ta/workflow.toml: the gate commands \
+                   (code the agent wrote: tests, build scripts, proc macros) run on your host \
+                   with your full environment, credentials and network, with no OS sandbox. \
+                   Remove the key to sandbox them again.";
+        tracing::warn!(gate = what, goal_id = ctx.goal_id.as_str(), "{why}");
+        eprintln!("WARNING: {why}");
+        audit_gate(ctx, "unsandboxed-opt-out", what, "", why);
+    }
+}
+
+/// Append a gate decision to the audit log. A failure to write it is reported but never
+/// hides the decision itself.
+pub(crate) fn audit_gate(ctx: &GateContext, event: &str, what: &str, command: &str, detail: &str) {
+    let Some(path) = &ctx.audit_log else {
+        return;
+    };
+    let result = ta_audit::AuditLog::open(path).and_then(|mut log| {
+        let mut ev = ta_audit::AuditEvent::new("ta-cli", ta_audit::AuditAction::PolicyDecision)
+            .with_target(format!("gate://{}/{}", ctx.goal_id, what))
+            .with_metadata(serde_json::json!({
+                "event": event,
+                "gate": what,
+                "command": command,
+                "detail": detail,
+                "goal_id": ctx.goal_id,
+            }));
+        if let Ok(id) = uuid::Uuid::parse_str(&ctx.goal_id) {
+            ev = ev.with_goal_run_id(id);
+        }
+        log.append(&mut ev)
+    });
+    if let Err(e) = result {
+        tracing::warn!(path = %path.display(), error = %e, "gate decision could not be audited");
+        eprintln!(
+            "[warn] The gate decision `{event}` could not be written to the audit log at {} ({e}). \
+             Check the file's permissions.",
+            path.display()
+        );
+    }
+}
+
+/// Output collected from a running gate command, one line at a time, echoed live.
+struct OutputSink {
+    label: String,
+    partial: Vec<u8>,
+    lines: Vec<String>,
+}
+
+impl OutputSink {
+    fn new(label: String) -> Self {
+        Self {
+            label,
+            partial: Vec::new(),
+            lines: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.partial.extend_from_slice(chunk);
+        while let Some(pos) = self.partial.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = self.partial.drain(..=pos).collect();
+            self.line(&raw[..pos]);
+        }
+    }
+
+    fn line(&mut self, raw: &[u8]) {
+        let text = String::from_utf8_lossy(raw);
+        let text = text.trim_end_matches('\r').to_string();
+        println!("        [{}] {}", self.label, text);
+        self.lines.push(text);
+    }
+
+    /// Flush a last line that had no newline.
+    fn finish(&mut self) {
+        if !self.partial.is_empty() {
+            let rest = std::mem::take(&mut self.partial);
+            self.line(&rest);
+        }
+    }
+}
+
+/// The cargo environment for a command run in the sandbox: the goal's own target
+/// directory (the shared build cache lives under `.ta/`, which the sandbox cannot write)
+/// and the lean-build variables the goal's agent was given.
+fn sandbox_cargo_env(staging: &Path) -> Vec<(String, String)> {
+    if !staging.join("Cargo.toml").exists() {
+        return Vec::new();
+    }
+    let mut env = vec![(
+        "CARGO_TARGET_DIR".to_string(),
+        goal_target_dir(staging).display().to_string(),
+    )];
+    env.extend(super::build_cache::gate_lean_env(staging));
+    env
+}
+
+/// Run one gate command (a `[verify]` command or a `required_checks` entry) and say
+/// how it ended. `shown` is the text the owner wrote, `command` the line that runs.
+///
+/// In the sandbox unless `[verify] unsandboxed = true`. Anything that stops the sandbox
+/// from being set up is a refusal: audited, explained, and nothing runs instead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_gate_command(
+    ctx: &GateContext,
+    config: &VerifyConfig,
+    what: &str,
+    shown: &str,
+    command: &str,
+    limits: &CommandLimits,
+    position: (usize, usize),
+    provider: SandboxProvider,
+) -> GateRun {
+    let refuse = |reason: String| -> GateRun {
+        tracing::error!(gate = what, command = shown, "gate refused: {reason}");
+        audit_gate(ctx, "refused", what, shown, &reason);
+        GateRun::Refused(reason)
+    };
+
+    let mut hosts = Vec::new();
+    for raw in &config.allow_hosts {
+        match ta_policy::document::validate_verify_host(raw) {
+            Ok(h) => hosts.push(h),
+            Err(why) => {
+                return refuse(format!(
+                    "`[verify] allow_hosts` in .ta/workflow.toml has an invalid entry, so \
+                     `{shown}` was not run: {why}"
+                ));
+            }
+        }
+    }
+
+    let sink = Arc::new(Mutex::new(OutputSink::new(command_label(shown))));
+    let inherited: HashMap<String, String> = std::env::vars().collect();
+    let mut sandbox_limits = VerifyLimits::new(
+        limits.no_output_timeout.unwrap_or(limits.timeout),
+        limits.timeout,
+    );
+    sandbox_limits.status_interval = limits.heartbeat_interval.max(Duration::from_secs(1));
+    let req = VerifyRequest {
+        command,
+        staging: &ctx.staging,
+        project_root: &ctx.project_root,
+        state_dir: ctx.state_dir.as_deref(),
+        user_home: ctx.user_home.as_deref(),
+        inherited_env: &inherited,
+        allow_hosts: &hosts,
+        limits: sandbox_limits,
+        prefetch: config.prefetch,
+        goal_id: &ctx.goal_id,
+    };
+    let out_sink = Arc::clone(&sink);
+    let status_sink = Arc::clone(&sink);
+    let status_label = format!("{}/{} {}", position.0, position.1, command_label(shown));
+    let mut extras = VerifyExtras {
+        env: if config.unsandboxed {
+            goal_cargo_env(&ctx.staging)
+        } else {
+            sandbox_cargo_env(&ctx.staging)
+        },
+        on_output: Some(Box::new(move |chunk| {
+            out_sink
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(chunk)
+        })),
+        on_status: Some(Box::new(move |elapsed, quiet| {
+            let lines = status_sink
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .lines
+                .len();
+            // Falls back to a plain line when stdout is not a terminal (CI logs).
+            if std::io::stdout().is_terminal() {
+                print!(
+                    "\r        [{}] still running... {}s, {} lines    ",
+                    status_label,
+                    elapsed.as_secs(),
+                    lines
+                );
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            } else {
+                println!(
+                    "        [{}] still running... ({}s elapsed, {} lines captured, \
+                     {}s since last progress)",
+                    status_label,
+                    elapsed.as_secs(),
+                    lines,
+                    quiet.as_secs()
+                );
+            }
+        })),
+        tail_bytes: None,
+    };
+
+    let started = Instant::now();
+    let outcome = if config.unsandboxed {
+        tracing::warn!(
+            gate = what,
+            command = shown,
+            goal_id = ctx.goal_id.as_str(),
+            "running a gate command WITHOUT the OS sandbox ([verify] unsandboxed = true)"
+        );
+        audit_gate(
+            ctx,
+            "ran-unsandboxed",
+            what,
+            shown,
+            "owner opt-out `[verify] unsandboxed = true`",
+        );
+        verify_sandbox::run_unsandboxed_with(&req, &mut extras)
+    } else {
+        verify_sandbox::run_sandboxed_with(&req, provider, &mut extras)
+    };
+    drop(extras);
+    let elapsed = started.elapsed();
+    let (lines, combined) = {
+        let mut s = sink.lock().unwrap_or_else(|p| p.into_inner());
+        s.finish();
+        (s.lines.clone(), s.lines.join("\n"))
+    };
+    // The removed-key note is about the sandbox's missing network; an unsandboxed run
+    // has the whole network, so it would only mislead.
+    let note = if config.unsandboxed {
+        None
+    } else {
+        removed_key_note()
+    };
+
+    match outcome {
+        VerifyOutcome::Passed { .. } => GateRun::Done(CommandOutput {
+            success: true,
+            exit_code: Some(0),
+            combined_output: combined,
+            elapsed,
+        }),
+        VerifyOutcome::Failed { exit, .. } => GateRun::Done(CommandOutput {
+            success: false,
+            exit_code: exit,
+            combined_output: match note {
+                Some(n) => format!("{combined}\n{n}"),
+                None => combined,
+            },
+            elapsed,
+        }),
+        VerifyOutcome::IdleTimeout { idle_timeout, .. } => GateRun::Aborted(hung_message(
+            position,
+            shown,
+            idle_timeout,
+            elapsed,
+            &lines,
+            note.as_deref(),
+        )),
+        VerifyOutcome::MaxDurationReached { max_duration, .. } => GateRun::Aborted(
+            timeout_message(shown, max_duration, &lines, note.as_deref()),
+        ),
+        other @ VerifyOutcome::BackgroundProcesses { .. } => {
+            GateRun::Aborted(other.failure_reason_with_removed_keys(shown, &[]))
+        }
+        VerifyOutcome::NetworkUnavailable { reason } => refuse(format!(
+            "`[verify] allow_hosts` could not be honoured, so `{shown}` was not run (the \
+             network was NOT opened instead): {reason} Fix or empty `allow_hosts` under \
+             [verify] in .ta/workflow.toml."
+        )),
+        VerifyOutcome::PrefetchFailed { command, reason } => refuse(format!(
+            "`{shown}` was not run: downloading its locked dependencies first (`{command}`) \
+             failed: {reason} Fix the dependency problem, or set `prefetch = false` under \
+             [verify] in .ta/workflow.toml if the project has no dependencies to download."
+        )),
+        VerifyOutcome::Unavailable { reason } => refuse(format!(
+            "`{shown}` was not run: this host cannot sandbox it ({reason}). Gate commands \
+             run code the agent wrote, so TA does not run them without the OS sandbox. Make a \
+             sandbox available on this host (macOS: /usr/bin/sandbox-exec; Linux: bwrap and \
+             a kernel with Landlock and seccomp; Windows: AppContainer), or accept the risk \
+             by setting `unsandboxed = true` under [verify] in .ta/workflow.toml (the \
+             commands then run with your full access, and TA warns on every run).{}",
+            if what == "verify" {
+                " Or skip the [verify] gates for one run with `--skip-verify`."
+            } else {
+                ""
+            }
+        )),
+        VerifyOutcome::SpawnFailed { reason } => GateRun::Aborted(format!(
+            "Failed to spawn '{shown}' in the sandbox: {reason}"
+        )),
+    }
+}
+
+/// When this process has read a `.ta/policy.yaml` that still has the removed
+/// `verify_allow_network` key: why a blocked download may be the cause of a failure, and
+/// what to write instead.
+fn removed_key_note() -> Option<String> {
+    let seen = ta_policy::document::removed_verify_keys_seen();
+    if seen.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Note: `.ta/policy.yaml` still has the removed key {} (ignored; it is no longer \
+         honoured, and it never gave these gate commands a network). The sandbox has NO \
+         network unless hosts are listed. If this failure is a blocked download or connection, \
+         allow only the hosts it needs: `[verify] allow_hosts = [\"host\"]` in \
+         .ta/workflow.toml for these gate commands (`verify_allow_hosts: [\"host\"]` in \
+         .ta/policy.yaml for auto-approve verification), then delete the old key.",
+        seen.iter()
+            .map(|k| format!("`{k}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// The error for a step that printed nothing for the no-output limit.
+fn hung_message(
+    position: (usize, usize),
+    cmd: &str,
+    limit: Duration,
+    elapsed: Duration,
+    lines: &[String],
+    note: Option<&str>,
+) -> String {
+    let diag = diagnose_output(lines);
+    let tail = last_lines(lines, 20);
+    let mut msg = format!(
+        "Verification step {}/{} HUNG: `{}` printed no output for {}s (ran {}s \
+         in total) and was killed.\n\
+         {}\n\
+         Last {} line(s) of output:\n{}\n\n\
+         To change the limit, set it for this command in .ta/workflow.toml:\n\
+         [[verify.commands]]\n\
+         run = \"{}\"\n\
+         no_output_timeout_secs = {}   # 0 disables the check\n\
+         or for every command:\n\
+         [verify]\n\
+         no_output_timeout_secs = {}   # default 300, 0 disables",
+        position.0,
+        position.1,
+        cmd,
+        limit.as_secs(),
+        elapsed.as_secs(),
+        diag.hang_summary().trim_end(),
+        tail.1,
+        tail.0,
+        cmd.replace('"', "\\\""),
+        limit.as_secs().max(1) * 2,
+        limit.as_secs().max(1) * 2,
+    );
+    if let Some(n) = note {
+        msg.push_str("\n\n");
+        msg.push_str(n);
+    }
+    msg
+}
+
+/// The error for a step still running at its total time limit.
+fn timeout_message(cmd: &str, timeout: Duration, lines: &[String], note: Option<&str>) -> String {
+    let (context, count) = last_lines(lines, 20);
+    let mut msg = format!(
+        "Command timed out after {}s: {}\n\n\
+         Last {} lines of output:\n{}\n\n\
+         To increase the timeout, set timeout_secs for this command in .ta/workflow.toml:\n\
+         [[verify.commands]]\n\
+         run = \"{}\"\n\
+         timeout_secs = {}",
+        timeout.as_secs(),
+        cmd,
+        count,
+        context,
+        cmd,
+        timeout.as_secs() * 2
+    );
+    if let Some(n) = note {
+        msg.push_str("\n\n");
+        msg.push_str(n);
+    }
+    msg
 }
 
 /// The cargo environment for commands run in a goal's staging directory: the build
@@ -87,16 +760,17 @@ pub fn goal_target_dir(staging_dir: &Path) -> std::path::PathBuf {
     staging_dir.join("target")
 }
 
-/// Same as [`run_verification`], with extra environment variables for every command.
-pub fn run_verification_with_env(
-    config: &VerifyConfig,
-    staging_dir: &Path,
-    env: &[(String, String)],
-) -> VerificationResult {
+/// Runs one step: the command, its limits and its `(position, total)`.
+type StepRunner<'a> = dyn FnMut(&VerifyCommand, &CommandLimits, (usize, usize)) -> GateRun + 'a;
+
+/// Run the configured steps one at a time through `runner`, print each result and a
+/// timing summary, and collect the outcome. `mode` says what the commands run under.
+fn run_steps(config: &VerifyConfig, mode: &str, runner: &mut StepRunner<'_>) -> VerificationResult {
     if config.commands.is_empty() {
         return VerificationResult {
             passed: true,
             warnings: Vec::new(),
+            refused: false,
         };
     }
 
@@ -109,14 +783,15 @@ pub fn run_verification_with_env(
 
     println!();
     println!(
-        "[apply] Running verification ({} command{}, timeout {}s):",
+        "[apply] Running verification ({} command{}, timeout {}s), {}:",
         total,
         if total == 1 { "" } else { "s" },
-        total_timeout_secs
+        total_timeout_secs,
+        mode
     );
     for (i, cmd) in config.commands.iter().enumerate() {
         let quiet_limit = match config.command_no_output_timeout(cmd) {
-            Some(s) => format!("hung after {}s without output", s),
+            Some(s) => format!("hung after {}s without progress", s),
             None => "no-output limit off".to_string(),
         };
         println!(
@@ -132,6 +807,7 @@ pub fn run_verification_with_env(
 
     let mut warnings = Vec::new();
     let mut all_passed = true;
+    let mut refused = false;
     // (label, outcome, elapsed) per step, printed as a summary at the end.
     let mut timings: Vec<(String, &'static str, Duration)> = Vec::new();
 
@@ -155,18 +831,16 @@ pub fn run_verification_with_env(
         }
 
         let step_start = Instant::now();
-        match run_single_command_ext(
-            &cmd.run,
-            staging_dir,
+        match runner(
+            cmd,
             &CommandLimits {
                 timeout,
                 no_output_timeout: no_output,
                 heartbeat_interval: heartbeat,
             },
             (i + 1, total),
-            env,
         ) {
-            Ok(output) => {
+            GateRun::Done(output) => {
                 if output.success {
                     timings.push((cmd.run.clone(), "PASS", output.elapsed));
                     println!(
@@ -205,20 +879,42 @@ pub fn run_verification_with_env(
                     });
                 }
             }
-            Err(e) => {
+            GateRun::Aborted(text) => {
                 all_passed = false;
-                let outcome = if e.to_string().contains("HUNG") {
+                let outcome = if text.contains("HUNG") {
                     "HUNG"
                 } else {
                     "ERROR"
                 };
                 timings.push((cmd.run.clone(), outcome, step_start.elapsed()));
-                println!("  [{}/{}] {}  {}\n{}", i + 1, total, outcome, cmd.run, e);
+                println!("  [{}/{}] {}  {}\n{}", i + 1, total, outcome, cmd.run, text);
                 warnings.push(VerificationWarning {
                     command: cmd.run.clone(),
                     exit_code: None,
-                    output: e.to_string(),
+                    output: text,
                 });
+            }
+            GateRun::Refused(text) => {
+                all_passed = false;
+                refused = true;
+                timings.push((cmd.run.clone(), "REFUSED", step_start.elapsed()));
+                println!(
+                    "  [{}/{}] REFUSED  {} (not run)\n{}",
+                    i + 1,
+                    total,
+                    cmd.run,
+                    text
+                );
+                warnings.push(VerificationWarning {
+                    command: cmd.run.clone(),
+                    exit_code: None,
+                    output: text,
+                });
+                // The same cause refuses every later step: stop instead of repeating it.
+                if i + 1 < total {
+                    println!("  {} later step(s) were not attempted.", total - (i + 1));
+                }
+                break;
             }
         }
     }
@@ -227,7 +923,7 @@ pub fn run_verification_with_env(
     println!("  Step timings:");
     for (i, (run, outcome, elapsed)) in timings.iter().enumerate() {
         println!(
-            "    {}/{}  {:<5} {:>7.1}s  {}",
+            "    {}/{}  {:<7} {:>7.1}s  {}",
             i + 1,
             total,
             outcome,
@@ -249,6 +945,7 @@ pub fn run_verification_with_env(
     VerificationResult {
         passed: all_passed,
         warnings,
+        refused,
     }
 }
 
@@ -585,31 +1282,9 @@ pub(crate) fn run_single_command_ext(
                         let _ = stderr_handle.join();
 
                         let lines = output_lines.lock().unwrap().clone();
-                        let diag = diagnose_output(&lines);
-                        let tail = last_lines(&lines, 20);
                         return Err(anyhow::anyhow!(
-                            "Verification step {}/{} HUNG: `{}` printed no output for {}s (ran {}s \
-                             in total) and was killed.\n\
-                             {}\n\
-                             Last {} line(s) of output:\n{}\n\n\
-                             To change the limit, set it for this command in .ta/workflow.toml:\n\
-                             [[verify.commands]]\n\
-                             run = \"{}\"\n\
-                             no_output_timeout_secs = {}   # 0 disables the check\n\
-                             or for every command:\n\
-                             [verify]\n\
-                             no_output_timeout_secs = {}   # default 300, 0 disables",
-                            position.0,
-                            position.1,
-                            cmd,
-                            limit.as_secs(),
-                            elapsed.as_secs(),
-                            diag.hang_summary().trim_end(),
-                            tail.1,
-                            tail.0,
-                            cmd.replace('"', "\\\""),
-                            limit.as_secs().max(1) * 2,
-                            limit.as_secs().max(1) * 2,
+                            "{}",
+                            hung_message(position, cmd, limit, elapsed, &lines, None)
                         ));
                     }
                 }
@@ -621,21 +1296,9 @@ pub(crate) fn run_single_command_ext(
                     let _ = stderr_handle.join();
 
                     let lines = output_lines.lock().unwrap().clone();
-                    let (context, count) = last_lines(&lines, 20);
-
                     return Err(anyhow::anyhow!(
-                        "Command timed out after {}s: {}\n\n\
-                         Last {} lines of output:\n{}\n\n\
-                         To increase the timeout, set timeout_secs for this command in .ta/workflow.toml:\n\
-                         [[verify.commands]]\n\
-                         run = \"{}\"\n\
-                         timeout_secs = {}",
-                        timeout.as_secs(),
-                        cmd,
-                        count,
-                        context,
-                        cmd,
-                        timeout.as_secs() * 2
+                        "{}",
+                        timeout_message(cmd, timeout, &lines, None)
                     ));
                 }
 
@@ -759,7 +1422,11 @@ pub fn execute(config: &GatewayConfig, goal_id: Option<&str>) -> anyhow::Result<
         );
     }
 
-    // The project's workflow.toml, not the staging copy the agent can write.
+    // The project's workflow.toml, not the staging copy the agent can write. A file that
+    // does not parse stops here: running on defaults would verify nothing.
+    if let Some(why) = workflow_load_error(&config.workspace_root) {
+        anyhow::bail!("{why}");
+    }
     let workflow_config = load_trusted_workflow(&config.workspace_root);
 
     if workflow_config.verify.commands.is_empty() {
@@ -778,14 +1445,23 @@ pub fn execute(config: &GatewayConfig, goal_id: Option<&str>) -> anyhow::Result<
     );
     println!("  Staging: {}", staging_dir.display());
 
-    let result = run_verification(&workflow_config.verify, staging_dir);
+    let ctx = GateContext::for_goal(config, goal.goal_run_id, staging_dir);
+    let result = run_verification_in_staging(&workflow_config.verify, &ctx);
 
     if result.passed {
         println!();
         println!("All verification checks passed. Ready to build draft.");
     } else {
         println!();
-        for warning in &result.warnings {
+        let last = result.warnings.len().saturating_sub(1);
+        for (i, warning) in result.warnings.iter().enumerate() {
+            // A refusal ends the run, so it is always the last warning.
+            if result.refused && i == last {
+                println!("Not run: {}", warning.command);
+                println!("  {}", warning.output);
+                println!();
+                continue;
+            }
             println!("Failed: {}", warning.command);
             if !warning.output.is_empty() {
                 // Show first 10 lines of output.
@@ -799,8 +1475,13 @@ pub fn execute(config: &GatewayConfig, goal_id: Option<&str>) -> anyhow::Result<
             }
             println!();
         }
-        println!("Fix the issues above, then re-run `ta verify`.");
-        println!("Or use `ta run --follow-up` to re-enter the agent.");
+        if result.refused {
+            println!("The commands above were NOT run, so nothing failed and nothing passed.");
+            println!("Make the change the message names, then re-run `ta verify`.");
+        } else {
+            println!("Fix the issues above, then re-run `ta verify`.");
+            println!("Or use `ta run --follow-up` to re-enter the agent.");
+        }
     }
 
     if result.passed {
@@ -1194,9 +1875,13 @@ mod tests {
         std::fs::create_dir_all(staging.path().join("src")).unwrap();
         std::fs::write(staging.path().join("src/lib.rs"), "pub fn a() {}\n").unwrap();
         let cargo = env!("CARGO");
-        let config = simple_config(vec![&format!("'{cargo}' check --offline --quiet")], 300);
+        // This test is about reclaiming `target/`, not about confinement, and `cargo`
+        // here is the toolchain running the tests: run it unconfined.
+        let mut config = simple_config(vec![&format!("'{cargo}' check --offline --quiet")], 300);
+        config.unsandboxed = true;
+        let ctx = test_ctx(staging.path(), staging.path());
 
-        let first = run_verification_in_staging(&config, staging.path());
+        let first = run_verification_in_staging(&config, &ctx);
         assert!(first.passed, "first gate run failed: {:?}", first.warnings);
         assert!(goal_target_dir(staging.path()).join("debug").exists());
 
@@ -1208,7 +1893,7 @@ mod tests {
         assert!(!goal_target_dir(staging.path()).exists());
         assert!(staging.path().join("src/lib.rs").exists());
 
-        let second = run_verification_in_staging(&config, staging.path());
+        let second = run_verification_in_staging(&config, &ctx);
         assert!(
             second.passed,
             "gate after reclaim failed: {:?}",
@@ -1232,7 +1917,7 @@ mod tests {
         std::fs::write(
             project.path().join(".ta/workflow.toml"),
             format!(
-                "[verify]\ncommands = [\"touch '{}'\"]\n",
+                "[verify]\nunsandboxed = true\ncommands = [\"touch '{}'\"]\n",
                 project_marker.display()
             ),
         )
@@ -1271,5 +1956,453 @@ mod tests {
             !agent_marker.exists(),
             "a workflow.toml from staging chose a command the host ran"
         );
+    }
+
+    // ── The gate runs agent-written commands in the OS sandbox ───────────────────────
+
+    #[cfg(unix)]
+    /// A gate context for tests: the project and staging directories are given.
+    fn test_ctx(project: &Path, staging: &Path) -> GateContext {
+        GateContext {
+            project_root: project.to_path_buf(),
+            staging: staging.to_path_buf(),
+            goal_id: "g1".to_string(),
+            audit_log: None,
+            state_dir: None,
+            user_home: None,
+        }
+    }
+
+    #[cfg(unix)]
+    /// A fake project, goal staging copy, fake HOME with a canary credential, a
+    /// directory outside everything, and an audit log.
+    struct GateWorld {
+        _root: TempDir,
+        project: std::path::PathBuf,
+        staging: std::path::PathBuf,
+        home: std::path::PathBuf,
+        outside: std::path::PathBuf,
+        audit: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    const CANARY: &str = "FAKE-CREDENTIAL-CANARY";
+
+    #[cfg(unix)]
+    fn gate_world() -> GateWorld {
+        let root = TempDir::new().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let mk = |rel: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
+        let project = mk("proj");
+        let staging = mk("proj/.ta/staging/g1");
+        let home = mk("home");
+        mk("home/.ssh");
+        std::fs::write(home.join(".ssh/id_fake"), CANARY).unwrap();
+        let outside = mk("outside");
+        let audit = mk("audit").join("audit.jsonl");
+        GateWorld {
+            _root: root,
+            project,
+            staging,
+            home,
+            outside,
+            audit,
+        }
+    }
+
+    #[cfg(unix)]
+    fn world_ctx(w: &GateWorld) -> GateContext {
+        GateContext {
+            project_root: w.project.clone(),
+            staging: w.staging.clone(),
+            goal_id: "g1".to_string(),
+            audit_log: Some(w.audit.clone()),
+            state_dir: None,
+            user_home: Some(w.home.clone()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn audit_text(w: &GateWorld) -> String {
+        std::fs::read_to_string(&w.audit).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    /// Whether this host can run a sandboxed gate command at all. Skips (or fails when
+    /// `TA_REQUIRE_SANDBOX_CONFORMANCE=1`) on a host that cannot, such as a CI container
+    /// that cannot nest a sandbox.
+    fn sandbox_usable(w: &GateWorld) -> bool {
+        let probe = run_verification_in_staging_with(
+            &simple_config(vec!["exit 0"], 60),
+            &world_ctx(w),
+            verify_sandbox::detect_provider(),
+        );
+        if probe.passed {
+            return true;
+        }
+        assert!(
+            std::env::var("TA_REQUIRE_SANDBOX_CONFORMANCE").as_deref() != Ok("1"),
+            "no usable sandbox here ({:?}), but TA_REQUIRE_SANDBOX_CONFORMANCE=1 requires it",
+            probe.warnings
+        );
+        eprintln!(
+            "SKIP: no usable OS sandbox on this host: {:?}",
+            probe.warnings
+        );
+        false
+    }
+
+    #[cfg(unix)]
+    fn run_gate(w: &GateWorld, command: &str, unsandboxed: bool) -> VerificationResult {
+        let mut config = simple_config(vec![command], 120);
+        config.unsandboxed = unsandboxed;
+        run_verification_in_staging_with(&config, &world_ctx(w), verify_sandbox::detect_provider())
+    }
+
+    #[cfg(unix)]
+    fn all_output(r: &VerificationResult) -> String {
+        r.warnings
+            .iter()
+            .map(|w| w.output.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Positive control: an ordinary command and a write inside staging still pass, so
+    /// the denials below are the sandbox's doing and not a broken fixture.
+    #[cfg(unix)]
+    #[test]
+    fn sandboxed_gate_still_runs_a_command_and_writes_in_staging() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        let cmd = format!("echo ok > '{}/wrote_in_staging'", w.staging.display());
+        let r = run_gate(&w, &cmd, false);
+        assert!(r.passed, "{:?}", r.warnings);
+        assert!(!r.refused);
+        assert_eq!(
+            std::fs::read_to_string(w.staging.join("wrote_in_staging"))
+                .unwrap()
+                .trim(),
+            "ok"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_command_cannot_read_a_credential_in_the_owners_home() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        let cmd = format!("/bin/cat '{}/.ssh/id_fake'", w.home.display());
+        let blocked = run_gate(&w, &cmd, false);
+        assert!(!blocked.passed, "the canary was readable from the gate");
+        assert!(
+            !all_output(&blocked).contains(CANARY),
+            "the canary reached the gate's output: {}",
+            all_output(&blocked)
+        );
+        // Control: the same command, unconfined, reads it. Without this the test would
+        // also pass if the fixture were wrong.
+        let open = run_gate(&w, &cmd, true);
+        assert!(open.passed, "{:?}", open.warnings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_command_cannot_write_outside_staging() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        let escaped = w.outside.join("escaped");
+        let cmd = format!("echo pwned > '{}'", escaped.display());
+        let blocked = run_gate(&w, &cmd, false);
+        assert!(!blocked.passed, "a write outside staging succeeded");
+        assert!(!escaped.exists(), "the gate wrote outside staging");
+        // Control: unconfined, the same write lands.
+        let open = run_gate(&w, &cmd, true);
+        assert!(open.passed, "{:?}", open.warnings);
+        assert!(escaped.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_command_cannot_write_into_the_project_tree() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        // `.ta/policy.yaml` of the real project: staging lives under it, but only
+        // staging itself is writable.
+        let target = w.project.join(".ta/policy.yaml");
+        std::fs::write(&target, "original").unwrap();
+        let cmd = format!("echo pwned > '{}'", target.display());
+        let r = run_gate(&w, &cmd, false);
+        assert!(!r.passed);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gate_command_cannot_connect_to_a_loopback_listener() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cmd = format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}");
+        let blocked = run_gate(&w, &cmd, false);
+        assert!(
+            !blocked.passed,
+            "the sandboxed gate reached a loopback listener"
+        );
+        // Control: unconfined, the same connection works.
+        let open = run_gate(&w, &cmd, true);
+        assert!(open.passed, "{:?}", open.warnings);
+    }
+
+    /// `required_checks` used to be run directly on the host. They now run in the same
+    /// sandbox: the canary stays unreadable, and a check that is only text still works.
+    #[cfg(unix)]
+    #[test]
+    fn required_checks_run_in_the_sandbox() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        std::fs::write(w.staging.join("hello.txt"), "hello from staging").unwrap();
+        let config = simple_config(vec![], 120);
+        let checks = vec![
+            format!("/bin/cat {}/.ssh/id_fake", w.home.display()),
+            format!("/bin/cat {}/hello.txt", w.staging.display()),
+        ];
+        let entries = run_required_checks_with(
+            &checks,
+            &config,
+            &world_ctx(&w),
+            verify_sandbox::detect_provider(),
+        );
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].exit_code, 0, "the canary was readable");
+        assert!(
+            !entries[0].stdout_tail.contains(CANARY),
+            "{}",
+            entries[0].stdout_tail
+        );
+        assert_eq!(entries[1].exit_code, 0, "{}", entries[1].stdout_tail);
+        assert!(entries[1].stdout_tail.contains("hello from staging"));
+    }
+
+    /// A `required_checks` entry is a program and arguments, never shell syntax: `&&`
+    /// and `;` reach the program as text, as they did when it was run directly.
+    #[cfg(unix)]
+    #[test]
+    fn required_check_text_is_not_interpreted_by_a_shell() {
+        let w = gate_world();
+        let marker = w.staging.join("shell_ran");
+        let checks = vec![format!(
+            "/bin/echo hi && /usr/bin/touch {} ; $HOME `id`",
+            marker.display()
+        )];
+        let mut config = simple_config(vec![], 120);
+        // Unconfined so the assertion holds on a host without a usable sandbox too.
+        config.unsandboxed = true;
+        let entries =
+            run_required_checks_with(&checks, &config, &world_ctx(&w), SandboxProvider::None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].exit_code, 0, "{}", entries[0].stdout_tail);
+        assert!(!marker.exists(), "the entry was run through a shell");
+        assert!(
+            entries[0].stdout_tail.contains("hi && /usr/bin/touch"),
+            "{}",
+            entries[0].stdout_tail
+        );
+        assert!(entries[0].stdout_tail.contains("$HOME `id`"));
+    }
+
+    /// With no usable sandbox the gate does not run the command, says why and what to
+    /// do, and records the refusal in the audit log. It never falls back to the host.
+    #[cfg(unix)]
+    #[test]
+    fn gate_without_a_sandbox_refuses_and_runs_nothing() {
+        let w = gate_world();
+        let marker = w.staging.join("ran");
+        let cmd = format!("touch '{}'", marker.display());
+        let config = simple_config(vec![&cmd], 60);
+        let r = run_verification_in_staging_with(&config, &world_ctx(&w), SandboxProvider::None);
+        assert!(!r.passed);
+        assert!(r.refused);
+        assert!(!marker.exists(), "the command ran without a sandbox");
+        assert_eq!(r.warnings.len(), 1);
+        let text = &r.warnings[0].output;
+        assert!(text.contains("was not run"), "{text}");
+        assert!(text.contains("unsandboxed = true"), "{text}");
+        assert!(text.contains(".ta/workflow.toml"), "{text}");
+        assert!(text.contains("--skip-verify"), "{text}");
+        let log = audit_text(&w);
+        assert!(log.contains("refused"), "{log}");
+        assert!(log.contains("gate://g1/verify"), "{log}");
+
+        // The same for required_checks: recorded as failed, with the reason.
+        let checks = vec![format!("/usr/bin/touch {}", marker.display())];
+        let entries =
+            run_required_checks_with(&checks, &config, &world_ctx(&w), SandboxProvider::None);
+        assert!(!marker.exists(), "the check ran without a sandbox");
+        assert_eq!(entries[0].exit_code, -1);
+        assert!(entries[0].stdout_tail.starts_with("REFUSED, not run"));
+        assert!(audit_text(&w).contains("gate://g1/required_check"));
+    }
+
+    /// A refusal stops the run at once: later steps are not attempted.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_stops_the_remaining_steps() {
+        let w = gate_world();
+        let config = simple_config(vec!["exit 0", "exit 0", "exit 0"], 60);
+        let r = run_verification_in_staging_with(&config, &world_ctx(&w), SandboxProvider::None);
+        assert!(r.refused);
+        assert_eq!(r.warnings.len(), 1);
+    }
+
+    /// The owner's explicit opt-out runs the command on the host, with a warning in the
+    /// audit log (and on stderr) every time.
+    #[cfg(unix)]
+    #[test]
+    fn unsandboxed_opt_out_runs_the_command_and_is_audited() {
+        let w = gate_world();
+        let marker = w.outside.join("ran_unsandboxed");
+        let cmd = format!("touch '{}'", marker.display());
+        let mut config = simple_config(vec![&cmd], 60);
+        config.unsandboxed = true;
+        let r = run_verification_in_staging_with(&config, &world_ctx(&w), SandboxProvider::None);
+        assert!(r.passed, "{:?}", r.warnings);
+        assert!(marker.exists());
+        let log = audit_text(&w);
+        assert!(log.contains("unsandboxed-opt-out"), "{log}");
+        assert!(log.contains("ran-unsandboxed"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bad_allow_hosts_entry_refuses_the_gate_instead_of_widening_it() {
+        let w = gate_world();
+        let marker = w.staging.join("ran");
+        let cmd = format!("touch '{}'", marker.display());
+        let mut config = simple_config(vec![&cmd], 60);
+        config.allow_hosts = vec!["*".to_string()];
+        let r = run_verification_in_staging_with(
+            &config,
+            &world_ctx(&w),
+            verify_sandbox::detect_provider(),
+        );
+        assert!(r.refused, "{:?}", r.warnings);
+        assert!(!marker.exists());
+        assert!(r.warnings[0].output.contains("[verify] allow_hosts"));
+        assert!(audit_text(&w).contains("refused"));
+    }
+
+    /// A `workflow.toml` that does not parse is reported, not read as "no gates".
+    #[test]
+    fn a_malformed_workflow_toml_is_an_error_not_an_empty_gate_list() {
+        let project = TempDir::new().unwrap();
+        assert!(workflow_load_error(project.path()).is_none(), "no file");
+        std::fs::create_dir_all(project.path().join(".ta")).unwrap();
+        let file = project.path().join(".ta/workflow.toml");
+        std::fs::write(&file, "[verify]\ncommands = [\"cargo test\"]\n").unwrap();
+        assert!(workflow_load_error(project.path()).is_none(), "valid file");
+        std::fs::write(&file, "[verify\ncommands = ").unwrap();
+        let why = workflow_load_error(project.path()).expect("must be an error");
+        assert!(why.contains("workflow.toml"), "{why}");
+        assert!(why.contains("--skip-verify"), "{why}");
+    }
+
+    /// A `.ta/policy.yaml` that still carries the removed `verify_allow_network: true`
+    /// is read when the gate starts, and a failing sandboxed command says that a blocked
+    /// network may be the reason and what to write instead. The key opens nothing.
+    #[cfg(unix)]
+    #[test]
+    fn the_removed_network_key_is_reported_by_the_gate_and_opens_nothing() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        std::fs::write(
+            w.project.join(".ta/policy.yaml"),
+            "defaults:\n  auto_approve:\n    drafts:\n      conditions:\n        \
+             verify_allow_network: true\n",
+        )
+        .unwrap();
+        let r = run_gate(&w, "exit 7", false);
+        assert!(!r.passed);
+        let text = all_output(&r);
+        assert!(text.contains("verify_allow_network"), "{text}");
+        assert!(text.contains("[verify] allow_hosts"), "{text}");
+        assert!(text.contains("NO network"), "{text}");
+        assert!(ta_policy::document::removed_verify_keys_seen()
+            .contains(&"verify_allow_network".to_string()));
+    }
+
+    /// A normal Rust project still verifies: `cargo test` runs in the sandbox, builds
+    /// into the staging copy's own `target/`, and passes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cargo_test_gate_passes_in_the_sandbox_for_a_plain_rust_project() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        std::fs::create_dir_all(w.staging.join("src")).unwrap();
+        std::fs::write(
+            w.staging.join("Cargo.toml"),
+            "[package]\nname = \"gate_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            w.staging.join("Cargo.lock"),
+            "# This file is automatically @generated by Cargo.\nversion = 4\n\n[[package]]\nname = \"gate_probe\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            w.staging.join("src/lib.rs"),
+            "pub fn one() -> u32 { 1 }\n#[cfg(test)]\nmod t { #[test] fn it_works() { assert_eq!(super::one(), 1); } }\n",
+        )
+        .unwrap();
+        let r = run_gate(&w, "cargo test --quiet", false);
+        assert!(r.passed && !r.refused, "{:?}", r.warnings);
+        assert!(
+            goal_target_dir(&w.staging).join("debug").exists(),
+            "the build did not land in the staging copy's own target/"
+        );
+    }
+
+    /// The same removed key in `[verify]` of workflow.toml is noticed too, and a value
+    /// of `true` opens no network.
+    #[cfg(unix)]
+    #[test]
+    fn the_removed_network_key_in_workflow_toml_is_reported_and_opens_nothing() {
+        let w = gate_world();
+        std::fs::write(
+            w.project.join(".ta/workflow.toml"),
+            "[verify]\nverify_allow_network = true\ncommands = [\"exit 0\"]\n",
+        )
+        .unwrap();
+        let cfg = ta_submit::WorkflowConfig::load(&w.project.join(".ta/workflow.toml")).unwrap();
+        assert!(
+            cfg.verify.allow_hosts.is_empty(),
+            "the key must not open hosts"
+        );
+        let r =
+            run_verification_in_staging_with(&cfg.verify, &world_ctx(&w), SandboxProvider::None);
+        assert!(r.refused);
+        assert!(ta_policy::document::removed_verify_keys_seen()
+            .contains(&"verify_allow_network".to_string()));
     }
 }

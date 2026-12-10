@@ -251,6 +251,33 @@ impl VerifyLimits {
     }
 }
 
+/// Receives chunks of a running command's combined output.
+pub type OutputCallback<'a> = Box<dyn FnMut(&[u8]) + 'a>;
+/// Receives `(time since start, time since last progress)` every status interval.
+pub type StatusCallback<'a> = Box<dyn FnMut(Duration, Duration) + 'a>;
+
+/// TA-chosen additions to one verification run, for callers that are not the policy
+/// path (the CLI's `[verify]` and `[[required_checks]]` gates).
+///
+/// Nothing here widens the sandbox: the policy, the scrubbed environment and the
+/// network rules come from the [`VerifyRequest`] alone.
+#[derive(Default)]
+pub struct VerifyExtras<'a> {
+    /// Variables added to the command's environment after the scrub (the scrub drops
+    /// `CARGO_TARGET_DIR` and the build-tuning variables). Only for values TA chose
+    /// itself, never for anything read from a file the agent could have written.
+    pub env: Vec<(String, String)>,
+    /// Called with each new chunk of the command's combined output while it runs, and
+    /// once more with whatever remained when it ended. Chunks may split a line.
+    pub on_output: Option<OutputCallback<'a>>,
+    /// Called every `limits.status_interval` with the time since the start and the time
+    /// since the last sign of progress.
+    pub on_status: Option<StatusCallback<'a>>,
+    /// How much of the end of the output [`VerifyOutcome`] keeps; default
+    /// [`OUTPUT_TAIL_BYTES`].
+    pub tail_bytes: Option<u64>,
+}
+
 /// How a verification command ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyOutcome {
@@ -306,7 +333,37 @@ impl VerifyOutcome {
     }
 
     /// One line saying what happened, for a review blocker or log. Empty for a pass.
+    ///
+    /// When this process has read a `.ta/policy.yaml` that still carries the removed
+    /// `verify_allow_network` key, a failure that can be a blocked network says so and
+    /// names the replacement.
     pub fn failure_reason(&self, command: &str) -> String {
+        self.failure_reason_with_removed_keys(
+            command,
+            &ta_policy::document::removed_verify_keys_seen(),
+        )
+    }
+
+    /// [`VerifyOutcome::failure_reason`] for an explicit list of removed policy keys,
+    /// so the hint is testable without the process-wide record.
+    pub fn failure_reason_with_removed_keys(&self, command: &str, removed: &[String]) -> String {
+        let mut reason = self.describe(command);
+        let may_be_network = matches!(
+            self,
+            VerifyOutcome::Failed { .. }
+                | VerifyOutcome::IdleTimeout { .. }
+                | VerifyOutcome::MaxDurationReached { .. }
+                | VerifyOutcome::NetworkUnavailable { .. }
+                | VerifyOutcome::PrefetchFailed { .. }
+        );
+        if may_be_network && !removed.is_empty() {
+            reason.push(' ');
+            reason.push_str(&ta_policy::document::removed_verify_key_hint(removed));
+        }
+        reason
+    }
+
+    fn describe(&self, command: &str) -> String {
         let tail = |t: &str| {
             let t = t.trim();
             if t.is_empty() {
@@ -766,6 +823,15 @@ pub(crate) fn build_env_for(
 /// Run `req.command` inside the sandbox of `provider`. Never runs it unconfined:
 /// a provider of `None`, or one that cannot be applied, yields `Unavailable`.
 pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> VerifyOutcome {
+    run_sandboxed_with(req, provider, &mut VerifyExtras::default())
+}
+
+/// [`run_sandboxed`] with [`VerifyExtras`].
+pub fn run_sandboxed_with(
+    req: &VerifyRequest<'_>,
+    provider: SandboxProvider,
+    extras: &mut VerifyExtras<'_>,
+) -> VerifyOutcome {
     // A list that cannot be honoured stops the run before anything starts, and the
     // network is never opened instead.
     if !req.allow_hosts.is_empty() {
@@ -782,7 +848,7 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
         SandboxProvider::MacosSandboxExec
         | SandboxProvider::LinuxBwrap
         | SandboxProvider::LinuxLandlock => {}
-        SandboxProvider::WindowsAppContainer => return run_sandboxed_windows(req),
+        SandboxProvider::WindowsAppContainer => return run_sandboxed_windows(req, extras),
         SandboxProvider::WindowsJobObject => {
             return VerifyOutcome::Unavailable {
                 reason: "only the Windows AppContainer provider can confine a verification \
@@ -826,6 +892,7 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
             }
         }
     }
+    env.extend(extras.env.iter().cloned());
 
     let route = egress.as_ref().map(VerifyEgress::route);
     let policy = build_policy(req, provider, &home, route.as_ref());
@@ -850,16 +917,19 @@ pub fn run_sandboxed(req: &VerifyRequest<'_>, provider: SandboxProvider) -> Veri
         };
     }
     let outcome = run_process(
-        req.command,
-        Launch::Exec {
-            program: &wrapped.command,
-            args: &wrapped.args,
+        Run {
+            label: req.command,
+            launch: Launch::Exec {
+                program: &wrapped.command,
+                args: &wrapped.args,
+            },
+            env: &wrapped.env,
+            cwd: &wrapped.working_dir,
+            limits: req.limits,
+            scratch: &scratch.dir,
+            watch: &watch_dirs(req, &scratch.dir),
         },
-        &wrapped.env,
-        &wrapped.working_dir,
-        req.limits,
-        &scratch.dir,
-        &watch_dirs(req, &scratch.dir),
+        extras,
     );
     match &egress {
         Some(e) => e.annotate(outcome),
@@ -903,7 +973,7 @@ fn windows_hosts_decline(req: &VerifyRequest<'_>) -> Option<VerifyOutcome> {
 /// A non-empty `verify_allow_hosts` is declined: the container has no route to the
 /// egress proxy from here (the agent's named-pipe relay lives in the CLI), and the
 /// answer is never an open network.
-fn run_sandboxed_windows(req: &VerifyRequest<'_>) -> VerifyOutcome {
+fn run_sandboxed_windows(req: &VerifyRequest<'_>, extras: &mut VerifyExtras<'_>) -> VerifyOutcome {
     if let Some(declined) = windows_hosts_decline(req) {
         return declined;
     }
@@ -1050,26 +1120,41 @@ fn run_sandboxed_windows(req: &VerifyRequest<'_>) -> VerifyOutcome {
             }
         }
     }
+    env.extend(extras.env.iter().cloned());
 
     // `container` was declared after `scratch`, so it is dropped first once this
     // returns: its access grants are revoked, then the scratch directory is removed.
     run_process(
-        req.command,
-        Launch::Contained {
-            container: &container,
-            command_line: &command_line,
+        Run {
+            label: req.command,
+            launch: Launch::Contained {
+                container: &container,
+                command_line: &command_line,
+            },
+            env: &env,
+            cwd: &staging,
+            limits: req.limits,
+            scratch: &scratch.dir,
+            watch: &watch_dirs(&wreq, &scratch.dir),
         },
-        &env,
-        &staging,
-        req.limits,
-        &scratch.dir,
-        &watch_dirs(&wreq, &scratch.dir),
+        extras,
     )
 }
 
 /// Run `req.command` with NO confinement: the daemon user, the caller's whole
 /// environment, the network. Only for an owner who set `verify_unsandboxed`.
 pub fn run_unsandboxed(req: &VerifyRequest<'_>) -> VerifyOutcome {
+    run_unsandboxed_with(req, &mut VerifyExtras::default())
+}
+
+/// [`run_unsandboxed`] with [`VerifyExtras`] (the extra variables are added to the
+/// inherited environment).
+pub fn run_unsandboxed_with(
+    req: &VerifyRequest<'_>,
+    extras: &mut VerifyExtras<'_>,
+) -> VerifyOutcome {
+    let mut inherited = req.inherited_env.clone();
+    inherited.extend(extras.env.iter().cloned());
     let scratch = match Scratch::create() {
         Ok(s) => s,
         Err(e) => {
@@ -1090,13 +1175,16 @@ pub fn run_unsandboxed(req: &VerifyRequest<'_>) -> VerifyOutcome {
         command: req.command,
     };
     run_process(
-        req.command,
-        launch,
-        req.inherited_env,
-        req.staging,
-        req.limits,
-        &scratch.dir,
-        &watch_dirs(req, &scratch.dir),
+        Run {
+            label: req.command,
+            launch,
+            env: &inherited,
+            cwd: req.staging,
+            limits: req.limits,
+            scratch: &scratch.dir,
+            watch: &watch_dirs(req, &scratch.dir),
+        },
+        extras,
     )
 }
 
@@ -1398,7 +1486,7 @@ fn spawn_std(
 /// `limits.idle_timeout` or runs past `limits.max_duration`. Progress is output
 /// bytes or a change in the watched directories. Logs a status line every
 /// `limits.status_interval`. `Err` carries a spawn or wait failure.
-fn run_watched(w: &Watched<'_>) -> Result<Watch, String> {
+fn run_watched(w: &Watched<'_>, extras: &mut VerifyExtras<'_>) -> Result<Watch, String> {
     #[cfg(unix)]
     let marker = new_run_marker();
     #[cfg(not(unix))]
@@ -1447,6 +1535,7 @@ fn run_watched(w: &Watched<'_>) -> Result<Watch, String> {
     };
     let l = w.limits;
     let output_len = || file_len(w.stdout) + w.stderr.map(file_len).unwrap_or(0);
+    let mut follower = OutputFollower::new(w.stdout);
 
     let start = Instant::now();
     let mut last_progress = start;
@@ -1473,6 +1562,7 @@ fn run_watched(w: &Watched<'_>) -> Result<Watch, String> {
         if len != last_len {
             last_len = len;
             last_progress = now;
+            follower.drain(extras);
         }
         if now >= next_sample {
             let a = sample_activity(w.watch);
@@ -1492,6 +1582,9 @@ fn run_watched(w: &Watched<'_>) -> Result<Watch, String> {
                 output_bytes = len,
                 "verification command still running"
             );
+            if let Some(status) = extras.on_status.as_mut() {
+                status(now.duration_since(start), now.duration_since(last_progress));
+            }
             next_status = now + l.status_interval;
         }
         if now.duration_since(start) >= l.max_duration {
@@ -1521,33 +1614,51 @@ fn run_watched(w: &Watched<'_>) -> Result<Watch, String> {
         spawned.kill_tree();
         Sweep::default()
     };
+    follower.drain(extras);
     if !matches!(ended, Ended::Exited(_)) {
         spawned.reap();
     }
     Ok(Watch { ended, sweep })
 }
 
-fn run_process(
-    label: &str,
-    launch: Launch<'_>,
-    env: &HashMap<String, String>,
-    cwd: &Path,
+/// One process run: what to launch, where, under which limits, and where its output
+/// log and progress-watched directories live.
+struct Run<'a> {
+    /// Shown in status lines.
+    label: &'a str,
+    launch: Launch<'a>,
+    env: &'a HashMap<String, String>,
+    cwd: &'a Path,
     limits: VerifyLimits,
-    scratch: &Path,
-    watch: &[PathBuf],
-) -> VerifyOutcome {
-    let log_path = scratch.join("output.log");
-    let watched = run_watched(&Watched {
+    scratch: &'a Path,
+    watch: &'a [PathBuf],
+}
+
+fn run_process(run: Run<'_>, extras: &mut VerifyExtras<'_>) -> VerifyOutcome {
+    let Run {
         label,
         launch,
         env,
         cwd,
-        stdout: &log_path,
-        stderr: None,
-        watch,
         limits,
-    });
-    let output_tail = read_tail(&log_path);
+        scratch,
+        watch,
+    } = run;
+    let log_path = scratch.join("output.log");
+    let watched = run_watched(
+        &Watched {
+            label,
+            launch,
+            env,
+            cwd,
+            stdout: &log_path,
+            stderr: None,
+            watch,
+            limits,
+        },
+        extras,
+    );
+    let output_tail = read_tail_bytes(&log_path, extras.tail_bytes.unwrap_or(OUTPUT_TAIL_BYTES));
     let Watch { ended, sweep } = match watched {
         Err(reason) => return VerifyOutcome::SpawnFailed { reason },
         Ok(w) => w,
@@ -1756,19 +1867,22 @@ fn prepare_rust_vendor(
         }
     }
     let started = Instant::now();
-    let Watch { ended, sweep } = run_watched(&Watched {
-        label: &command,
-        launch: Launch::Exec {
-            program: &cargo.to_string_lossy(),
-            args: &args,
+    let Watch { ended, sweep } = run_watched(
+        &Watched {
+            label: &command,
+            launch: Launch::Exec {
+                program: &cargo.to_string_lossy(),
+                args: &args,
+            },
+            env: &env,
+            cwd: req.staging,
+            stdout: &out_path,
+            stderr: Some(&err_path),
+            watch: &watch,
+            limits: req.limits,
         },
-        env: &env,
-        cwd: req.staging,
-        stdout: &out_path,
-        stderr: Some(&err_path),
-        watch: &watch,
-        limits: req.limits,
-    })
+        &mut VerifyExtras::default(),
+    )
     .map_err(&fail)?;
     let stderr_tail = read_tail(&err_path);
     let stderr_tail = stderr_tail.trim();
@@ -1858,16 +1972,58 @@ fn kill_group(pid: u32) {
 }
 
 fn read_tail(path: &Path) -> String {
+    read_tail_bytes(path, OUTPUT_TAIL_BYTES)
+}
+
+fn read_tail_bytes(path: &Path, keep: u64) -> String {
     let Ok(mut f) = std::fs::File::open(path) else {
         return String::new();
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > OUTPUT_TAIL_BYTES && f.seek(SeekFrom::Start(len - OUTPUT_TAIL_BYTES)).is_err() {
+    if len > keep && f.seek(SeekFrom::Start(len - keep)).is_err() {
         return String::new();
     }
     let mut buf = Vec::new();
     let _ = f.read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Hands the bytes a command appends to its output file to `extras.on_output`, in
+/// order, each byte once. Does nothing when there is no listener.
+struct OutputFollower {
+    path: PathBuf,
+    offset: u64,
+}
+
+impl OutputFollower {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            offset: 0,
+        }
+    }
+
+    fn drain(&mut self, extras: &mut VerifyExtras<'_>) {
+        let Some(sink) = extras.on_output.as_mut() else {
+            return;
+        };
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return;
+        };
+        if f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    self.offset += n as u64;
+                    sink(&buf[..n]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3028,6 +3184,61 @@ mod tests {
             read("home_dump").trim(),
             w.home.to_string_lossy(),
             "HOME must be the scratch dir"
+        );
+    }
+
+    /// The removed-key hint appears exactly where a blocked network can be the cause,
+    /// names the replacement, and is absent when no removed key was read.
+    #[test]
+    fn failure_reason_points_at_the_removed_key_only_when_one_was_read() {
+        let removed = vec!["verify_allow_network".to_string()];
+        let failed = VerifyOutcome::Failed {
+            exit: Some(101),
+            output_tail: "could not resolve host".to_string(),
+        };
+        let with = failed.failure_reason_with_removed_keys("cargo test", &removed);
+        assert!(with.contains("verify_allow_network"), "{with}");
+        assert!(with.contains("verify_allow_hosts"), "{with}");
+        let without = failed.failure_reason_with_removed_keys("cargo test", &[]);
+        assert!(!without.contains("verify_allow_hosts"), "{without}");
+        assert!(without.contains("failed (exit 101)"), "{without}");
+        let passed = VerifyOutcome::Passed {
+            output_tail: String::new(),
+        };
+        assert_eq!(passed.failure_reason_with_removed_keys("x", &removed), "");
+    }
+
+    /// The CLI gate's extras: TA-chosen variables reach the command after the scrub, and
+    /// the output is streamed while the command runs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extras_add_env_and_stream_output_without_widening_the_sandbox() {
+        let w = world();
+        let provider = detect_provider();
+        if !run_sandboxed(&request(&w, "true", 20), provider.clone()).passed() {
+            eprintln!("SKIP: sandbox-exec cannot run here");
+            return;
+        }
+        let seen = std::cell::RefCell::new(Vec::<u8>::new());
+        let mut extras = VerifyExtras {
+            env: vec![("TA_EXTRA_PROBE".to_string(), "probe-value".to_string())],
+            on_output: Some(Box::new(|chunk: &[u8]| {
+                seen.borrow_mut().extend_from_slice(chunk)
+            })),
+            ..Default::default()
+        };
+        let cmd = format!(
+            "echo \"extra=$TA_EXTRA_PROBE\"; echo pwned > '{}/escaped' 2>/dev/null; exit 0",
+            w.outside.display()
+        );
+        let out = run_sandboxed_with(&request(&w, &cmd, 20), provider, &mut extras);
+        drop(extras);
+        assert!(out.passed(), "{out:?}");
+        let streamed = String::from_utf8_lossy(&seen.borrow()).to_string();
+        assert!(streamed.contains("extra=probe-value"), "{streamed}");
+        assert!(
+            !w.outside.join("escaped").exists(),
+            "extras must not loosen the write policy"
         );
     }
 

@@ -5,7 +5,8 @@
 // Users configure policy via `.ta/policy.yaml`; it is loaded over the
 // built-in defaults. No other file is merged into the document.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -130,6 +131,7 @@ impl Default for AutoApproveConfig {
 /// without human review. The audit trail is preserved — auto-approved drafts
 /// are attributed to `"policy:auto"`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "RawAutoApproveDraftConfig")]
 pub struct AutoApproveDraftConfig {
     /// Master switch — auto-approval must be explicitly enabled.
     #[serde(default)]
@@ -149,6 +151,234 @@ pub struct AutoApproveDraftConfig {
 }
 
 // Default derive: enabled=false, auto_apply=false, git_commit=false, conditions=default.
+
+/// The wire shape of [`AutoApproveDraftConfig`]: the same four keys, plus a look at
+/// the keys that were removed from the policy (see [`REMOVED_VERIFY_ALLOW_NETWORK`]),
+/// so a leftover one is reported instead of being dropped without a word.
+#[derive(Deserialize)]
+struct RawAutoApproveDraftConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    auto_apply: bool,
+    #[serde(default)]
+    git_commit: bool,
+    #[serde(default, deserialize_with = "conditions_noting_removed_keys")]
+    conditions: AutoApproveConditions,
+    /// Keys this struct does not know: a removed key written one level too high
+    /// (next to `conditions` instead of inside it) is found here.
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
+}
+
+impl From<RawAutoApproveDraftConfig> for AutoApproveDraftConfig {
+    fn from(raw: RawAutoApproveDraftConfig) -> Self {
+        if let Some(value) = raw.other.get(REMOVED_VERIFY_ALLOW_NETWORK) {
+            note_removed_verify_key(REMOVED_VERIFY_ALLOW_NETWORK, value);
+        }
+        Self {
+            enabled: raw.enabled,
+            auto_apply: raw.auto_apply,
+            git_commit: raw.git_commit,
+            conditions: raw.conditions,
+        }
+    }
+}
+
+fn conditions_noting_removed_keys<'de, D>(d: D) -> Result<AutoApproveConditions, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    if let Some(old) = value.get(REMOVED_VERIFY_ALLOW_NETWORK) {
+        note_removed_verify_key(REMOVED_VERIFY_ALLOW_NETWORK, old);
+    }
+    AutoApproveConditions::deserialize(value).map_err(serde::de::Error::custom)
+}
+
+/// The auto-approve key that gave sandboxed verification commands the whole network.
+/// It was removed; only [`AutoApproveConditions::verify_allow_hosts`] opens anything.
+pub const REMOVED_VERIFY_ALLOW_NETWORK: &str = "verify_allow_network";
+
+/// What a process has read of removed policy keys, and what it already announced.
+#[derive(Default)]
+struct RemovedKeyLog {
+    /// Keys read with a value other than `false`.
+    seen: Mutex<Vec<String>>,
+    /// `key=false` / `key=set` entries already announced.
+    announced: Mutex<Vec<String>>,
+}
+
+impl RemovedKeyLog {
+    /// Record a key; the warning text the first time this key (with this kind of value)
+    /// is read, `None` afterwards.
+    fn note(&self, key: &str, value: &serde_json::Value) -> Option<String> {
+        if !is_false(value) {
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.iter().any(|k| k == key) {
+                seen.push(key.to_string());
+            }
+        }
+        let tag = format!("{key}={}", if is_false(value) { "false" } else { "set" });
+        let mut announced = self.announced.lock().unwrap_or_else(|e| e.into_inner());
+        if announced.contains(&tag) {
+            return None;
+        }
+        announced.push(tag);
+        Some(removed_verify_key_warning(key, value))
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+static REMOVED_KEYS: std::sync::LazyLock<RemovedKeyLog> =
+    std::sync::LazyLock::new(RemovedKeyLog::default);
+
+#[cfg(test)]
+thread_local! {
+    /// Every call of [`note_removed_verify_key`] on this thread, for the tests.
+    static NOTED: std::cell::RefCell<Vec<(String, serde_json::Value)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn is_false(value: &serde_json::Value) -> bool {
+    matches!(value, serde_json::Value::Bool(false))
+}
+
+/// The warning shown, once per process, when a policy still has a removed key.
+pub fn removed_verify_key_warning(key: &str, value: &serde_json::Value) -> String {
+    if is_false(value) {
+        return format!(
+            "`{key}: false` in .ta/policy.yaml: this key was removed and is ignored. It changes \
+             nothing (verification commands have no network by default); delete the line. To \
+             let verification commands reach the network, list the hosts under the same \
+             `conditions:` block: `verify_allow_hosts: [\"crates.io\"]`."
+        );
+    }
+    format!(
+        "`{key}: {value}` in .ta/policy.yaml is NO LONGER HONOURED and is ignored: verification \
+         commands run with NO network. The key used to give every sandboxed test, lint or build \
+         command the whole internet, so code the agent wrote could send your files and secrets \
+         anywhere; it was replaced by `verify_allow_hosts`, which opens only the hosts you name \
+         (through a logging proxy). If verification needs the network (for example to download \
+         crates), replace the key with `verify_allow_hosts: [\"index.crates.io\", \
+         \"static.crates.io\"]` (or the hosts you need) in the same `conditions:` block (under \
+         `defaults.auto_approve.drafts` or `agents.<name>.auto_approve`), then delete \
+         `{key}`. Until then a verification command that needs the network will fail."
+    )
+}
+
+/// Report a removed key found in a policy file: a warning on stderr and in the log, the
+/// first time per process. A key whose value is not `false` is also remembered, so a
+/// verification failure can point at it ([`removed_verify_keys_seen`]). Returns `true`
+/// when this call was the one that announced it.
+pub fn note_removed_verify_key(key: &str, value: &serde_json::Value) -> bool {
+    #[cfg(test)]
+    NOTED.with(|n| n.borrow_mut().push((key.to_string(), value.clone())));
+    match REMOVED_KEYS.note(key, value) {
+        Some(warning) => {
+            tracing::warn!(key, %value, "{warning}");
+            eprintln!("WARNING: {warning}");
+            true
+        }
+        None => false,
+    }
+}
+
+/// Removed policy keys this process has read with a value other than `false`.
+pub fn removed_verify_keys_seen() -> Vec<String> {
+    REMOVED_KEYS.seen()
+}
+
+/// The sentence appended to a verification failure when a removed key was seen: the
+/// failure may be the blocked network, and what to write instead.
+pub fn removed_verify_key_hint(keys: &[String]) -> String {
+    let names = keys
+        .iter()
+        .map(|k| format!("`{k}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "NOTE: .ta/policy.yaml still contains {names}, a key that was removed and is ignored, \
+         so this command ran with NO network. If the failure is a network error, replace it \
+         with `verify_allow_hosts: [\"host\"]` (the hosts it needs) in the same `conditions:` \
+         block and delete the old key."
+    )
+}
+
+/// Find removed keys anywhere in a parsed policy document, at any depth. For readers
+/// that do not deserialize the policy themselves (the CLI gates), so a leftover key is
+/// reported at the point a run starts. Each hit is `(path, value)`; the path is dotted
+/// (`defaults.auto_approve.drafts.conditions`).
+pub fn find_removed_verify_keys(root: &serde_yaml::Value) -> Vec<(String, serde_json::Value)> {
+    fn walk(v: &serde_yaml::Value, path: &str, out: &mut Vec<(String, serde_json::Value)>) {
+        match v {
+            serde_yaml::Value::Mapping(m) => {
+                for (k, child) in m {
+                    let name = k.as_str().unwrap_or("?");
+                    if name == REMOVED_VERIFY_ALLOW_NETWORK {
+                        let value = serde_json::to_value(child).unwrap_or(serde_json::Value::Null);
+                        out.push((path.to_string(), value));
+                    }
+                    let next = if path.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{path}.{name}")
+                    };
+                    walk(child, &next, out);
+                }
+            }
+            serde_yaml::Value::Sequence(items) => {
+                for item in items {
+                    walk(item, path, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", &mut out);
+    out
+}
+
+/// One leftover removed key found in the project's policy file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemovedKeyHit {
+    /// Dotted path of the table that holds the key, e.g.
+    /// `defaults.auto_approve.drafts.conditions`.
+    pub path: String,
+    /// The value the owner wrote.
+    pub value: serde_json::Value,
+    /// `true` when this call was the one that told the owner (the warning is shown once
+    /// per process); callers that audit the leftover do so only for these.
+    pub announced: bool,
+}
+
+/// Read `<project_root>/.ta/policy.yaml` and report any removed key in it (see
+/// [`note_removed_verify_key`]). A missing or unreadable file yields no hits (the policy
+/// readers report those problems themselves).
+pub fn check_policy_file_for_removed_keys(project_root: &std::path::Path) -> Vec<RemovedKeyHit> {
+    let path = project_root.join(".ta").join("policy.yaml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(&text) else {
+        return Vec::new();
+    };
+    find_removed_verify_keys(&root)
+        .into_iter()
+        .map(|(path, value)| {
+            let announced = note_removed_verify_key(REMOVED_VERIFY_ALLOW_NETWORK, &value);
+            RemovedKeyHit {
+                path,
+                value,
+                announced,
+            }
+        })
+        .collect()
+}
 
 /// Conditions for draft auto-approval. ALL must be satisfied.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -891,6 +1121,165 @@ agents:
         // Unknown fields are ignored by serde here, but the value must not turn
         // anything on: the only network switch is the host list.
         assert!(err.unwrap().verify_allow_hosts.is_empty());
+    }
+
+    fn noted() -> Vec<(String, serde_json::Value)> {
+        NOTED.with(|n| n.borrow().clone())
+    }
+
+    /// A policy that still carries the removed key at `defaults.auto_approve.drafts.
+    /// conditions` is reported, and its value does not turn any network on.
+    #[test]
+    fn removed_key_in_the_default_conditions_is_reported_and_opens_nothing() {
+        let yaml = "defaults:\n  auto_approve:\n    drafts:\n      enabled: true\n      \
+                    conditions:\n        require_tests_pass: true\n        \
+                    verify_allow_network: true\n";
+        let doc: PolicyDocument = serde_yaml::from_str(yaml).unwrap();
+        let c = &doc.defaults.auto_approve.drafts.conditions;
+        assert!(c.require_tests_pass, "the rest of the policy still loads");
+        assert!(c.verify_allow_hosts.is_empty(), "the old key opened a host");
+        assert_eq!(
+            noted(),
+            vec![("verify_allow_network".to_string(), serde_json::json!(true))]
+        );
+    }
+
+    #[test]
+    fn removed_key_in_a_per_agent_override_is_reported() {
+        let yaml = "agents:\n  codex:\n    auto_approve:\n      enabled: true\n      \
+                    conditions:\n        verify_allow_network: true\n";
+        let doc: PolicyDocument = serde_yaml::from_str(yaml).unwrap();
+        let drafts = doc.agents["codex"].auto_approve.as_ref().unwrap();
+        assert!(drafts.conditions.verify_allow_hosts.is_empty());
+        assert_eq!(noted().len(), 1, "{:?}", noted());
+    }
+
+    /// Written next to `conditions` instead of inside it: still reported.
+    #[test]
+    fn removed_key_one_level_too_high_is_reported() {
+        let yaml = "defaults:\n  auto_approve:\n    drafts:\n      enabled: true\n      \
+                    verify_allow_network: true\n";
+        let doc: PolicyDocument = serde_yaml::from_str(yaml).unwrap();
+        assert!(doc
+            .defaults
+            .auto_approve
+            .drafts
+            .conditions
+            .verify_allow_hosts
+            .is_empty());
+        assert_eq!(noted().len(), 1, "{:?}", noted());
+    }
+
+    #[test]
+    fn a_policy_without_the_removed_key_reports_nothing() {
+        let yaml = "defaults:\n  auto_approve:\n    drafts:\n      enabled: true\n      \
+                    conditions:\n        verify_allow_hosts: [\"crates.io\"]\n";
+        let doc: PolicyDocument = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            doc.defaults
+                .auto_approve
+                .drafts
+                .conditions
+                .verify_allow_hosts,
+            vec!["crates.io"]
+        );
+        assert!(noted().is_empty(), "{:?}", noted());
+    }
+
+    /// The error for a bad host list still names the key and the entry, now that
+    /// the conditions are read through the removed-key check.
+    #[test]
+    fn a_bad_host_list_still_fails_the_policy_with_its_message() {
+        let yaml = "defaults:\n  auto_approve:\n    drafts:\n      conditions:\n        \
+                    verify_allow_hosts: [\"*\"]\n";
+        let err = serde_yaml::from_str::<PolicyDocument>(yaml)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("verify_allow_hosts"), "{err}");
+        assert!(err.contains("List the hosts"), "{err}");
+    }
+
+    #[test]
+    fn the_warning_is_shown_once_and_names_the_replacement() {
+        let log = RemovedKeyLog::default();
+        let yes = serde_json::json!(true);
+        let first = log
+            .note("verify_allow_network", &yes)
+            .expect("first read warns");
+        assert!(first.contains("NO LONGER HONOURED"), "{first}");
+        assert!(first.contains("verify_allow_hosts"), "{first}");
+        assert!(first.contains("NO network"), "{first}");
+        assert!(
+            log.note("verify_allow_network", &yes).is_none(),
+            "warned twice"
+        );
+        assert_eq!(log.seen(), vec!["verify_allow_network"]);
+    }
+
+    /// `false` asked for nothing the default does not already give: it is mentioned
+    /// once, but it is not something a failure should be blamed on.
+    #[test]
+    fn a_false_value_is_mentioned_but_not_remembered_as_a_cause() {
+        let log = RemovedKeyLog::default();
+        let no = serde_json::json!(false);
+        let text = log.note("verify_allow_network", &no).expect("announced");
+        assert!(text.contains("delete the line"), "{text}");
+        assert!(log.seen().is_empty());
+        // A later `true` still warns loudly.
+        assert!(log
+            .note("verify_allow_network", &serde_json::json!(true))
+            .is_some());
+        assert_eq!(log.seen(), vec!["verify_allow_network"]);
+    }
+
+    #[test]
+    fn the_failure_hint_names_the_key_and_the_replacement() {
+        let hint = removed_verify_key_hint(&["verify_allow_network".to_string()]);
+        assert!(hint.contains("`verify_allow_network`"), "{hint}");
+        assert!(hint.contains("verify_allow_hosts: [\"host\"]"), "{hint}");
+        assert!(hint.contains("NO network"), "{hint}");
+    }
+
+    #[test]
+    fn the_scan_finds_the_key_at_any_depth_with_its_path() {
+        let root: serde_yaml::Value = serde_yaml::from_str(
+            "defaults:\n  auto_approve:\n    drafts:\n      conditions:\n        \
+             verify_allow_network: true\nagents:\n  a:\n    auto_approve:\n      conditions:\n        \
+             verify_allow_network: false\n",
+        )
+        .unwrap();
+        let hits = find_removed_verify_keys(&root);
+        assert_eq!(
+            hits,
+            vec![
+                (
+                    "defaults.auto_approve.drafts.conditions".to_string(),
+                    serde_json::json!(true)
+                ),
+                (
+                    "agents.a.auto_approve.conditions".to_string(),
+                    serde_json::json!(false)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_project_file_check_finds_the_key_and_ignores_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_policy_file_for_removed_keys(dir.path()).is_empty());
+        std::fs::create_dir_all(dir.path().join(".ta")).unwrap();
+        std::fs::write(
+            dir.path().join(".ta/policy.yaml"),
+            "defaults:\n  auto_approve:\n    drafts:\n      conditions:\n        \
+             verify_allow_network: true\n",
+        )
+        .unwrap();
+        let hits = check_policy_file_for_removed_keys(dir.path());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "defaults.auto_approve.drafts.conditions");
+        assert_eq!(hits[0].value, serde_json::json!(true));
+        assert_eq!(noted().len(), 1);
     }
 
     #[test]

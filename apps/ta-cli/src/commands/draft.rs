@@ -3196,8 +3196,25 @@ fn run_smoke_stage(
             change: a.change_type.clone(),
         })
         .collect();
-    let env = super::verify::goal_cargo_env(staging);
-    let report = smoke::run_gate(&cfg, staging, &changed, &env, false, &[]);
+    // The sandbox settings come from the PROJECT's workflow file, never the staging copy's:
+    // a draft can add smoke cases but must not be able to switch the sandbox off.
+    if let Some(err) = super::verify::workflow_load_error(source_dir.as_ref()) {
+        anyhow::bail!(
+            "Draft NOT created: the smoke cases were not run. {err} Fix the file, then run \
+             `ta draft build` again."
+        );
+    }
+    let verify_cfg =
+        ta_submit::WorkflowConfig::load_or_default(&source_dir.as_ref().join(".ta/workflow.toml"))
+            .verify;
+    let gateway = ta_mcp_gateway::GatewayConfig::for_project(source_dir.as_ref());
+    let ctx = super::verify::GateContext::for_goal(&gateway, &pkg.goal.goal_id, staging);
+    let run = smoke::SmokeRun {
+        ctx: &ctx,
+        verify: &verify_cfg,
+        provider: ta_runtime::verify_sandbox::detect_provider(),
+    };
+    let report = smoke::run_gate(&cfg, &run, &changed, false, &[]);
     if report.is_empty() {
         return Ok(());
     }
@@ -3207,13 +3224,22 @@ fn run_smoke_stage(
             findings = report.findings.len(),
             "smoke stage failed; draft not created"
         );
+        let advice = if report.refused() {
+            "A refused case did not run at all: read its reason above and fix the sandbox or \
+             the `[verify]` settings it names"
+                .to_string()
+        } else {
+            format!(
+                "Fix the behaviour in the staging copy ({})",
+                staging.display()
+            )
+        };
         anyhow::bail!(
             "Draft NOT created: the smoke stage failed.\n{}\n\
-             Fix the behaviour in the staging copy ({}), then run `ta draft build` again. To run just \
+             {advice}, then run `ta draft build` again. To run just \
              the cases: `ta smoke --dir {}`. To build the draft anyway and show these failures to the \
              reviewer, set `on_failure = \"warn\"` under [smoke] in .ta/workflow.toml.",
             report.failure_text().trim_end(),
-            staging.display(),
             staging.display()
         );
     }

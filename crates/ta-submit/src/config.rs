@@ -128,9 +128,12 @@ pub struct WorkflowConfig {
 
     /// Commands to run after agent exit to produce hard validation evidence (v0.13.17).
     ///
-    /// Each command is run in the staging workspace. Results are embedded in the
+    /// Each command is run in the staging workspace inside the OS sandbox (the same one
+    /// as the `[verify]` commands, with the same `[verify] allow_hosts`, `prefetch` and
+    /// `unsandboxed` keys). Results are embedded in the
     /// DraftPackage as `validation_log`. Non-zero exit code blocks `ta draft approve`
-    /// unless `--override` is passed.
+    /// unless `--override` is passed. A check the sandbox cannot run is refused (recorded
+    /// as a failed check that says why) and is never run unconfined.
     ///
     /// Default (empty): no required checks. Set in `.ta/workflow.toml`:
     /// ```toml
@@ -2281,6 +2284,32 @@ pub struct VerifyConfig {
     /// command's own `no_output_timeout_secs` overrides this.
     #[serde(default)]
     pub no_output_timeout_secs: Option<u64>,
+
+    /// Hosts the sandboxed gate commands (`[verify]` commands and `required_checks`) may
+    /// reach. Default: empty, which means no network at all. Same entry grammar as the
+    /// policy's `verify_allow_hosts` and an agent's `allow_network`: `host`, `*.suffix`
+    /// (subdomains only), either with `:port` (default 443), or an exact IP literal; a
+    /// bare `*` is refused. The commands reach listed hosts only through TA's logging
+    /// egress proxy. Not available on Windows, where a non-empty list makes the gate
+    /// refuse to run.
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+
+    /// For a Rust project (`Cargo.toml` and `Cargo.lock` in the staging directory),
+    /// download and vendor the locked dependencies before the sandboxed commands run
+    /// (default: true). The download runs outside the sandbox, as you, with your normal
+    /// environment; no build script or test runs during it.
+    #[serde(default = "default_true")]
+    pub prefetch: bool,
+
+    /// Run the gate commands WITHOUT the OS sandbox, as you, with your full
+    /// environment, credentials and network (default: false). With the default, a host
+    /// that cannot sandbox a command does not run it: the gate is refused and the draft
+    /// is not created (or, with `on_failure = "warn"`, is created with the refusal as a
+    /// warning). Setting this to `true` accepts that code the agent wrote (tests, build
+    /// scripts, proc macros) runs with your access, and TA says so on every run.
+    #[serde(default)]
+    pub unsandboxed: bool,
 }
 
 /// Default no-output limit for verification commands, in seconds.
@@ -2318,6 +2347,9 @@ impl Default for VerifyConfig {
             default_timeout_secs: None,
             heartbeat_interval_secs: default_heartbeat_interval(),
             no_output_timeout_secs: None,
+            allow_hosts: Vec::new(),
+            prefetch: true,
+            unsandboxed: false,
         }
     }
 }
@@ -3088,6 +3120,37 @@ timeout = 600
         assert_eq!(config.verify.commands[0].run, "cargo build --workspace");
         assert_eq!(config.verify.on_failure, VerifyOnFailure::Warn);
         assert_eq!(config.verify.timeout, 600);
+    }
+
+    /// A config that says nothing about the sandbox keeps gates confined, with no
+    /// network, and with the Rust dependency prefetch on.
+    #[test]
+    fn verify_sandbox_keys_default_to_the_confined_setting() {
+        let config: WorkflowConfig =
+            toml::from_str("[verify]\ncommands = [\"cargo test\"]\n").unwrap();
+        assert!(config.verify.allow_hosts.is_empty());
+        assert!(config.verify.prefetch);
+        assert!(!config.verify.unsandboxed);
+        let d = VerifyConfig::default();
+        assert!(d.allow_hosts.is_empty() && d.prefetch && !d.unsandboxed);
+    }
+
+    #[test]
+    fn parse_toml_with_verify_sandbox_keys() {
+        let toml = r#"
+[verify]
+commands = ["cargo test"]
+allow_hosts = ["crates.io", "static.crates.io"]
+prefetch = false
+unsandboxed = true
+"#;
+        let config: WorkflowConfig = toml::from_str(toml).unwrap();
+        assert_eq!(
+            config.verify.allow_hosts,
+            vec!["crates.io".to_string(), "static.crates.io".to_string()]
+        );
+        assert!(!config.verify.prefetch);
+        assert!(config.verify.unsandboxed);
     }
 
     #[test]
