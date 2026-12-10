@@ -23,10 +23,10 @@ use uuid::Uuid;
 
 use ta_audit::{AttestationBackend, AuditLog, SoftwareAttestationBackend};
 use ta_changeset::channel_registry;
-use ta_changeset::interaction::{InteractionRequest, Notification};
-use ta_changeset::multi_channel::MultiChannelStrategy;
+use ta_changeset::interaction::InteractionRequest;
 use ta_changeset::pr_package::PRPackage;
 use ta_changeset::review_channel::{ReviewChannel, ReviewChannelError};
+use ta_changeset::PendingReviewChannel;
 use ta_connector_fs::FsConnector;
 use ta_goal::{EventDispatcher, GoalRun, GoalRunState, GoalRunStore, LogSink, TaEvent};
 use ta_memory::FsMemoryStore;
@@ -381,8 +381,6 @@ pub struct ProjectState {
     pub event_dispatcher: EventDispatcher,
     /// Memory store for this project.
     pub memory_store: FsMemoryStore,
-    /// Review channel for this project (can differ from default).
-    pub review_channel: Option<Box<dyn ReviewChannel>>,
     /// Pending actions for this project.
     pub pending_actions: HashMap<Uuid, Vec<PendingAction>>,
     /// Rate limiter for external actions scoped to this project (v0.13.4).
@@ -408,7 +406,6 @@ impl ProjectState {
             pr_packages: HashMap::new(),
             event_dispatcher,
             memory_store,
-            review_channel: None,
             pending_actions: HashMap::new(),
             action_rate_limiter: RateLimiter::new(),
         })
@@ -424,7 +421,11 @@ pub struct GatewayState {
     pub pr_packages: HashMap<Uuid, PRPackage>,
     pub audit_log: AuditLog,
     pub event_dispatcher: EventDispatcher,
-    pub review_channel: Box<dyn ReviewChannel>,
+    /// How a review request is answered: never inline. The gateway's stdin and
+    /// stdout are the MCP transport, so it cannot prompt a person on them and
+    /// never waits for a decision (see `PendingReviewChannel`). A draft that
+    /// policy does not approve stays `PendingReview` on disk for a person.
+    pub review_channel: PendingReviewChannel,
     pub memory_store: FsMemoryStore,
     pub auto_capture_config: ta_memory::AutoCaptureConfig,
     pub interceptor: ToolCallInterceptor,
@@ -544,10 +545,10 @@ impl CallerMode {
 impl GatewayState {
     /// Initialize gateway state from config.
     ///
-    /// Loads `.ta/config.yaml` to resolve channel configuration. If the config
-    /// specifies multiple review channels, they are wrapped in a
-    /// `MultiReviewChannel` (v0.10.0). Falls back to `TerminalChannel` if
-    /// the config is missing or the channel type is unknown.
+    /// A review request is never decided inline: the gateway's stdin and stdout
+    /// are the MCP transport (or a socket), not a person's terminal, so it holds
+    /// a [`PendingReviewChannel`] and ignores `channels.review` in
+    /// `.ta/config.yaml` (it logs a warning when a project sets one).
     pub fn new(config: GatewayConfig) -> Result<Self, GatewayError> {
         let goal_store = GoalRunStore::new(&config.goals_dir)?;
 
@@ -597,9 +598,10 @@ impl GatewayState {
 
         let auto_capture_config = ta_memory::auto_capture::load_config(&workflow_toml);
 
-        // v0.10.0: Load channel routing from .ta/config.yaml and build review
-        // channel(s) via ChannelRegistry instead of hardcoding AutoApproveChannel.
-        let review_channel = Self::build_review_channel(&config);
+        // `channels.review` cannot change how a review request is answered here
+        // (see `PendingReviewChannel`); tell the operator when a project sets it.
+        Self::warn_if_review_channel_configured(&config);
+        let review_channel = PendingReviewChannel::new();
 
         // Any application implementing the Commit contract registers its own
         // verb here instead of requiring a core-crate edit to a hardcoded
@@ -634,44 +636,31 @@ impl GatewayState {
         })
     }
 
-    /// Build the review channel from `.ta/config.yaml` using the ChannelRegistry.
-    ///
-    /// Resolution order:
-    /// 1. Load `.ta/config.yaml` → `TaConfig.channels.review`
-    /// 2. Build `ChannelRegistry` with all built-in factories
-    /// 3. Resolve each channel type via factory → `ReviewChannel`
-    /// 4. Wrap multiple channels in `MultiReviewChannel` if needed
-    /// 5. Fallback: `TerminalChannel` if config missing or type unknown
-    fn build_review_channel(config: &GatewayConfig) -> Box<dyn ReviewChannel> {
+    /// Warn when `.ta/config.yaml` selects a review channel other than the
+    /// default terminal one. That setting names how a terminal flow collects a
+    /// decision; this gateway never uses it, because its stdin and stdout are
+    /// the MCP transport. Without the warning a `type: auto-approve` or
+    /// `webhook` entry would be silently ignored and drafts would wait for a
+    /// person.
+    fn warn_if_review_channel_configured(config: &GatewayConfig) {
         let ta_config = channel_registry::load_config(&config.workspace_root);
-        let registry = channel_registry::default_registry();
-        let routing = &ta_config.channels;
-
-        // Parse strategy from config (default: first_response).
-        let strategy = match routing.strategy.as_deref() {
-            Some("quorum") => MultiChannelStrategy::Quorum { quorum_size: 2 },
-            _ => MultiChannelStrategy::FirstResponse,
-        };
-
-        match registry.build_review_from_route(&routing.review, &strategy) {
-            Ok(channel) => {
-                let configs = routing.review.configs();
-                let types: Vec<&str> = configs.iter().map(|c| c.channel_type.as_str()).collect();
-                tracing::info!(
-                    channel_types = ?types,
-                    multi = routing.review.is_multi(),
-                    "gateway: resolved review channel(s) from .ta/config.yaml"
-                );
-                channel
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "gateway: failed to build review channel from config, falling back to terminal"
-                );
-                Box::new(ta_changeset::terminal_channel::TerminalChannel::stdio())
-            }
+        let configs = ta_config.channels.review.configs();
+        let ignored: Vec<&str> = configs
+            .iter()
+            .map(|c| c.channel_type.as_str())
+            .filter(|t| *t != "terminal")
+            .collect();
+        if ignored.is_empty() {
+            return;
         }
+        tracing::warn!(
+            channel_types = ?ignored,
+            config = %config.workspace_root.join(".ta").join("config.yaml").display(),
+            "gateway: channels.review is ignored by the MCP server. It never waits on a review \
+             channel, so a draft that policy does not auto-approve stays pending until a person \
+             runs `ta draft approve`, or approves it in the Studio or the Wayfinder attention \
+             queue. Remove the channels.review entry to silence this warning."
+        );
     }
 
     /// Register a project for multi-project support (v0.10.18).
@@ -1200,29 +1189,24 @@ impl GatewayState {
         Ok(())
     }
 
-    /// Set a custom ReviewChannel.
-    pub fn set_review_channel(&mut self, channel: Box<dyn ReviewChannel>) {
-        self.review_channel = channel;
-    }
-
-    /// Route an interaction request through the configured ReviewChannel.
+    /// Answer a review request through the gateway's review channel. This never
+    /// waits for a person: it returns `Err(ReviewChannelError::AwaitingHuman)`
+    /// at once, and the caller reports the item as pending. The error text says
+    /// where a person decides it.
     pub fn request_review(
         &self,
         request: &InteractionRequest,
     ) -> Result<ta_changeset::interaction::InteractionResponse, ReviewChannelError> {
-        let response = self.review_channel.request_interaction(request)?;
-        tracing::info!(
-            interaction_id = %request.interaction_id,
-            kind = %request.kind,
-            decision = %response.decision,
-            "review channel interaction"
-        );
-        Ok(response)
-    }
-
-    /// Send a non-blocking notification through the ReviewChannel.
-    pub fn notify_reviewer(&self, notification: &Notification) -> Result<(), ReviewChannelError> {
-        self.review_channel.notify(notification)
+        let result = self.review_channel.request_interaction(request);
+        if let Err(e) = &result {
+            tracing::info!(
+                interaction_id = %request.interaction_id,
+                kind = %request.kind,
+                reason = %e,
+                "review request left pending for a person"
+            );
+        }
+        result
     }
 
     /// Register or update an agent session (v0.9.6).
@@ -3314,9 +3298,9 @@ mod tests {
     // ── H9: no auto-approve shortcut for CoS/chat-originated goals ──────
 
     /// Build + submit a draft for `goal_run_id` through the real `ta_draft`
-    /// MCP handler, with project policy auto-approving every draft and a
-    /// non-blocking review channel standing in for the human. Returns the
-    /// submit response JSON.
+    /// MCP handler, with project policy auto-approving every draft. A draft the
+    /// policy refuses stays pending for a person. Returns the submit response
+    /// JSON.
     fn submit_draft_with_auto_approve_policy(
         server: &TaGatewayServer,
         workspace: &std::path::Path,
@@ -3336,7 +3320,6 @@ mod tests {
         .unwrap();
         {
             let mut state = server.state.lock().unwrap();
-            state.set_review_channel(Box::new(ta_changeset::AutoApproveChannel::new()));
             state
                 .connectors
                 .get_mut(&goal_run_id)

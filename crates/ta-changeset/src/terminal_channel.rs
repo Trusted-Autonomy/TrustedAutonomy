@@ -40,6 +40,13 @@ impl TerminalChannel {
     }
 
     /// Create a TerminalChannel that reads/writes to real stdin/stdout.
+    ///
+    /// Only for a process whose stdin and stdout belong to a person at a
+    /// terminal (the `ta` CLI). Never build this inside an MCP server such as
+    /// `ta serve`: there stdin and stdout are the MCP transport, so a review
+    /// request would block forever on the client's own byte stream, print its
+    /// prompt into the JSON-RPC output, and treat whatever the client writes
+    /// as the reviewer's answer. The gateway uses `PendingReviewChannel`.
     pub fn stdio() -> Self {
         Self::new(
             Box::new(std::io::stdin()),

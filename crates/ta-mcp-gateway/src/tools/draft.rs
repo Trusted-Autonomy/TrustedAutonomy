@@ -6,9 +6,7 @@ use chrono::Utc;
 use rmcp::model::*;
 use rmcp::ErrorData as McpError;
 
-use ta_changeset::interaction::InteractionRequest;
 use ta_goal::{GoalRunState, TaEvent};
-use ta_memory::{AutoCapture, DraftRejectEvent};
 use ta_policy::auto_approve::{self, DraftInfo};
 
 use crate::server::{DraftToolParams, GatewayState, GoalIdParams, PrBuildParams};
@@ -919,82 +917,40 @@ fn submit_finish(
         }
     }
 
-    // Route to ReviewChannel for human review.
-    let interaction_req = InteractionRequest::draft_review(pkg_id, &goal.title, artifact_count)
-        .with_goal_id(goal_run_id);
-
-    // If auto-approve was evaluated but denied, include blockers.
+    // Not auto-approved, so a person decides. This connection can neither ask
+    // for that decision nor receive it: the gateway's stdin and stdout are the
+    // MCP transport, and nothing here waits on a review channel. The draft is
+    // already `PendingReview` on disk (`.ta/pr_packages/<id>.json`) and `PrReady`
+    // went to the event log above, which is where `ta draft approve`, the Studio
+    // and the Wayfinder attention queue find it.
     if let Some(auto_approve::AutoApproveDecision::Denied { ref blockers }) = auto_approve_decision
     {
-        tracing::debug!(
+        tracing::info!(
             draft_id = %pkg_id,
-            "Draft auto-approval denied, routing to human review: {:?}",
+            "Draft auto-approval denied, leaving it pending for human review: {:?}",
             blockers,
         );
     }
-
-    let review_result = state.request_review(&interaction_req);
-
-    let (review_status, review_decision) = match &review_result {
-        Ok(resp) => {
-            let decision_str = format!("{}", resp.decision);
-            if decision_str == "approved" {
-                state.event_dispatcher.dispatch(&TaEvent::PrApproved {
-                    goal_run_id,
-                    pr_package_id: pkg_id,
-                    approved_by: "human".to_string(),
-                    timestamp: Utc::now(),
-                });
-
-                if goal.is_macro {
-                    if let Ok(Some(mut g)) = state.goal_store.get(goal_run_id) {
-                        if g.state == GoalRunState::PrReady {
-                            let _ = g.transition(GoalRunState::Running);
-                            let _ = state.goal_store.save(&g);
-                        }
-                    }
-                }
-            } else {
-                state.event_dispatcher.dispatch(&TaEvent::PrDenied {
-                    goal_run_id,
-                    pr_package_id: pkg_id,
-                    reason: resp
-                        .reasoning
-                        .clone()
-                        .unwrap_or_else(|| "denied".to_string()),
-                    denied_by: "human".to_string(),
-                    timestamp: Utc::now(),
-                });
-
-                let reject_event = DraftRejectEvent {
-                    goal_id: goal_run_id,
-                    draft_id: pkg_id,
-                    agent_framework: goal.agent_id.clone(),
-                    attempted: goal.title.clone(),
-                    rejection_reason: resp
-                        .reasoning
-                        .clone()
-                        .unwrap_or_else(|| "denied".to_string()),
-                    phase_id: goal.plan_phase.clone(),
-                };
-                let capture = AutoCapture::new(state.auto_capture_config.clone());
-                let _ = capture.on_draft_reject(&mut state.memory_store, &reject_event);
-            }
-            ("reviewed".to_string(), decision_str)
-        }
-        Err(_) => ("submitted".to_string(), "pending".to_string()),
-    };
+    tracing::info!(
+        draft_id = %pkg_id,
+        goal_id = %goal_run_id,
+        artifacts = artifact_count,
+        "Draft submitted; pending human review"
+    );
 
     let mut response = serde_json::json!({
         "draft_id": pkg_id.to_string(),
         "goal_run_id": goal_run_id.to_string(),
-        "status": review_status,
-        "decision": review_decision,
-        "message": if review_decision == "pending" {
-            "Draft submitted for human review. Use ta_draft with action: 'status' to check review progress."
-        } else {
-            "Draft reviewed through ReviewChannel."
-        },
+        "status": "pending_human_review",
+        "decision": "pending",
+        "artifacts": artifact_count,
+        "how_to_approve": format!(
+            "A person approves this outside this connection: run `ta draft approve {pkg_id}` in a \
+             terminal, or approve it in the Studio or from the Wayfinder attention queue."
+        ),
+        "message": "Draft submitted and waiting for human review. This call does not wait for a \
+                    decision and nothing on this connection can approve the draft. Use ta_draft \
+                    with action: 'status' to check on it.",
     });
     // Observability: say why auto-approve did not apply (e.g. H9's
     // "auto-approve refused: origin=cos"), not only that it didn't.
@@ -1006,6 +962,34 @@ fn submit_finish(
         .map_err(|e| {
             McpError::internal_error(e.to_string(), None)
         })?]))
+}
+
+/// A draft as it stands now: its status, artifact count and goal.
+struct DraftSnapshot {
+    status: String,
+    artifacts: usize,
+    goal_id: String,
+}
+
+/// Look a draft up as it stands now. `.ta/pr_packages/<id>.json` is
+/// authoritative: a person approves, denies or applies a draft from another
+/// process (`ta draft approve`, the Studio, the daemon), which rewrites that
+/// file but not this server's in-memory copy. The in-memory copy answers only
+/// when the file is missing or unreadable.
+fn draft_snapshot(state: &GatewayState, id: uuid::Uuid) -> Option<DraftSnapshot> {
+    let path = state.config.pr_packages_dir.join(format!("{id}.json"));
+    let on_disk = std::fs::read_to_string(&path).ok().and_then(|json| {
+        serde_json::from_str::<ta_changeset::draft_package::DraftPackage>(&json).ok()
+    });
+    let pkg = match on_disk.as_ref() {
+        Some(pkg) => pkg,
+        None => state.pr_packages.get(&id)?,
+    };
+    Some(DraftSnapshot {
+        status: format!("{:?}", pkg.status),
+        artifacts: pkg.changes.artifacts.len(),
+        goal_id: pkg.goal.goal_id.clone(),
+    })
 }
 
 fn handle_draft_status(
@@ -1022,11 +1006,11 @@ fn handle_draft_status(
             })?,
     )?;
 
-    if let Some(pkg) = state.pr_packages.get(&draft_id) {
+    if let Some(snapshot) = draft_snapshot(state, draft_id) {
         let response = serde_json::json!({
             "draft_id": draft_id.to_string(),
-            "status": format!("{:?}", pkg.status),
-            "artifacts": pkg.changes.artifacts.len(),
+            "status": snapshot.status,
+            "artifacts": snapshot.artifacts,
         });
         Ok(CallToolResult::success(vec![Content::json(response)
             .map_err(|e| {
@@ -1034,11 +1018,11 @@ fn handle_draft_status(
             })?]))
     } else if let Ok(Some(goal)) = state.goal_store.get(draft_id) {
         let pr_status = if let Some(pkg_id) = goal.pr_package_id {
-            if let Some(pkg) = state.pr_packages.get(&pkg_id) {
+            if let Some(snapshot) = draft_snapshot(state, pkg_id) {
                 serde_json::json!({
                     "draft_id": pkg_id.to_string(),
-                    "status": format!("{:?}", pkg.status),
-                    "artifacts": pkg.changes.artifacts.len(),
+                    "status": snapshot.status,
+                    "artifacts": snapshot.artifacts,
                 })
             } else {
                 serde_json::json!({ "status": "unknown" })
@@ -1066,19 +1050,18 @@ fn handle_draft_list(state: &GatewayState) -> Result<CallToolResult, McpError> {
     // Drafts built by a different process (e.g., `ta run --headless` subprocess)
     // only exist on disk — the orchestrator's in-memory map won't have them.
     let mut seen_ids = std::collections::HashSet::new();
-    let mut packages: Vec<serde_json::Value> = state
-        .pr_packages
-        .values()
-        .map(|pkg| {
-            seen_ids.insert(pkg.package_id);
-            serde_json::json!({
-                "draft_id": pkg.package_id.to_string(),
-                "status": format!("{:?}", pkg.status),
-                "artifacts": pkg.changes.artifacts.len(),
-                "goal_id": &pkg.goal.goal_id,
-            })
-        })
-        .collect();
+    let mut packages: Vec<serde_json::Value> = Vec::new();
+    for id in state.pr_packages.keys() {
+        if let Some(snapshot) = draft_snapshot(state, *id) {
+            seen_ids.insert(*id);
+            packages.push(serde_json::json!({
+                "draft_id": id.to_string(),
+                "status": snapshot.status,
+                "artifacts": snapshot.artifacts,
+                "goal_id": snapshot.goal_id,
+            }));
+        }
+    }
 
     // Scan disk for packages not already in memory.
     let disk_dir = state.config.pr_packages_dir.clone();
@@ -1358,7 +1341,6 @@ mod tests {
         .unwrap();
         let goal_run_id = {
             let mut state = state_arc.lock().unwrap();
-            state.set_review_channel(Box::new(ta_changeset::AutoApproveChannel::new()));
             let goal = state.start_goal("t", "o", "test-agent").unwrap();
             state
                 .connectors
@@ -1396,6 +1378,7 @@ mod tests {
         let big: String = (0..40).map(|i| format!("line {i}\n")).collect();
         let response = submit_with_line_limit(&big, 5);
         assert_ne!(response["status"], "auto_approved", "{response}");
+        assert_eq!(response["status"], "pending_human_review", "{response}");
         assert!(
             response["auto_approve_blockers"]
                 .to_string()
@@ -1408,6 +1391,141 @@ mod tests {
     fn draft_within_max_lines_changed_is_still_auto_approved() {
         let response = submit_with_line_limit("one\ntwo\n", 5);
         assert_eq!(response["status"], "auto_approved", "{response}");
+    }
+
+    /// Call `ta_draft` and return the JSON it answered with.
+    fn draft_call(
+        state_arc: &std::sync::Arc<std::sync::Mutex<GatewayState>>,
+        action: &str,
+        goal_run_id: Option<uuid::Uuid>,
+        draft_id: Option<uuid::Uuid>,
+    ) -> serde_json::Value {
+        let result = handle_draft(
+            state_arc,
+            DraftToolParams {
+                action: action.to_string(),
+                goal_run_id: goal_run_id.map(|id| id.to_string()),
+                summary: Some("pending".to_string()),
+                draft_id: draft_id.map(|id| id.to_string()),
+                require_review: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("ta_draft {action} failed: {}", e.message));
+        let text = match &result.content[0].raw {
+            rmcp::model::RawContent::Text(t) => t.text.clone(),
+            other => panic!("unexpected content: {other:?}"),
+        };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Build and submit a draft in a project with no policy, so nothing can
+    /// auto-approve it. `config_yaml` is written to `.ta/config.yaml` first when
+    /// given. Returns the project dir (kept alive), the state, the goal and the
+    /// submit response.
+    fn submit_with_no_policy(
+        config_yaml: Option<&str>,
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<std::sync::Mutex<GatewayState>>,
+        uuid::Uuid,
+        serde_json::Value,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(yaml) = config_yaml {
+            std::fs::create_dir_all(dir.path().join(".ta")).unwrap();
+            std::fs::write(dir.path().join(".ta/config.yaml"), yaml).unwrap();
+        }
+        let state_arc = make_state(dir.path());
+        let goal_run_id = {
+            let mut state = state_arc.lock().unwrap();
+            let goal = state.start_goal("t", "o", "test-agent").unwrap();
+            state
+                .connectors
+                .get_mut(&goal.goal_run_id)
+                .unwrap()
+                .write_patch("a.txt", b"one\n")
+                .unwrap();
+            goal.goal_run_id
+        };
+        draft_call(&state_arc, "build", Some(goal_run_id), None);
+        let submitted = draft_call(&state_arc, "submit", Some(goal_run_id), None);
+        (dir, state_arc, goal_run_id, submitted)
+    }
+
+    #[test]
+    fn a_draft_the_policy_does_not_approve_is_pending_human_review_and_says_how_to_approve() {
+        let (dir, _state, goal_run_id, submitted) = submit_with_no_policy(None);
+        assert_eq!(submitted["status"], "pending_human_review", "{submitted}");
+        assert_eq!(submitted["decision"], "pending", "{submitted}");
+        assert_eq!(
+            submitted["goal_run_id"],
+            goal_run_id.to_string(),
+            "{submitted}"
+        );
+        let draft_id = submitted["draft_id"].as_str().unwrap().to_string();
+        let how = submitted["how_to_approve"].as_str().unwrap();
+        assert!(
+            how.contains(&format!("ta draft approve {draft_id}")),
+            "{how}"
+        );
+        assert!(how.contains("Studio"), "{how}");
+        assert!(how.contains("Wayfinder attention queue"), "{how}");
+        // The draft waits on disk, where the CLI, Studio and attention queue read it.
+        let on_disk = dir.path().join(format!(".ta/pr_packages/{draft_id}.json"));
+        assert!(matches!(
+            ta_changeset::read_draft_status(&on_disk),
+            Some(ta_changeset::DraftStatus::PendingReview)
+        ));
+    }
+
+    /// `channels.review` in `.ta/config.yaml` picks how a terminal flow collects a
+    /// decision. The MCP server used to build that channel, so `type: auto-approve`
+    /// approved every draft the policy had not approved, with no policy check and
+    /// no verification. It must not be able to decide anything.
+    #[test]
+    fn a_configured_auto_approve_review_channel_cannot_approve_a_draft_over_mcp() {
+        let (_dir, _state, _goal, submitted) =
+            submit_with_no_policy(Some("channels:\n  review:\n    type: auto-approve\n"));
+        assert_eq!(submitted["status"], "pending_human_review", "{submitted}");
+        assert_eq!(submitted["decision"], "pending", "{submitted}");
+    }
+
+    /// A person approves with `ta draft approve`, the Studio or the daemon: another
+    /// process rewrites `.ta/pr_packages/<id>.json`. `ta_draft status` and `list`
+    /// must report that, not the copy this server cached when it built the draft,
+    /// or an agent polling for the decision would wait forever.
+    #[test]
+    fn status_and_list_report_an_approval_made_by_another_process() {
+        let (dir, state_arc, _goal, submitted) = submit_with_no_policy(None);
+        let draft_id: uuid::Uuid = submitted["draft_id"].as_str().unwrap().parse().unwrap();
+        let status = draft_call(&state_arc, "status", None, Some(draft_id));
+        assert_eq!(status["status"], "PendingReview", "{status}");
+
+        let path = dir.path().join(format!(".ta/pr_packages/{draft_id}.json"));
+        let mut pkg: ta_changeset::DraftPackage =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        pkg.status = ta_changeset::DraftStatus::Approved {
+            approved_by: "human:test".to_string(),
+            approved_at: Utc::now(),
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&pkg).unwrap()).unwrap();
+
+        let status = draft_call(&state_arc, "status", None, Some(draft_id));
+        assert!(
+            status["status"].as_str().unwrap().starts_with("Approved"),
+            "status still reports the cached copy: {status}"
+        );
+        let listed = draft_call(&state_arc, "list", None, None);
+        let entry = listed["drafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["draft_id"] == draft_id.to_string())
+            .unwrap_or_else(|| panic!("draft missing from list: {listed}"));
+        assert!(
+            entry["status"].as_str().unwrap().starts_with("Approved"),
+            "list still reports the cached copy: {entry}"
+        );
     }
 
     // ── Verification commands: lock, timeout, sandbox ───────────────────────
@@ -1456,7 +1574,6 @@ mod tests {
         .unwrap();
         let goal_run_id = {
             let mut state = state_arc.lock().unwrap();
-            state.set_review_channel(Box::new(ta_changeset::AutoApproveChannel::new()));
             let goal = state.start_goal("t", "o", "test-agent").unwrap();
             state
                 .connectors

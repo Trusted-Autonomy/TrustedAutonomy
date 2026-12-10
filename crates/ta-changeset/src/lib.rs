@@ -27,6 +27,7 @@ pub mod interactive_session_store;
 pub mod milestone_draft;
 pub mod multi_channel;
 pub mod output_renderers;
+pub mod pending_review_channel;
 pub mod plan_merge;
 pub mod plan_scoped;
 pub mod plugin;
@@ -83,6 +84,7 @@ pub use interaction::{
 pub use interactive_session_store::InteractiveSessionStore;
 pub use multi_channel::{MultiChannelStrategy, MultiReviewChannel};
 pub use output_renderers::{DetailLevel, OutputFormat, OutputRenderer, RenderContext};
+pub use pending_review_channel::PendingReviewChannel;
 pub use review_channel::{build_channel, ReviewChannel, ReviewChannelConfig, ReviewChannelError};
 pub use review_session::{
     ArtifactReview, Comment, CommentThread, DispositionCounts, ReviewReasoning, ReviewSession,

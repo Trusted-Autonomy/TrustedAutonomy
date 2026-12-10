@@ -23,6 +23,12 @@ pub enum ReviewChannelError {
     #[error("channel closed")]
     ChannelClosed,
 
+    /// The request is waiting for a person to decide it; the channel did not
+    /// wait for them. Not a failure: the caller reports the item as pending
+    /// (see `PendingReviewChannel`).
+    #[error("awaiting human review: {0}")]
+    AwaitingHuman(String),
+
     #[error("channel timeout")]
     Timeout,
 
@@ -41,9 +47,16 @@ pub enum ReviewChannelError {
 ///
 /// # Blocking Semantics
 ///
-/// `request_interaction` is blocking: the caller (MCP tool handler) waits
-/// until the human responds. This is the default for v0.4.1.1. Future phases
-/// may add non-blocking modes where the agent continues and checks back later.
+/// `request_interaction` may block: a terminal or webhook channel suspends the
+/// caller until the human responds.
+///
+/// # Never use a blocking channel inside an MCP server
+///
+/// An MCP server's stdin and stdout are its transport. A terminal channel there
+/// prompts into the JSON-RPC stream and reads the agent's own next message as
+/// the human's answer, so the call hangs and the agent can answer for the
+/// human. The MCP gateway therefore uses `PendingReviewChannel`, which never
+/// waits, and does not read `channels.review` from `.ta/config.yaml`.
 pub trait ReviewChannel: Send + Sync {
     /// Send an interaction request to the human and await their response.
     ///

@@ -333,7 +333,9 @@ pub fn load_config(project_root: &Path) -> TaConfig {
 
 /// Built-in terminal channel factory.
 ///
-/// Always available — provides CLI-based review and session channels.
+/// Always available — provides CLI-based review and session channels. Its
+/// review channel reads real stdin, so it is for the `ta` CLI only; the MCP
+/// gateway never builds it (stdin is the MCP transport there).
 pub struct TerminalChannelFactory;
 
 impl ChannelFactory for TerminalChannelFactory {
