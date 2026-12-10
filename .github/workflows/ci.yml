@@ -370,14 +370,20 @@ jobs:
       # AppContainer conformance and the Credential Manager / DPAPI probe
       # (v0.17.12.9). A runner that cannot create an AppContainer profile fails
       # the step instead of skipping. The FINDING lines record what an
-      # AppContainer process can reach; they are uploaded with the job.
+      # AppContainer process can reach; they are uploaded with the job. It also
+      # runs the PowerShell cause matrix, a real `cargo vendor` + offline
+      # `cargo test` through the verification prefetch (needs the network and
+      # the registry) and an interactive agent session. Each test limits itself
+      # by silence (progress), so this step ceiling is only a backstop for a
+      # hang; it is above the 20 minutes the earlier tests needed because the
+      # prefetch compiles a crate and the matrix starts PowerShell several times.
       - name: AppContainer conformance and Credential Manager probe
         if: success() || failure()
         env:
           TA_REQUIRE_SANDBOX_CONFORMANCE: "1"
           TA_WINDOWS_FINDINGS: ${{ runner.temp }}\windows-findings.txt
         run: cargo test -p ta-runtime --test windows_conformance -- --test-threads=1 --nocapture
-        timeout-minutes: 20
+        timeout-minutes: 30
 
       - name: Upload Windows sandbox findings
         if: always()

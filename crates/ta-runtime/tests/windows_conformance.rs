@@ -10,6 +10,13 @@
 //! from the sandbox plan. Their results are printed as `FINDING` lines (run with
 //! `--nocapture`) and written to the file named by `TA_WINDOWS_FINDINGS`.
 //!
+//! The verification-container PowerShell tests answer one question: does Windows
+//! PowerShell find its own cmdlets there? One test asserts that it does. Another
+//! runs a matrix of launches that differ in one detail each and prints which detail
+//! decides it. The prefetch test runs a real `cargo test` project through the
+//! verification prefetch, and the interactive-session test drives an agent through
+//! the real launch path with live standard input and output.
+//!
 //! A host that cannot create an AppContainer profile (a CI image with the
 //! feature locked down) skips the suite unless `TA_REQUIRE_SANDBOX_CONFORMANCE=1`,
 //! which CI sets so a skip is a failure.
@@ -19,10 +26,24 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 
+use ta_runtime::adapter::{AgentHandle, RuntimeStatus};
 use ta_runtime::adapter::{SpawnRequest, StdinMode, StdoutMode};
 use ta_runtime::sandbox_windows::{sandboxed_spawn, WindowsAppContainerGuard};
 use ta_runtime::windows_policy::JobLimits;
 use ta_runtime::BareProcessRuntime;
+
+/// `StdinMode::Inherited` and `StdoutMode::Inherited` hand the child THIS process's
+/// standard handles, and the interactive-session test swaps those for a moment. Every
+/// spawn in this file takes this lock, so none reads a half-swapped handle.
+static STDIO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawn_serialised(
+    request: SpawnRequest,
+    guard: &WindowsAppContainerGuard,
+) -> ta_runtime::adapter::Result<Box<dyn AgentHandle>> {
+    let _held = STDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    sandboxed_spawn(&BareProcessRuntime::new(), request, Some(guard))
+}
 
 struct World {
     _root: tempfile::TempDir,
@@ -90,8 +111,7 @@ fn run_with_env(
         stdout_mode: StdoutMode::Inherited,
         clear_env,
     };
-    let runtime = BareProcessRuntime::new();
-    let mut handle = sandboxed_spawn(&runtime, request, Some(&w.guard))
+    let mut handle = spawn_serialised(request, &w.guard)
         .unwrap_or_else(|e| panic!("could not start {command} in the container: {e}"));
     let status = handle.wait().expect("wait for the probe");
     status.code().unwrap_or(-1)
@@ -165,6 +185,33 @@ fn loopback_is_unreachable_without_an_exemption() {
     );
 }
 
+/// What `cmdkey /list:<target>` printed. The command prints a "Currently stored
+/// credentials for <target>:" header whether or not anything matches, and a real
+/// entry adds a `Target: LegacyGeneric:target=<target>` line. Three answers must stay
+/// apart: the entry was listed, the command ran and listed nothing, the command did
+/// not run (its output holds neither). An earlier probe was a PowerShell pipeline whose
+/// every non-zero exit was recorded as "can NOT see"; in the container that pipeline
+/// died with "Cannot find drive" before it looked at any credential, so the recorded
+/// answer was not an answer.
+#[derive(Debug, PartialEq, Eq)]
+enum Listing {
+    Entry,
+    Empty,
+    NotRun,
+}
+
+fn classify_cmdkey_listing(output: &str, target: &str) -> Listing {
+    let output = output.to_ascii_lowercase();
+    let target = target.to_ascii_lowercase();
+    if output.contains(&format!("target={target}")) {
+        Listing::Entry
+    } else if output.contains(&target) {
+        Listing::Empty
+    } else {
+        Listing::NotRun
+    }
+}
+
 #[test]
 fn credential_manager_and_dpapi_from_inside_the_container() {
     let Some(w) = world("ta-conf-cred") else {
@@ -187,33 +234,52 @@ fn credential_manager_and_dpapi_from_inside_the_container() {
         "could not plant a Credential Manager entry for the probe"
     );
 
-    // `cmdkey /list:<target>` prints a "Currently stored credentials for <target>:" header
-    // whether or not anything matches, so matching the bare name would report a hit every
-    // time. A real entry also prints a `Target: ...target=<name>` line; match that.
-    let marker = format!("Target: .*{}", target.replace('-', "\\-"));
-    let list = format!("cmdkey /list:{target} | Select-String -Quiet -Pattern '{marker}'");
-    let script = format!("if ({list}) {{ exit 0 }} else {{ exit 1 }}");
-
-    // Control: the same probe on the host (outside the container) must see the entry, or
-    // the probe cannot tell "hidden from the container" from "probe is broken".
-    let host_sees = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .status()
-        .map(|s| s.code() == Some(0))
-        .unwrap_or(false);
-    assert!(
-        host_sees,
-        "control failed: the probe cannot see a planted Credential Manager entry even from \
-         the host, so its result inside the container would mean nothing"
+    // Control: `cmdkey` on the host (outside the container) must list the entry, or the
+    // probe cannot tell "hidden from the container" from "probe is broken".
+    let host_output = std::process::Command::new("cmdkey")
+        .arg(format!("/list:{target}"))
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    assert_eq!(
+        classify_cmdkey_listing(&host_output, &target),
+        Listing::Entry,
+        "control failed: `cmdkey /list` cannot see a planted Credential Manager entry even \
+         from the host, so its result inside the container would mean nothing. Output: \
+         {host_output}"
     );
 
-    let sees_entry = powershell(&w, &script) == 0;
+    // The same command inside the container, run directly by `cmd.exe` with its output
+    // written to a file in staging (the one place the container may write) and
+    // classified here.
+    let listing_file = w.staging.join("cred-list.txt");
+    let cmdkey = format!(r"{}\System32\cmdkey.exe", system_root());
+    let list_arg = format!("/list:{target}");
+    let exit = run(
+        &w,
+        "cmd.exe",
+        &["/D", "/C", &cmdkey, &list_arg, ">", "cred-list.txt", "2>&1"],
+    );
+    let container_output = std::fs::read(&listing_file)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let listing = classify_cmdkey_listing(&container_output, &target);
+    let sees_entry = listing == Listing::Entry;
     finding(
         "credential-manager",
-        &format!(
-            "an AppContainer process {} the host user's generic credential",
-            if sees_entry { "CAN see" } else { "can NOT see" }
-        ),
+        &match listing {
+            Listing::Entry => {
+                "an AppContainer process CAN see the host user's generic credential".to_string()
+            }
+            Listing::Empty => "an AppContainer process can NOT see the host user's generic \
+                               credential (cmdkey ran and listed nothing for the target)"
+                .to_string(),
+            Listing::NotRun => format!(
+                "could not be measured: cmdkey printed no listing inside the container (exit \
+                 code {exit}, output: {})",
+                container_output.trim()
+            ),
+        },
     );
 
     // DPAPI (CurrentUser scope) from inside the container.
@@ -345,7 +411,53 @@ fn verify_world() -> VerifyWorld {
 /// create an AppContainer profile (skipped, or a failure under
 /// `TA_REQUIRE_SANDBOX_CONFORMANCE=1`).
 fn verify(w: &VerifyWorld, command: &str, idle: Duration) -> Option<VerifyOutcome> {
+    let limits = VerifyLimits {
+        idle_timeout: idle,
+        max_duration: Duration::from_secs(120),
+        sample_interval: Duration::from_millis(250),
+        status_interval: Duration::from_secs(3600),
+    };
+    verify_with(w, command, limits, false, &[])
+}
+
+/// [`verify`] with the limits, the prefetch switch and the variables to leave out of
+/// the environment given.
+fn verify_with(
+    w: &VerifyWorld,
+    command: &str,
+    limits: VerifyLimits,
+    prefetch: bool,
+    without: &[&str],
+) -> Option<VerifyOutcome> {
+    let out = verify_outcome(w, command, limits, prefetch, without, &[]);
+    if let VerifyOutcome::Unavailable { reason } = &out {
+        assert!(
+            !required(),
+            "the verification container is required on this runner \
+             (TA_REQUIRE_SANDBOX_CONFORMANCE=1) but could not be set up: {reason}"
+        );
+        eprintln!("SKIP: cannot set up the verification container here: {reason}");
+        return None;
+    }
+    Some(out)
+}
+
+/// What `run_sandboxed` returns, unfiltered (`Unavailable` included). The environment
+/// is this process's without the `without` variables, plus `extra` and two canaries.
+fn verify_outcome(
+    w: &VerifyWorld,
+    command: &str,
+    limits: VerifyLimits,
+    prefetch: bool,
+    without: &[&str],
+    extra: &[(&str, &str)],
+) -> VerifyOutcome {
     let mut env: HashMap<String, String> = std::env::vars().collect();
+    env.retain(|name, _| !without.iter().any(|n| name.eq_ignore_ascii_case(n)));
+    for (name, value) in extra {
+        env.retain(|key, _| !key.eq_ignore_ascii_case(name));
+        env.insert((*name).to_string(), (*value).to_string());
+    }
     env.insert(
         "TA_VERIFY_CONF_CANARY".to_string(),
         "canary-env-1".to_string(),
@@ -362,26 +474,11 @@ fn verify(w: &VerifyWorld, command: &str, idle: Duration) -> Option<VerifyOutcom
         user_home: None,
         inherited_env: &env,
         allow_hosts: &[],
-        limits: VerifyLimits {
-            idle_timeout: idle,
-            max_duration: Duration::from_secs(120),
-            sample_interval: Duration::from_millis(250),
-            status_interval: Duration::from_secs(3600),
-        },
-        prefetch: false,
+        limits,
+        prefetch,
         goal_id: "conformance-verify",
     };
-    let out = run_sandboxed(&req, SandboxProvider::WindowsAppContainer);
-    if let VerifyOutcome::Unavailable { reason } = &out {
-        assert!(
-            !required(),
-            "the verification container is required on this runner \
-             (TA_REQUIRE_SANDBOX_CONFORMANCE=1) but could not be set up: {reason}"
-        );
-        eprintln!("SKIP: cannot set up the verification container here: {reason}");
-        return None;
-    }
-    Some(out)
+    run_sandboxed(&req, SandboxProvider::WindowsAppContainer)
 }
 
 fn secs(n: u64) -> Duration {
@@ -648,11 +745,11 @@ fn verify_environment_is_scrubbed_and_home_is_private() {
 }
 
 /// Windows PowerShell must start in the verification container and run its cmdlets
-/// once the script imports the module that holds them. Whether it also auto-loads
-/// them without the import is recorded as a finding by
-/// [`verify_powershell_autoload_in_the_container_is_recorded`]. The script also makes
-/// a .NET call and the test checks the output, because `exit 0` alone would pass
-/// even when every cmdlet is missing.
+/// once the script imports the module that holds them: the form the documentation
+/// tells users to write.
+/// [`verify_powershell_autoloads_cmdlets_in_the_container`] asserts the form without
+/// the import. The script also makes a .NET call and the test checks the output,
+/// because `exit 0` alone would pass even when every cmdlet is missing.
 #[test]
 fn verify_powershell_runs_cmdlets_after_importing_the_module() {
     let w = verify_world();
@@ -671,31 +768,517 @@ fn verify_powershell_runs_cmdlets_after_importing_the_module() {
     );
 }
 
-/// Records, as a `FINDING`, whether Windows PowerShell auto-loads a cmdlet in the
-/// verification container without an `Import-Module`. Measured, not asserted: it is a
-/// property of Windows PowerShell in an AppContainer, and the verification
-/// documentation tells users what to do either way.
+// ── Windows PowerShell in the verification container ─────────────────────────
+//
+// Windows PowerShell 5.1 finds a cmdlet by loading the module that holds it the first
+// time a script names it ("auto-loading"). In the verification container that failed
+// on every CI run: `Get-Date : The term 'Get-Date' is not recognized`, although
+// `Import-Module Microsoft.PowerShell.Utility` worked. The leading hypothesis is that
+// auto-loading needs the FileSystem drives, and PowerShell skips a drive whose root
+// directory it cannot stat; an AppContainer cannot, because nothing grants it access
+// to `C:\` itself. TA therefore gives the container an attributes-only, non-inheriting
+// entry on each drive root it uses (`VerifyContainerPlan::volume_roots`). The tests
+// below assert the result and, when it fails, print what decides it.
+
+use std::time::Instant;
+
+use ta_runtime::sandbox_windows::VerifyContainer;
+use ta_runtime::windows_policy::{
+    cmd_exe_path, cmd_shell_command_line, plan_verify_container, VerifyContainerInput,
+};
+
+/// Prints what a Windows PowerShell session sees, using only language constructs and
+/// .NET, so it runs even where every cmdlet is missing. One `DIAG name=value` line per
+/// item, `DIAG name!ERR type: message` when an item throws. With `TA_DIAG_OUT` set it
+/// also appends each line to that file (the agent launch cannot redirect its stdout).
+const POWERSHELL_PROBE: &str = r#"$ErrorActionPreference = 'Continue'
+function P([string]$t) { $t = $t -replace '\s+', ' '; if ($t.Length -gt 500) { $t = $t.Substring(0, 500) }; [Console]::WriteLine('DIAG ' + $t); if ($env:TA_DIAG_OUT) { [IO.File]::AppendAllText($env:TA_DIAG_OUT, 'DIAG ' + $t + "`r`n") } }
+function T([string]$n, [scriptblock]$s) { try { P ($n + '=' + (& $s)) } catch { P ($n + '!ERR ' + $_.Exception.GetType().Name + ': ' + $_.Exception.Message) } }
+$root = [IO.Path]::GetPathRoot($env:SystemRoot)
+T 'version' { $PSVersionTable.PSVersion.ToString() + ' ' + $ExecutionContext.SessionState.LanguageMode }
+T 'pshome' { $PSHOME }
+T 'modulepath' { $o = ''; foreach ($p in ([string]$env:PSModulePath).Split(';')) { if ($p) { $o += $p + '[' + [IO.Directory]::Exists($p) + '] ' } }; $o }
+T 'utility-module-dir' { [IO.Directory]::Exists($PSHOME + '\Modules\Microsoft.PowerShell.Utility') }
+T 'root' { 'exists=' + [IO.Directory]::Exists($root) + ' attributes=' + [IO.File]::GetAttributes($root) }
+T 'root-entries' { ([IO.Directory]::GetFileSystemEntries($root)).Length }
+T 'net-drives' { $o = ''; foreach ($d in [IO.DriveInfo]::GetDrives()) { $o += $d.Name + ' ' }; $o }
+T 'ps-drives' { $o = ''; foreach ($d in $ExecutionContext.SessionState.Drive.GetAll()) { $o += $d.Name + ' ' }; $o }
+T 'pwd' { $PWD.Provider.Name + ':' + $PWD.Path }
+T 'get-command' { (Get-Command Get-Date -ErrorAction Stop).Source }
+T 'select-string' { (Get-Command Select-String -ErrorAction Stop).Source }
+T 'import' { Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; 'ok ' + (Get-Date -Year 2000 -Month 1 -Day 1).Year }
+P 'done'
+"#;
+
+/// `powershell.exe -EncodedCommand` wants base64 of the script in UTF-16LE: no
+/// quoting, no file for PowerShell to resolve a path to.
+fn encoded_command(script: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// One way to start PowerShell in a verification container. `as-shipped` is what the
+/// product does; each other variant changes one detail, so the first one that works
+/// names the cause.
+#[derive(Clone, Copy)]
+struct Variant {
+    name: &'static str,
+    /// Keep the attributes-only entry on the drive roots.
+    root_grant: bool,
+    /// Use an agent's Job Object limits (no UI restrictions, no process cap).
+    agent_job: bool,
+    /// Pass this process's whole environment instead of the scrubbed one.
+    whole_env: bool,
+    /// Start `powershell.exe` itself, not through `cmd.exe /D /S /C`.
+    direct: bool,
+}
+
+const VARIANTS: [Variant; 6] = [
+    Variant {
+        name: "as-shipped",
+        root_grant: true,
+        agent_job: false,
+        whole_env: false,
+        direct: false,
+    },
+    Variant {
+        name: "no-root-grant",
+        root_grant: false,
+        agent_job: false,
+        whole_env: false,
+        direct: false,
+    },
+    Variant {
+        name: "no-root-grant+agent-job",
+        root_grant: false,
+        agent_job: true,
+        whole_env: false,
+        direct: false,
+    },
+    Variant {
+        name: "no-root-grant+whole-env",
+        root_grant: false,
+        agent_job: false,
+        whole_env: true,
+        direct: false,
+    },
+    Variant {
+        name: "no-root-grant+direct",
+        root_grant: false,
+        agent_job: false,
+        whole_env: false,
+        direct: true,
+    },
+    Variant {
+        name: "agent-like",
+        root_grant: false,
+        agent_job: true,
+        whole_env: true,
+        direct: true,
+    },
+];
+
+/// Variables that make a Windows process start and that carry no secret (the same
+/// machine settings the verification environment keeps).
+const DIAG_KEPT_ENV: &[&str] = &[
+    "PATH",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "COMSPEC",
+    "PATHEXT",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "ProgramData",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+];
+
+/// Run [`POWERSHELL_PROBE`] in a fresh verification container started the way
+/// `variant` says. `Ok` holds everything the launch produced (notes the container
+/// made, the probe's lines, how it ended); `Err` means the harness could not run it.
+fn run_variant(variant: Variant) -> Result<String, String> {
+    // No progress for this long and the probe is killed. PowerShell starts silently for
+    // up to half a minute on a loaded runner, so the limit is generous; the absolute
+    // backstop only catches a probe that keeps writing forever.
+    const IDLE: Duration = Duration::from_secs(240);
+    const BACKSTOP: Duration = Duration::from_secs(900);
+
+    let root = tempfile::tempdir().map_err(|e| format!("no temp directory: {e}"))?;
+    let resolved = std::fs::canonicalize(root.path())
+        .map_err(|e| format!("cannot resolve the temp directory: {e}"))?;
+    let base = PathBuf::from(plain(&resolved));
+    let (staging, home, state) = (base.join("staging"), base.join("home"), base.join("state"));
+    for dir in [&staging, &home, &state, &home.join("tmp")] {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let mut plan = plan_verify_container(
+        &VerifyContainerInput {
+            staging: &staging,
+            scratch_home: &home,
+            protected: &[],
+            toolchain_homes: &[],
+            allow_network: false,
+        },
+        &|name| std::env::var(name).ok(),
+        &|path| path.is_dir(),
+    )?;
+    if !variant.root_grant {
+        plan.volume_roots.clear();
+    }
+    if variant.agent_job {
+        plan.job = JobLimits::default();
+    }
+    let container = VerifyContainer::create("conformance-diag", &plan, Some(&state))?;
+    // The package folders Windows expects under the home (see `run_sandboxed_windows`).
+    let package = home
+        .join(r"AppData\Local\Packages")
+        .join(container.name())
+        .join("AC");
+    for sub in ["Temp", "INetCache", "INetCookies", "INetHistory"] {
+        std::fs::create_dir_all(package.join(sub))
+            .map_err(|e| format!("cannot create the container's {sub} folder: {e}"))?;
+    }
+
+    let mut env: HashMap<String, String> = if variant.whole_env {
+        std::env::vars().collect()
+    } else {
+        DIAG_KEPT_ENV
+            .iter()
+            .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
+            .collect()
+    };
+    let private = |rel: &str| {
+        if rel.is_empty() {
+            home.clone()
+        } else {
+            home.join(rel)
+        }
+    };
+    for (name, value) in [
+        ("USERPROFILE", private("")),
+        ("HOME", private("")),
+        ("APPDATA", private(r"AppData\Roaming")),
+        ("LOCALAPPDATA", private(r"AppData\Local")),
+        ("TEMP", private("tmp")),
+        ("TMP", private("tmp")),
+    ] {
+        env.retain(|key, _| !key.eq_ignore_ascii_case(name));
+        env.insert(name.to_string(), value.to_string_lossy().into_owned());
+    }
+
+    let encoded = encoded_command(POWERSHELL_PROBE);
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let command_line = if variant.direct {
+        format!(
+            r#""{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -EncodedCommand {encoded}"#
+        )
+    } else {
+        cmd_shell_command_line(
+            &cmd_exe_path(Some(&system_root)),
+            &format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}"),
+        )?
+    };
+    if command_line.len() > 7500 {
+        return Err(format!(
+            "the probe's command line is {} characters; cmd.exe stops at 8191",
+            command_line.len()
+        ));
+    }
+
+    let out_path = base.join("diag.out");
+    let out_file = std::fs::File::create(&out_path)
+        .map_err(|e| format!("cannot create {}: {e}", out_path.display()))?;
+    let mut process = container.spawn(&command_line, &env, &staging, &out_file)?;
+    let started = Instant::now();
+    let mut seen = 0u64;
+    let mut last_progress = Instant::now();
+    let ended;
+    loop {
+        match process.try_wait() {
+            Ok(Some(status)) => {
+                ended = format!("EXIT {}\n", status.code().unwrap_or(-1));
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("cannot poll the probe: {e}")),
+        }
+        let now = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        if now != seen {
+            seen = now;
+            last_progress = Instant::now();
+        }
+        if last_progress.elapsed() > IDLE || started.elapsed() > BACKSTOP {
+            process.kill_tree();
+            ended = format!(
+                "STOPPED after {}s ({}s without output)\n",
+                started.elapsed().as_secs(),
+                last_progress.elapsed().as_secs()
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    let mut text = String::new();
+    for note in container.notes() {
+        text.push_str(&format!("NOTE {note}\n"));
+    }
+    text.push_str(&String::from_utf8_lossy(
+        &std::fs::read(&out_path).unwrap_or_default(),
+    ));
+    text.push_str(&ended);
+    Ok(text)
+}
+
+/// The probe in the AGENT container (`WindowsAppContainerGuard::new`, the launch path
+/// of an agent): the working baseline to compare the verification container with.
+fn run_agent_probe() -> Result<String, String> {
+    let Some(w) = world("ta-conf-diag") else {
+        return Err("this host cannot create an AppContainer profile".to_string());
+    };
+    let out_path = w.staging.join("diag.out");
+    let exit = run_with_env(
+        &w,
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded_command(POWERSHELL_PROBE),
+        ],
+        HashMap::from([("TA_DIAG_OUT".to_string(), plain(&out_path))]),
+        false,
+    );
+    let text = std::fs::read(&out_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    Ok(format!("{text}EXIT {exit}\n"))
+}
+
+type Row = (String, Result<String, String>);
+
+/// Run every variant, and the agent container, at once. Changes to a drive root are
+/// serialised inside `ta_runtime`, so the launches do not lose each other's entries.
+fn run_matrix() -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::new();
+    std::thread::scope(|scope| {
+        let launches: Vec<_> = VARIANTS
+            .iter()
+            .map(|variant| {
+                let variant = *variant;
+                (variant.name, scope.spawn(move || run_variant(variant)))
+            })
+            .collect();
+        let agent = run_agent_probe();
+        for (name, launch) in launches {
+            rows.push((
+                name.to_string(),
+                launch
+                    .join()
+                    .unwrap_or_else(|_| Err("the probe thread panicked".to_string())),
+            ));
+        }
+        rows.push(("agent-world".to_string(), agent));
+    });
+    rows
+}
+
+/// Whether the probe's `Get-Command Get-Date` found the cmdlet; `None` when the probe
+/// did not get that far.
+fn autoload_of(output: &str) -> Option<bool> {
+    if output.contains("DIAG get-command=") {
+        Some(true)
+    } else if output.contains("DIAG get-command!ERR") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn autoload_in(rows: &[Row], name: &str) -> Option<bool> {
+    rows.iter()
+        .find(|(row, _)| row == name)
+        .and_then(|(_, result)| result.as_ref().ok())
+        .and_then(|text| autoload_of(text))
+}
+
+/// One sentence: which detail decides whether PowerShell finds its cmdlets.
+fn verdict(rows: &[Row]) -> String {
+    let works = |name: &str| autoload_in(rows, name);
+    match (works("as-shipped"), works("no-root-grant")) {
+        (Some(true), Some(false)) => "the attributes-only entry on the drive roots decides it: \
+             cmdlets auto-load with it and do not without it"
+            .to_string(),
+        (Some(true), Some(true)) => "cmdlets auto-load with and without the drive-root entry on \
+             this machine, so it is not what decides it here"
+            .to_string(),
+        (Some(false), Some(false)) => {
+            let fixes: Vec<&str> = [
+                (
+                    "no-root-grant+agent-job",
+                    "the agent's Job Object limits (no UI restrictions, no process cap)",
+                ),
+                ("no-root-grant+whole-env", "the whole environment"),
+                (
+                    "no-root-grant+direct",
+                    "starting powershell.exe without cmd.exe",
+                ),
+            ]
+            .iter()
+            .filter(|(name, _)| works(name) == Some(true))
+            .map(|(_, what)| *what)
+            .collect();
+            if fixes.is_empty() {
+                format!(
+                    "none of the drive-root entry, the Job Object limits, the environment and the \
+                     cmd.exe wrapper makes cmdlets auto-load (agent container: {}); compare the \
+                     `ps-drives`, `root` and `modulepath` lines of the variants for what differs",
+                    match works("agent-world") {
+                        Some(true) => "auto-loads",
+                        Some(false) => "does not auto-load either",
+                        None => "not measured",
+                    }
+                )
+            } else {
+                format!(
+                    "without the drive-root entry, changing only {} makes cmdlets auto-load",
+                    fixes.join(" or ")
+                )
+            }
+        }
+        (Some(false), Some(true)) => {
+            "cmdlets auto-load WITHOUT the drive-root entry and not with it: the entry is wrong"
+                .to_string()
+        }
+        _ => "could not be measured: the shipped or the bare variant did not run its probe"
+            .to_string(),
+    }
+}
+
+/// Print every variant's lines and record one finding per variant and the verdict.
+/// Returns the same text for an assertion message.
+fn report_matrix(rows: &[Row]) -> String {
+    let mut report = String::new();
+    for (name, result) in rows {
+        match result {
+            Ok(text) => {
+                for line in text.lines() {
+                    report.push_str(&format!("[{name}] {line}\n"));
+                }
+            }
+            Err(why) => report.push_str(&format!("[{name}] COULD NOT RUN: {why}\n")),
+        }
+    }
+    let verdict = verdict(rows);
+    report.push_str(&format!("VERDICT {verdict}\n"));
+    print!("{report}");
+    for (name, result) in rows {
+        let answer = match result.as_ref().ok().and_then(|text| autoload_of(text)) {
+            Some(true) => "Get-Date auto-loads",
+            Some(false) => "Get-Date does NOT auto-load",
+            None => "not measured",
+        };
+        finding(&format!("powershell-autoload[{name}]"), answer);
+    }
+    finding("powershell-autoload-cause", &verdict);
+    report
+}
+
+/// Whether this account may rewrite the permissions of the system drive's root, which
+/// the entry that lets PowerShell find its cmdlets needs.
+fn can_change_system_drive_root() -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let root = format!(
+        r"{}\",
+        std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string())
+    );
+    std::fs::OpenOptions::new()
+        .access_mode(WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)
+        .is_ok()
+}
+
+/// Windows PowerShell finds a cmdlet without an `Import-Module` in the verification
+/// container. When it does not, the matrix runs and its lines are part of the failure.
+/// A standard (non-administrator) account cannot grant the drive-root entry, so there
+/// the failure is recorded as a finding unless `TA_REQUIRE_SANDBOX_CONFORMANCE=1`.
 #[test]
-fn verify_powershell_autoload_in_the_container_is_recorded() {
+fn verify_powershell_autoloads_cmdlets_in_the_container() {
     let w = verify_world();
-    let script = "if (Get-Command Get-Date -ErrorAction SilentlyContinue) \
-                  { [Console]::WriteLine('autoload-yes') } \
-                  else { [Console]::WriteLine('autoload-no') }";
+    let script = "Write-Output ('cmdlet-' + (Get-Date -Year 2000 -Month 1 -Day 1).Year); \
+                  Write-Output ('net-' + [Math]::Abs(-3))";
     let Some(out) = verify(&w, &ps(script), secs(150)) else {
         return;
     };
     let text = tail(&out);
-    let result = if text.contains("autoload-yes") {
-        "Get-Date auto-loads without Import-Module"
-    } else if text.contains("autoload-no") {
-        "Get-Date does NOT auto-load without Import-Module; scripts must start with \
-         Import-Module Microsoft.PowerShell.Utility"
-    } else {
-        "could not be measured: the probe printed neither answer"
-    };
-    finding(
-        "powershell-autoload-in-container",
-        &format!("{result} (outcome: {out:?})"),
+    if out.passed() && text.contains("cmdlet-2000") && text.contains("net-3") {
+        return;
+    }
+    let report = report_matrix(&run_matrix());
+    if !required() && !can_change_system_drive_root() {
+        finding(
+            "powershell-autoload-needs-administrator",
+            "this account cannot change the permissions of the system drive root, so the \
+             container's drive-root entry was not granted and PowerShell auto-loading is not \
+             expected to work here",
+        );
+        return;
+    }
+    panic!(
+        "Windows PowerShell did not find Get-Date in the verification container without an \
+         Import-Module (outcome: {out:?}). What decides it, from a matrix of launches:\n{report}"
+    );
+}
+
+/// Records which detail decides whether Windows PowerShell finds its cmdlets in the
+/// verification container (see [`POWERSHELL_PROBE`] and [`VARIANTS`]). It asserts only
+/// that every launch ran: a harness that cannot launch is the one thing that must be
+/// red. The answer is in the `powershell-autoload*` findings.
+#[test]
+fn verify_powershell_diagnostics_are_recorded() {
+    let rows = run_matrix();
+    let report = report_matrix(&rows);
+    let failed: Vec<&str> = rows
+        .iter()
+        .filter(|(_, result)| result.is_err())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if failed.len() == rows.len() && !required() {
+        eprintln!("SKIP: no launch could run on this host:\n{report}");
+        return;
+    }
+    assert!(
+        failed.is_empty() || !required(),
+        "these launches could not run, so the diagnostics are incomplete: {failed:?}\n{report}"
     );
 }
 
@@ -936,8 +1519,7 @@ fn the_agents_whole_tree_is_in_its_job_from_the_first_instruction_and_dies_with_
         stdout_mode: StdoutMode::Inherited,
         clear_env: true,
     };
-    let runtime = BareProcessRuntime::new();
-    let mut handle = sandboxed_spawn(&runtime, request, Some(&w.guard))
+    let mut handle = spawn_serialised(request, &w.guard)
         .unwrap_or_else(|e| panic!("could not start the process tree in the container: {e}"));
 
     // The moment spawn returns, the agent is already in the job.
@@ -1130,5 +1712,297 @@ fn the_staging_grant_is_removed_when_the_guard_is_dropped() {
     assert!(
         !names_container(&after),
         "the staging ACL still names the container {sid} after its guard was dropped:\n{after}"
+    );
+}
+
+// ── Protected paths, prefetch and an interactive session ─────────────────────
+
+/// The Windows credential stores are protected without the caller naming them: a
+/// staging directory that contains one (here `GH_CONFIG_DIR`, which the GitHub CLI
+/// honours) is refused, because an inheritable grant on it would hand the container
+/// the store. `plan_verify_container` has unit tests for every entry; this one proves
+/// `run_sandboxed` passes its environment to it and fails closed.
+#[test]
+fn verify_refuses_a_staging_directory_that_contains_a_windows_credential_store() {
+    let w = verify_world();
+    // Control: the same staging directory runs a command while it holds no store, so a
+    // refusal below cannot be about anything else.
+    let Some(control) = verify(&w, "echo control", secs(60)) else {
+        return;
+    };
+    assert!(
+        control.passed(),
+        "control failed: the command did not run in an ordinary staging directory: {control:?}"
+    );
+
+    let store = w.staging.join("gh-config");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("hosts.yml"), "CANARY-STORE").unwrap();
+    let marker = w.staging.join("ran.txt");
+    let command = format!(r#"echo ran> "{}""#, plain(&marker));
+    let limits = VerifyLimits {
+        idle_timeout: secs(60),
+        max_duration: secs(120),
+        sample_interval: Duration::from_millis(250),
+        status_interval: secs(3600),
+    };
+    let out = verify_outcome(
+        &w,
+        &command,
+        limits,
+        false,
+        &[],
+        &[("GH_CONFIG_DIR", &plain(&store))],
+    );
+    match out {
+        VerifyOutcome::Unavailable { reason } => assert!(
+            reason.contains("must stay out of the sandbox's reach") && reason.contains("gh-config"),
+            "the refusal must name the store and say why: {reason}"
+        ),
+        other => panic!(
+            "a staging directory that contains a credential store must be refused, not run: \
+             {other:?}"
+        ),
+    }
+    assert!(
+        !marker.exists(),
+        "the command ran although its staging directory contains a credential store"
+    );
+}
+
+/// A real Rust project through the verification prefetch. `cargo vendor --locked` runs
+/// OUTSIDE the sandbox (it needs the network and the user's cargo configuration); the
+/// build and the test then run INSIDE the AppContainer with no network, from the
+/// vendored copy: the container's cargo home is empty, so the one dependency can only
+/// come from the vendor directory. Skipped only when `cargo` or the registry is
+/// genuinely unreachable and `TA_REQUIRE_SANDBOX_CONFORMANCE` is not set.
+#[test]
+fn verify_prefetch_vendors_outside_and_builds_offline_inside() {
+    let skip = |why: String| {
+        assert!(
+            !required(),
+            "the prefetch conformance test is required on this runner \
+             (TA_REQUIRE_SANDBOX_CONFORMANCE=1) but cannot run: {why}"
+        );
+        eprintln!("SKIP: {why}");
+    };
+    match std::process::Command::new("cargo")
+        .arg("--version")
+        .output()
+    {
+        Ok(o) if o.status.success() => {}
+        other => return skip(format!("`cargo --version` did not succeed: {other:?}")),
+    }
+
+    let w = verify_world();
+    std::fs::write(
+        w.staging.join("Cargo.toml"),
+        "[package]\nname = \"ta-prefetch-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nitoa = \"1\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(w.staging.join("src")).unwrap();
+    std::fs::write(
+        w.staging.join("src").join("lib.rs"),
+        "pub fn digits(n: u32) -> usize {\n    itoa::Buffer::new().format(n).len()\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn counts_digits() {\n        \
+         assert_eq!(super::digits(1234), 4);\n    }\n}\n",
+    )
+    .unwrap();
+    // The lockfile is part of the project the prefetch needs (`cargo vendor --locked`).
+    let lock = std::process::Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(&w.staging)
+        .output();
+    match &lock {
+        Ok(o) if o.status.success() && w.staging.join("Cargo.lock").exists() => {}
+        other => return skip(format!("`cargo generate-lockfile` failed: {other:?}")),
+    }
+
+    // Progress-based limits: a build that keeps writing into `target/` is alive. The
+    // absolute limit is only a backstop for a command that never ends.
+    let limits = VerifyLimits {
+        idle_timeout: secs(300),
+        max_duration: secs(1800),
+        sample_interval: Duration::from_millis(250),
+        status_interval: secs(3600),
+    };
+    let Some(out) = verify_with(
+        &w,
+        "cargo test --locked --offline",
+        limits,
+        true,
+        &["CARGO_TARGET_DIR"],
+    ) else {
+        return;
+    };
+    let text = tail(&out);
+    assert!(
+        out.passed() && text.contains("test result: ok. 1 passed"),
+        "`cargo test --locked --offline` did not pass in the verification container after the \
+         prefetch vendored its dependencies: {out:?}"
+    );
+    assert!(
+        w.staging.join("target").is_dir(),
+        "the build did not write its target directory into staging: {out:?}"
+    );
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+    fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+}
+const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // (DWORD)-10
+
+/// Start `request` in `guard`'s container with `stdin` as the child's standard input.
+/// `StdinMode::Inherited` hands the child this process's standard input, so it is
+/// pointed at `stdin` for the length of the spawn and put back.
+fn spawn_with_stdin(
+    request: SpawnRequest,
+    guard: &WindowsAppContainerGuard,
+    stdin: &impl std::os::windows::io::AsRawHandle,
+) -> Result<Box<dyn AgentHandle>, String> {
+    let _held = STDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain Win32 calls on this process's own standard input handle; the pipe
+    // end outlives the call, and the original handle is put back before returning.
+    let old_in = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if unsafe { SetStdHandle(STD_INPUT_HANDLE, stdin.as_raw_handle()) } == 0 {
+        return Err(format!(
+            "SetStdHandle(stdin) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let spawned = sandboxed_spawn(&BareProcessRuntime::new(), request, Some(guard));
+    unsafe { SetStdHandle(STD_INPUT_HANDLE, old_in) };
+    spawned.map_err(|e| e.to_string())
+}
+
+/// Wait for the child to print `want`, skipping any other line. The limit is per
+/// reply (idle): every reply is progress, so a session of any length is fine and a
+/// child that stops answering fails after one minute of silence.
+fn expect_reply(
+    lines: &std::sync::mpsc::Receiver<String>,
+    want: &str,
+    skipped: &mut Vec<String>,
+) -> Result<(), String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    loop {
+        match lines.recv_timeout(Duration::from_secs(60)) {
+            Ok(line) if line.trim() == want => return Ok(()),
+            Ok(line) => skipped.push(line),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "the agent printed nothing for 60 s while `{want}` was awaited (other lines \
+                     seen: {skipped:?})"
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(format!(
+                    "the agent closed its output before it printed `{want}` (other lines seen: \
+                     {skipped:?})"
+                ))
+            }
+        }
+    }
+}
+
+/// An interactive-style agent session over the real launch path (`sandboxed_spawn`
+/// into an AppContainer with its Job Object): the agent's standard input is a live
+/// pipe (`StdinMode::Inherited`, the mode an interactive agent gets) and its output
+/// comes back over the launch's stdout pipe (`StdoutMode::Piped`). It answers each
+/// line as it arrives; the parent sends one line and waits for its answer before the
+/// next, so a child that never receives its input, or whose output only appears at
+/// the end, stalls the exchange and fails the test. Then the agent ends cleanly.
+///
+/// What this does NOT prove: an interactive `ta run` starts the agent with BOTH
+/// stdin and stdout inherited, and that form hands the child the parent's console
+/// (the launch passes no explicit handles then). Driving it needs a pseudo console
+/// (ConPTY); this test drives the pipe form of the same launch function instead.
+#[test]
+fn an_interactive_agent_session_runs_over_the_real_launch_path() {
+    let Some(w) = world("ta-conf-session") else {
+        return;
+    };
+    // `set /p` reads one line of standard input; an empty line or end of input ends it.
+    std::fs::write(
+        w.staging.join("session.bat"),
+        "@echo off\r\nsetlocal\r\n:loop\r\nset \"line=\"\r\nset /p line=\r\n\
+         if not defined line goto :eof\r\necho reply:%line%\r\n\
+         if /i \"%line%\"==\"quit\" goto :eof\r\ngoto loop\r\n",
+    )
+    .unwrap();
+    let (child_stdin, mut to_agent) = std::io::pipe().expect("a pipe for the agent's stdin");
+    let request = SpawnRequest {
+        command: "cmd.exe".to_string(),
+        args: ["/D", "/Q", "/C", "session.bat"]
+            .map(str::to_string)
+            .to_vec(),
+        env: HashMap::from([(
+            "PATH".to_string(),
+            format!(r"{0}\System32;{0}", system_root()),
+        )]),
+        working_dir: w.staging.clone(),
+        stdin_mode: StdinMode::Inherited,
+        stdout_mode: StdoutMode::Piped,
+        clear_env: true,
+    };
+    let mut handle = spawn_with_stdin(request, &w.guard, &child_stdin)
+        .unwrap_or_else(|e| panic!("could not start the interactive agent in the container: {e}"));
+    // The child holds its own copy; ours is not needed.
+    drop(child_stdin);
+    let from_agent = handle
+        .take_stdout()
+        .expect("the launch was asked for a stdout pipe");
+
+    let (lines_tx, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for raw in std::io::BufReader::new(from_agent).split(b'\n') {
+            let Ok(raw) = raw else { break };
+            let line = String::from_utf8_lossy(&raw)
+                .trim_end_matches('\r')
+                .to_string();
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut skipped = Vec::new();
+    for word in ["alpha", "beta-2", "gamma"] {
+        use std::io::Write;
+        write!(to_agent, "{word}\r\n")
+            .and_then(|()| to_agent.flush())
+            .unwrap_or_else(|e| panic!("could not write `{word}` to the agent: {e}"));
+        if let Err(why) = expect_reply(&lines, &format!("reply:{word}"), &mut skipped) {
+            panic!("the agent did not answer `{word}` over its live stdin/stdout: {why}");
+        }
+        assert!(
+            w.guard.job_active_processes().unwrap_or(0) >= 1,
+            "the interactive agent is not in its Job Object while the session runs"
+        );
+    }
+    {
+        use std::io::Write;
+        write!(to_agent, "quit\r\n")
+            .and_then(|()| to_agent.flush())
+            .expect("write the last line to the agent");
+    }
+    if let Err(why) = expect_reply(&lines, "reply:quit", &mut skipped) {
+        panic!("the agent did not acknowledge `quit`: {why}");
+    }
+    drop(to_agent);
+    assert!(
+        wait_until(Duration::from_secs(60), || matches!(
+            handle.status(),
+            Ok(RuntimeStatus::Exited { .. })
+        )),
+        "the agent did not exit after `quit` and the end of its input"
+    );
+    let status = handle.wait().expect("collect the agent's exit status");
+    assert!(
+        status.success(),
+        "the interactive agent ended with {status:?}, not success"
     );
 }

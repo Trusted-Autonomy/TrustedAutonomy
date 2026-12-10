@@ -278,6 +278,334 @@ pub fn validate_grant_path(path: &str, protected: &[PathBuf]) -> Result<(), Gran
     Ok(())
 }
 
+// ── Windows credential and browser paths ───────────────────────────────────
+
+/// What a [`WINDOWS_PROTECTED`] entry hangs from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsBase {
+    /// `%APPDATA%` (Roaming). It can lie outside the user profile (folder
+    /// redirection, roaming profiles), so it is read from the environment, never
+    /// derived from the home directory when the variable is set.
+    Roaming,
+    /// `%LOCALAPPDATA%`; read from the environment for the same reason.
+    Local,
+    /// `%ProgramData%`.
+    ProgramData,
+    /// `%SystemRoot%` (`C:\Windows`).
+    SystemRoot,
+}
+
+/// Windows-only credential, token and browser-profile locations: `(base, path below
+/// it, what it holds)`. The shared `HOME_PROTECTED` list (`ta_policy::read_policy`)
+/// is dotfiles under the home directory plus macOS `Library/...` and Linux
+/// `.config/...` paths; none of those is where Windows keeps these.
+///
+/// "Protected" means two things here, both enforced by [`validate_grant_path`]: no
+/// grant may be, lie inside, or CONTAIN one of these paths (an inheritable ACE on a
+/// parent exposes the child), and the launcher drops an owner or project allowance
+/// that reaches one. An AppContainer already cannot read the user's profile unless
+/// it is granted, so this list is what keeps a grant from being the way in.
+///
+/// Deliberately NOT listed: `%APPDATA%\npm` (a default toolchain grant is made
+/// there), `%LOCALAPPDATA%` and `%LOCALAPPDATA%\Packages` as a whole (the
+/// container's own package folder lives below it), and the Slack, Discord, Teams,
+/// Maven and Gradle token stores, whose exact locations differ between installers
+/// (see the hardening notes for the known gaps).
+pub const WINDOWS_PROTECTED: &[(WindowsBase, &str, &str)] = &[
+    // Windows credential and key stores.
+    (
+        WindowsBase::Roaming,
+        r"Microsoft\Credentials",
+        "Credential Manager blobs",
+    ),
+    (
+        WindowsBase::Local,
+        r"Microsoft\Credentials",
+        "Credential Manager blobs",
+    ),
+    (
+        WindowsBase::Roaming,
+        r"Microsoft\Protect",
+        "DPAPI master keys",
+    ),
+    (
+        WindowsBase::Roaming,
+        r"Microsoft\Crypto",
+        "user private-key containers",
+    ),
+    (
+        WindowsBase::Roaming,
+        r"Microsoft\SystemCertificates",
+        "user certificate store",
+    ),
+    (
+        WindowsBase::Roaming,
+        r"Microsoft\UserSecrets",
+        ".NET user secrets",
+    ),
+    (WindowsBase::Local, r"Microsoft\Vault", "Windows Vault"),
+    (
+        WindowsBase::ProgramData,
+        r"Microsoft\Vault",
+        "Windows Vault (machine)",
+    ),
+    (
+        WindowsBase::ProgramData,
+        r"Microsoft\Crypto",
+        "machine private-key containers",
+    ),
+    (
+        WindowsBase::SystemRoot,
+        r"System32\config",
+        "registry hives (SAM, SECURITY, SYSTEM)",
+    ),
+    (
+        WindowsBase::SystemRoot,
+        r"System32\Microsoft\Protect",
+        "DPAPI system keys",
+    ),
+    // Sign-in token caches.
+    (
+        WindowsBase::Local,
+        r"Microsoft\TokenBroker",
+        "Web Account Manager token cache",
+    ),
+    (
+        WindowsBase::Local,
+        r"Microsoft\IdentityCache",
+        "Microsoft account identity cache",
+    ),
+    (
+        WindowsBase::Local,
+        r"Microsoft\OneAuth",
+        "Office sign-in tokens",
+    ),
+    (
+        WindowsBase::Local,
+        r".IdentityService",
+        "MSAL token cache (Azure CLI, Visual Studio)",
+    ),
+    (
+        WindowsBase::Local,
+        "GitCredentialManager",
+        "Git Credential Manager",
+    ),
+    // Cloud and developer tools whose Windows location is not the dotfile one.
+    (
+        WindowsBase::Roaming,
+        "gcloud",
+        "Google Cloud CLI credentials",
+    ),
+    (WindowsBase::Roaming, "GitHub CLI", "GitHub CLI token"),
+    (WindowsBase::Roaming, "gnupg", "GnuPG keyring"),
+    (
+        WindowsBase::Roaming,
+        r"terraform.d\credentials.tfrc.json",
+        "Terraform Cloud token",
+    ),
+    (
+        WindowsBase::Roaming,
+        r"pip\pip.ini",
+        "pip index credentials",
+    ),
+    (
+        WindowsBase::Roaming,
+        r"NuGet\NuGet.Config",
+        "NuGet feed credentials",
+    ),
+    // Password managers.
+    (WindowsBase::Roaming, "1Password", "1Password"),
+    (WindowsBase::Local, "1Password", "1Password"),
+    (
+        WindowsBase::Roaming,
+        "Bitwarden",
+        "Bitwarden desktop vault cache",
+    ),
+    // Browsers and mail: cookies, saved logins, session tokens, message stores.
+    (
+        WindowsBase::Local,
+        r"Google\Chrome\User Data",
+        "Chrome profile",
+    ),
+    (
+        WindowsBase::Local,
+        r"Google\Chrome SxS\User Data",
+        "Chrome Canary profile",
+    ),
+    (
+        WindowsBase::Local,
+        r"Chromium\User Data",
+        "Chromium profile",
+    ),
+    (
+        WindowsBase::Local,
+        r"Microsoft\Edge\User Data",
+        "Edge profile",
+    ),
+    (
+        WindowsBase::Local,
+        r"BraveSoftware\Brave-Browser\User Data",
+        "Brave profile",
+    ),
+    (WindowsBase::Local, r"Vivaldi\User Data", "Vivaldi profile"),
+    (WindowsBase::Roaming, "Opera Software", "Opera profile"),
+    (WindowsBase::Local, "Opera Software", "Opera profile"),
+    (WindowsBase::Roaming, r"Mozilla\Firefox", "Firefox profiles"),
+    (
+        WindowsBase::Local,
+        r"Mozilla\Firefox",
+        "Firefox profile caches",
+    ),
+    (WindowsBase::Roaming, "Thunderbird", "Thunderbird profiles"),
+    (
+        WindowsBase::Local,
+        "Thunderbird",
+        "Thunderbird profile caches",
+    ),
+    (
+        WindowsBase::Local,
+        r"Microsoft\Outlook",
+        "Outlook mail stores",
+    ),
+    (
+        WindowsBase::Local,
+        r"Microsoft\Windows\INetCookies",
+        "Internet Explorer and legacy Edge cookies",
+    ),
+    (
+        WindowsBase::Local,
+        r"Microsoft\Windows\WebCache",
+        "Internet Explorer and legacy Edge web cache",
+    ),
+    // Command history: tokens typed on a command line end up here.
+    (
+        WindowsBase::Roaming,
+        r"Microsoft\Windows\PowerShell\PSReadLine",
+        "PowerShell command history",
+    ),
+];
+
+/// Variables whose value is a credential file or directory. Resolved from the
+/// launcher's own environment, because a user who moved the default location
+/// (`GNUPGHOME`, `AWS_SHARED_CREDENTIALS_FILE`) moved the secret with it.
+pub const WINDOWS_PROTECTED_ENV_PATHS: &[&str] = &[
+    "TA_USER_STATE_DIR",
+    "GNUPGHOME",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AZURE_CONFIG_DIR",
+    "CLOUDSDK_CONFIG",
+    "GH_CONFIG_DIR",
+    "DOCKER_CONFIG",
+    "NPM_CONFIG_USERCONFIG",
+    "PASSWORD_STORE_DIR",
+];
+
+/// Variables holding a `;`-separated list of credential files (Windows list
+/// separator).
+pub const WINDOWS_PROTECTED_ENV_LISTS: &[&str] = &["KUBECONFIG"];
+
+/// `value` as an absolute `X:\dir` path without a trailing separator, `None` when it
+/// is not one or is only a drive root. A protected path that were relative would
+/// match nothing, and one that were a drive root would refuse every grant.
+fn absolute_windows_dir(value: &str) -> Option<String> {
+    let plain = plain_windows_path(value.trim());
+    let norm = plain.replace('/', "\\");
+    let b = norm.as_bytes();
+    if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\') {
+        return None;
+    }
+    let trimmed = norm.trim_end_matches('\\');
+    (trimmed.len() > 2).then(|| trimmed.to_string())
+}
+
+/// Every Windows-only protected path for this machine: [`WINDOWS_PROTECTED`] resolved
+/// against `env`, plus the paths named by [`WINDOWS_PROTECTED_ENV_PATHS`],
+/// [`WINDOWS_PROTECTED_ENV_LISTS`] and `CARGO_HOME\credentials*`.
+///
+/// `%APPDATA%` and `%LOCALAPPDATA%` come from `env`; only when one is unset are they
+/// derived from `USERPROFILE` (or `user_home`). A base that cannot be resolved to an
+/// absolute drive path contributes nothing (no relative path is ever returned).
+/// `SystemRoot` falls back to `C:\Windows`, like [`cmd_exe_path`]. The result has no
+/// duplicates (compared the way grants are compared) and keeps the table's order.
+pub fn windows_protected_paths(
+    env: &dyn Fn(&str) -> Option<String>,
+    user_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let var = |name: &str| env(name).and_then(|v| absolute_windows_dir(&v));
+    let profile = var("USERPROFILE")
+        .or_else(|| user_home.and_then(|h| absolute_windows_dir(&h.to_string_lossy())));
+    let below_profile = |rel: &str| profile.as_ref().map(|p| format!("{p}\\{rel}"));
+    let roaming = var("APPDATA").or_else(|| below_profile(r"AppData\Roaming"));
+    let local = var("LOCALAPPDATA").or_else(|| below_profile(r"AppData\Local"));
+    let program_data = var("ProgramData").or_else(|| var("ALLUSERSPROFILE"));
+    let system_root = var("SystemRoot")
+        .or_else(|| var("windir"))
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |path: String| {
+        if seen.insert(fold_path(&path)) {
+            out.push(PathBuf::from(path));
+        }
+    };
+    for (base, rel, _) in WINDOWS_PROTECTED {
+        let root = match base {
+            WindowsBase::Roaming => roaming.as_deref(),
+            WindowsBase::Local => local.as_deref(),
+            WindowsBase::ProgramData => program_data.as_deref(),
+            WindowsBase::SystemRoot => Some(system_root.as_str()),
+        };
+        if let Some(root) = root {
+            push(format!("{root}\\{rel}"));
+        }
+    }
+    if let Some(cargo_home) = var("CARGO_HOME") {
+        for file in ["credentials", "credentials.toml"] {
+            push(format!("{cargo_home}\\{file}"));
+        }
+    }
+    for name in WINDOWS_PROTECTED_ENV_PATHS {
+        if let Some(p) = var(name) {
+            push(p);
+        }
+    }
+    for name in WINDOWS_PROTECTED_ENV_LISTS {
+        if let Some(list) = env(name) {
+            for entry in list.split(';') {
+                if let Some(p) = absolute_windows_dir(entry) {
+                    push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `X:\` for a path on drive `X` (letter upper-cased), `None` for a UNC path, a
+/// relative path or anything else. Accepts the `\\?\X:\` verbatim form and either
+/// slash.
+pub fn volume_root_of(path: &str) -> Option<PathBuf> {
+    let plain = plain_windows_path(path).replace('/', "\\");
+    let b = plain.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\')
+    {
+        Some(PathBuf::from(format!(
+            "{}:\\",
+            (b[0] as char).to_ascii_uppercase()
+        )))
+    } else {
+        None
+    }
+}
+
+/// Whether `path` is exactly a drive root (`C:\`, `c:`, `\\?\C:\`).
+pub fn is_volume_root(path: &str) -> bool {
+    let plain = plain_windows_path(path).replace('/', "\\");
+    volume_root_of(&plain).is_some() && plain.trim_end_matches('\\').len() == 2
+}
+
 // ── Toolchain read grants ──────────────────────────────────────────────────
 
 /// A directory the container is allowed to read, and why.
@@ -816,6 +1144,14 @@ pub struct VerifyContainerPlan {
     pub allow_network: bool,
     /// Job Object limits (worker class: builds fan out widely).
     pub job: JobLimits,
+    /// Drive roots (`C:\`) the container may read the ATTRIBUTES of (access mask
+    /// [`PathAccess::VolumeRootAttributes`], no inheritance): the system drive and the
+    /// drive of every directory above. Windows PowerShell skips a drive whose root it
+    /// cannot stat, and without drives it cannot resolve its own module directories.
+    /// Applied best effort by `VerifyContainer::create` (changing a root's permissions
+    /// needs administrator rights); a command that does not run PowerShell never needs
+    /// it.
+    pub volume_roots: Vec<ToolchainGrant>,
 }
 
 /// Validate a directory that becomes a read-write grant. Unlike a toolchain
@@ -862,8 +1198,23 @@ pub fn plan_verify_container(
     env: &dyn Fn(&str) -> Option<String>,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Result<VerifyContainerPlan, String> {
-    let staging = validate_goal_grant(input.staging, "staging directory", input.protected)?;
-    let scratch = validate_goal_grant(input.scratch_home, "scratch directory", input.protected)?;
+    // The shared list protects the dotfile stores; Windows keeps credentials, token
+    // caches and browser profiles elsewhere (`windows_protected_paths`). The caller's
+    // own entries (project root, state dir) stay first.
+    let mut protected: Vec<PathBuf> = input.protected.to_vec();
+    let mut have: std::collections::HashSet<String> = protected
+        .iter()
+        .map(|p| fold_path(&p.to_string_lossy()))
+        .collect();
+    for p in windows_protected_paths(env, None) {
+        if have.insert(fold_path(&p.to_string_lossy())) {
+            protected.push(p);
+        }
+    }
+    let protected = protected.as_slice();
+
+    let staging = validate_goal_grant(input.staging, "staging directory", protected)?;
+    let scratch = validate_goal_grant(input.scratch_home, "scratch directory", protected)?;
     if fold_path(&staging.to_string_lossy()) == fold_path(&scratch.to_string_lossy()) {
         return Err(format!(
             "the staging directory and the scratch directory are the same path ({})",
@@ -887,7 +1238,31 @@ pub fn plan_verify_container(
             });
         }
     }
-    let read_only = plan_toolchain_grants(env, &extras, &[], input.protected, exists);
+    let read_only = plan_toolchain_grants(env, &extras, &[], protected, exists);
+
+    let mut volume_roots: Vec<ToolchainGrant> = Vec::new();
+    let mut add_root = |path: &Path, reason: &str| {
+        if let Some(root) = volume_root_of(&path.to_string_lossy()) {
+            if !volume_roots.iter().any(|g| g.path == root) {
+                volume_roots.push(ToolchainGrant {
+                    path: root,
+                    reason: reason.to_string(),
+                });
+            }
+        }
+    };
+    let system_root = env("SystemRoot")
+        .or_else(|| env("windir"))
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    add_root(
+        Path::new(&system_root),
+        "the system drive (Windows PowerShell's own modules)",
+    );
+    add_root(&staging, "the drive of the staging directory");
+    add_root(&scratch, "the drive of the scratch directory");
+    for g in &read_only.grants {
+        add_root(&g.path, "the drive of a toolchain directory");
+    }
 
     Ok(VerifyContainerPlan {
         read_write: vec![
@@ -901,6 +1276,7 @@ pub fn plan_verify_container(
             },
         ],
         read_only,
+        volume_roots,
         allow_network: input.allow_network,
         job: JobLimits::for_role(RoleClass::Worker),
     })
@@ -1131,6 +1507,8 @@ pub mod file_access {
     pub const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
     /// READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_EXECUTE
     pub const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
+    pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
 }
 
 /// What an inheritable ACE for a container allows.
@@ -1148,6 +1526,14 @@ pub enum PathAccess {
     /// `FILE_DELETE_CHILD` on its directory). The container can still never rewrite
     /// the ACL that confines it or take ownership.
     ReadWriteDeleteExecute,
+    /// Read the attributes of ONE object and nothing below it, for a drive root.
+    /// Mask `0x0010_0080`: `FILE_READ_ATTRIBUTES | SYNCHRONIZE`. No directory
+    /// listing, no file data, no extended attributes, no ACL read, and the ACE is
+    /// not inheritable, so it covers only the root itself. That is what a
+    /// `GetFileAttributes("C:\")` needs, and what Windows PowerShell does to decide
+    /// whether a drive exists. Applied with a non-propagating ACL write (a recursive
+    /// one would walk the whole volume).
+    VolumeRootAttributes,
 }
 
 impl PathAccess {
@@ -1163,6 +1549,7 @@ impl PathAccess {
                     | DELETE
                     | FILE_DELETE_CHILD
             }
+            PathAccess::VolumeRootAttributes => FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         }
     }
 
@@ -1171,6 +1558,7 @@ impl PathAccess {
         match self {
             PathAccess::ReadExecute => "read-only path",
             PathAccess::ReadWriteDeleteExecute => "read-write path",
+            PathAccess::VolumeRootAttributes => "drive root (attributes only)",
         }
     }
 }
@@ -1561,6 +1949,360 @@ mod tests {
             })
             .count();
         assert_eq!(n, 1);
+    }
+
+    // ── Windows credential and browser paths ───────────────────────────────
+
+    /// A machine whose roaming profile is redirected off the profile drive: a list
+    /// that derived every path from the home directory would miss `APPDATA`.
+    fn win_env() -> impl Fn(&str) -> Option<String> {
+        env_of(&[
+            ("USERPROFILE", r"C:\Users\dev"),
+            ("APPDATA", r"D:\Roaming\dev"),
+            ("LOCALAPPDATA", r"C:\Users\dev\AppData\Local"),
+            ("ProgramData", r"C:\ProgramData"),
+            ("SystemRoot", r"C:\Windows"),
+        ])
+    }
+
+    /// The path a [`WINDOWS_PROTECTED`] entry resolves to under [`win_env`].
+    fn win_entry_path(base: WindowsBase, rel: &str) -> String {
+        let root = match base {
+            WindowsBase::Roaming => r"D:\Roaming\dev",
+            WindowsBase::Local => r"C:\Users\dev\AppData\Local",
+            WindowsBase::ProgramData => r"C:\ProgramData",
+            WindowsBase::SystemRoot => r"C:\Windows",
+        };
+        format!(r"{root}\{rel}")
+    }
+
+    fn parent_of(path: &str) -> String {
+        path.rsplit_once('\\')
+            .expect("an absolute path")
+            .0
+            .to_string()
+    }
+
+    #[test]
+    fn every_windows_protected_entry_is_listed_and_no_grant_can_reach_it() {
+        let protected = windows_protected_paths(&win_env(), None);
+        for (base, rel, why) in WINDOWS_PROTECTED {
+            let path = win_entry_path(*base, rel);
+            assert!(
+                protected
+                    .iter()
+                    .any(|p| fold_path(&p.to_string_lossy()) == fold_path(&path)),
+                "{why}: {path} is not in the protected list"
+            );
+            // Equal, a child, and the parent (an inheritable ACE there exposes it).
+            for bad in [
+                path.clone(),
+                format!(r"{path}\child\file"),
+                parent_of(&path),
+            ] {
+                assert!(
+                    matches!(
+                        validate_grant_path(&bad, &protected),
+                        Err(GrantPathIssue::Protected(_))
+                    ),
+                    "{why}: a grant of {bad} must be refused"
+                );
+            }
+            // A neighbour that merely shares a name prefix is not affected.
+            assert_eq!(
+                validate_grant_path(&format!("{path}-neighbour"), &protected),
+                Ok(()),
+                "{why}: {path}-neighbour must stay grantable"
+            );
+        }
+    }
+
+    #[test]
+    fn the_verification_plan_refuses_every_windows_protected_path_without_help_from_the_caller() {
+        // The caller passes an EMPTY protected list: the planner itself must add the
+        // Windows stores, because the shared home list does not name them.
+        let env = win_env();
+        let scratch = PathBuf::from(r"C:\Temp\ta-verify-1\home");
+        let ok_staging = PathBuf::from(r"C:\work\proj\.ta\staging\g1");
+        for (base, rel, why) in WINDOWS_PROTECTED {
+            let path = win_entry_path(*base, rel);
+            // As a read-write grant: the entry and its parent.
+            for bad in [path.clone(), parent_of(&path)] {
+                let bad = PathBuf::from(bad);
+                let err =
+                    plan_verify_container(&plan_input(&bad, &scratch, &[], &[]), &env, &|_| true)
+                        .unwrap_err();
+                assert!(
+                    err.contains("must stay out of the sandbox's reach"),
+                    "{why}: {err}"
+                );
+            }
+            // As a toolchain directory: the entry, and something inside it.
+            for bad in [path.clone(), format!(r"{path}\sub")] {
+                let homes = vec![("RUSTUP_HOME".to_string(), PathBuf::from(&bad))];
+                let plan = plan_verify_container(
+                    &plan_input(&ok_staging, &scratch, &[], &homes),
+                    &env,
+                    &|_| true,
+                )
+                .unwrap();
+                assert!(
+                    !plan
+                        .read_only
+                        .grants
+                        .iter()
+                        .any(|g| g.path == Path::new(&bad)),
+                    "{why}: {bad} was granted read access"
+                );
+                assert!(
+                    plan.read_only
+                        .skipped
+                        .iter()
+                        .any(|(p, _)| p == Path::new(&bad)),
+                    "{why}: {bad} must be reported as skipped; got {:?}",
+                    plan.read_only.skipped
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_owner_allow_read_naming_a_windows_store_is_skipped_not_granted() {
+        let env = win_env();
+        let protected = windows_protected_paths(&env, None);
+        let owner: Vec<String> = protected
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let plan = plan_toolchain_grants(&env, &[], &owner, &protected, &|_| true);
+        for p in &protected {
+            assert!(
+                !plan.grants.iter().any(|g| g.path == *p),
+                "{} was granted from allow_read",
+                p.display()
+            );
+            assert!(
+                plan.skipped.iter().any(|(s, _)| s == p),
+                "{} was neither granted nor reported",
+                p.display()
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_toolchain_directories_are_still_granted_next_to_the_protected_list() {
+        // Over-blocking guard: protecting the stores must not take away the
+        // directories a build needs.
+        let env = win_env();
+        let protected = windows_protected_paths(&env, None);
+        let plan = plan_toolchain_grants(&env, &[], &[], &protected, &|_| true);
+        let granted: Vec<String> = plan
+            .grants
+            .iter()
+            .map(|g| g.path.to_string_lossy().into_owned())
+            .collect();
+        for want in [
+            r"C:\Users\dev\.cargo\bin",
+            r"C:\Users\dev\.rustup\toolchains",
+            r"D:\Roaming\dev\npm",
+            r"C:\Users\dev\AppData\Local\Programs\Python",
+        ] {
+            assert!(granted.iter().any(|g| g == want), "{want} in {granted:?}");
+        }
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    }
+
+    #[test]
+    fn the_list_follows_redirected_folders_and_falls_back_to_the_profile() {
+        let key = |v: &[PathBuf]| -> Vec<String> {
+            v.iter().map(|p| fold_path(&p.to_string_lossy())).collect()
+        };
+        let redirected = key(&windows_protected_paths(&win_env(), None));
+        assert!(redirected.contains(&r"d:\roaming\dev\gcloud".to_string()));
+        assert!(
+            !redirected.contains(&r"c:\users\dev\appdata\roaming\gcloud".to_string()),
+            "the default Roaming path must not be used when APPDATA says otherwise"
+        );
+
+        // APPDATA and LOCALAPPDATA unset: derived from USERPROFILE.
+        let derived = key(&windows_protected_paths(
+            &env_of(&[("USERPROFILE", r"C:\Users\dev")]),
+            None,
+        ));
+        assert!(derived.contains(&r"c:\users\dev\appdata\roaming\gcloud".to_string()));
+        assert!(
+            derived.contains(&r"c:\users\dev\appdata\local\google\chrome\user data".to_string())
+        );
+
+        // No environment at all: the caller's home directory, then SystemRoot's default.
+        let from_home = key(&windows_protected_paths(
+            &env_of(&[]),
+            Some(Path::new(r"E:\Home\dev")),
+        ));
+        assert!(from_home.contains(&r"e:\home\dev\appdata\roaming\gcloud".to_string()));
+        assert!(from_home.contains(&r"c:\windows\system32\config".to_string()));
+
+        // Nothing to go on: no relative path is ever invented.
+        let bare = windows_protected_paths(&env_of(&[]), None);
+        assert_eq!(
+            key(&bare),
+            vec![
+                r"c:\windows\system32\config".to_string(),
+                r"c:\windows\system32\microsoft\protect".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn environment_values_are_normalised_and_unusable_ones_are_ignored() {
+        let env = env_of(&[
+            ("USERPROFILE", r"\\?\C:\Users\dev\"),
+            ("APPDATA", r"C:/Users/dev/AppData/Roaming"),
+            ("LOCALAPPDATA", r"relative\AppData\Local"),
+            // A drive root would make every grant "protected": it must be ignored.
+            ("GNUPGHOME", r"C:\"),
+            ("DOCKER_CONFIG", r"d:\Docker\Cfg\"),
+            ("KUBECONFIG", r"D:\k\a;;relative\b;D:\k\b;D:\k\A"),
+            ("CARGO_HOME", r"D:\cargo"),
+        ]);
+        let got: Vec<String> = windows_protected_paths(&env, None)
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let has = |want: &str| got.iter().any(|g| g.eq_ignore_ascii_case(want));
+        // Verbatim prefix, forward slashes and a trailing slash are all normalised.
+        assert!(has(r"C:\Users\dev\AppData\Roaming\gcloud"), "{got:?}");
+        assert!(has(r"D:\Docker\Cfg"), "{got:?}");
+        assert!(has(r"D:\cargo\credentials.toml") && has(r"D:\cargo\credentials"));
+        assert!(has(r"D:\k\a") && has(r"D:\k\b"), "{got:?}");
+        // `D:\k\a` and `D:\k\A` are the same file: listed once.
+        assert_eq!(
+            got.iter()
+                .filter(|g| g.eq_ignore_ascii_case(r"D:\k\a"))
+                .count(),
+            1,
+            "{got:?}"
+        );
+        // A relative LOCALAPPDATA is not a path: it falls back to the profile.
+        assert!(
+            has(r"C:\Users\dev\AppData\Local\Microsoft\Vault"),
+            "{got:?}"
+        );
+        assert!(!got.iter().any(|g| g.starts_with("relative")), "{got:?}");
+        // A bare drive root is never a protected path.
+        assert!(
+            !got.iter().any(|g| g.trim_end_matches('\\').len() <= 2),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_moved_credential_store_is_protected_where_it_moved_to() {
+        let env = env_of(&[
+            ("USERPROFILE", r"C:\Users\dev"),
+            ("GNUPGHOME", r"D:\keys\gpg"),
+            ("AWS_SHARED_CREDENTIALS_FILE", r"D:\keys\aws-credentials"),
+            ("TA_USER_STATE_DIR", r"D:\ta-state"),
+            ("CARGO_HOME", r"D:\cargo"),
+        ]);
+        let protected = windows_protected_paths(&env, None);
+        for moved in [
+            r"D:\keys\gpg",
+            r"D:\keys\aws-credentials",
+            r"D:\ta-state",
+            r"D:\cargo\credentials.toml",
+        ] {
+            assert!(
+                matches!(
+                    validate_grant_path(moved, &protected),
+                    Err(GrantPathIssue::Protected(_))
+                ),
+                "{moved} must be protected where the owner moved it"
+            );
+        }
+        // The CARGO_HOME root and its toolchain subdirectories stay grantable.
+        for ok in [r"D:\cargo\bin", r"D:\cargo\registry", r"D:\cargo\git"] {
+            assert_eq!(validate_grant_path(ok, &protected), Ok(()), "{ok}");
+        }
+    }
+
+    #[test]
+    fn drive_roots_are_recognised_in_every_spelling_and_nothing_else_is() {
+        for root in [r"C:\", "C:", "c:/", r"\\?\C:\", r"C:\\"] {
+            assert!(is_volume_root(root), "{root}");
+            assert_eq!(volume_root_of(root), Some(PathBuf::from(r"C:\")), "{root}");
+        }
+        for not_root in [
+            r"C:\x",
+            r"C:x",
+            r"\\srv\share",
+            r"\\?\UNC\srv\share",
+            r"relative",
+            "",
+        ] {
+            assert!(!is_volume_root(not_root), "{not_root}");
+        }
+        // The root of a deeper path is its drive; a UNC or relative path has none.
+        assert_eq!(
+            volume_root_of(r"\\?\d:\work\proj"),
+            Some(PathBuf::from(r"D:\"))
+        );
+        assert_eq!(volume_root_of(r"\\srv\share\x"), None);
+        assert_eq!(volume_root_of(r"C:x"), None);
+        assert_eq!(volume_root_of(r"relative\dir"), None);
+    }
+
+    #[test]
+    fn the_plan_names_each_drive_root_once_for_the_drives_it_actually_uses() {
+        let staging = PathBuf::from(r"C:\work\proj\.ta\staging\g1");
+        let scratch = PathBuf::from(r"D:\Temp\ta-verify-1\home");
+        let homes = vec![
+            (
+                "CARGO_HOME".to_string(),
+                PathBuf::from(r"C:\Users\me\.cargo"),
+            ),
+            ("RUSTUP_HOME".to_string(), PathBuf::from(r"E:\rust\rustup")),
+        ];
+        let env = env_of(&[
+            ("USERPROFILE", r"C:\Users\me"),
+            ("SystemRoot", r"C:\Windows"),
+        ]);
+        let plan =
+            plan_verify_container(&plan_input(&staging, &scratch, &[], &homes), &env, &|_| {
+                true
+            })
+            .unwrap();
+        let roots: Vec<String> = plan
+            .volume_roots
+            .iter()
+            .map(|g| g.path.display().to_string())
+            .collect();
+        assert_eq!(roots, vec![r"C:\", r"D:\", r"E:\"]);
+
+        // The system drive comes from the environment, not from a constant.
+        let env = env_of(&[("SystemRoot", r"Z:\Windows")]);
+        let plan =
+            plan_verify_container(&plan_input(&staging, &scratch, &[], &[]), &env, &|_| false)
+                .unwrap();
+        assert_eq!(plan.volume_roots[0].path, PathBuf::from(r"Z:\"));
+
+        // A toolchain directory that is refused opens no drive.
+        let unc = vec![(
+            "RUSTUP_HOME".to_string(),
+            PathBuf::from(r"\\srv\share\rustup"),
+        )];
+        let plan = plan_verify_container(
+            &plan_input(&staging, &scratch, &[], &unc),
+            &env_of(&[("SystemRoot", r"C:\Windows")]),
+            &|_| true,
+        )
+        .unwrap();
+        let roots: Vec<String> = plan
+            .volume_roots
+            .iter()
+            .map(|g| g.path.display().to_string())
+            .collect();
+        assert_eq!(roots, vec![r"C:\", r"D:\"]);
     }
 
     fn rec(goal: &str, path: &str, pid: u32) -> GrantRecord {
@@ -2092,6 +2834,29 @@ mod tests {
             assert_eq!(m & bit, 0, "a read-only grant carries {name}");
         }
         assert_ne!(m, PathAccess::ReadWriteDeleteExecute.mask());
+    }
+
+    #[test]
+    fn drive_root_access_reads_attributes_and_nothing_else() {
+        use file_access::*;
+        let m = PathAccess::VolumeRootAttributes.mask();
+        assert_eq!(m, 0x0010_0080);
+        for (name, bit) in [
+            ("FILE_LIST_DIRECTORY / FILE_READ_DATA", 0x0001),
+            ("FILE_READ_EA", 0x0008),
+            ("FILE_TRAVERSE / FILE_EXECUTE", 0x0020),
+            ("READ_CONTROL", 0x0002_0000),
+            ("FILE_WRITE_DATA", FILE_WRITE_DATA),
+            ("FILE_APPEND_DATA", FILE_APPEND_DATA),
+            ("FILE_WRITE_EA", FILE_WRITE_EA),
+            ("FILE_WRITE_ATTRIBUTES", FILE_WRITE_ATTRIBUTES),
+            ("FILE_DELETE_CHILD", FILE_DELETE_CHILD),
+            ("DELETE", DELETE),
+            ("WRITE_DAC", WRITE_DAC),
+            ("WRITE_OWNER", WRITE_OWNER),
+        ] {
+            assert_eq!(m & bit, 0, "a drive-root grant carries {name}");
+        }
     }
 
     // ── Environment of the agent's process ──────────────────────────────────

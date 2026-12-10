@@ -1011,7 +1011,22 @@ pub use ta_policy::read_policy::{
 };
 
 /// Paths denied for read and write regardless of any allowance.
+///
+/// On Windows the list also carries the Windows-only credential, token and browser
+/// locations ([`crate::windows_policy::windows_protected_paths`]); the shared home
+/// list holds dotfiles and macOS/Linux paths only. macOS and Linux get exactly the
+/// list they had before.
 pub fn protected_paths(ctx: &LaunchContext) -> Vec<PathBuf> {
+    protected_paths_for(ctx, cfg!(windows), &|k| std::env::var(k).ok())
+}
+
+/// [`protected_paths`] with the platform and the environment as inputs, so the
+/// Windows list can be checked on any host.
+fn protected_paths_for(
+    ctx: &LaunchContext,
+    windows: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
     let mut out = vec![ctx.project_root.join(".ta"), ctx.project_root.join(".git")];
     if let Some(state) = &ctx.state_dir {
         out.push(state.clone());
@@ -1020,6 +1035,12 @@ pub fn protected_paths(ctx: &LaunchContext) -> Vec<PathBuf> {
         for rel in HOME_PROTECTED {
             out.push(home.join(rel));
         }
+    }
+    if windows {
+        out.extend(crate::windows_policy::windows_protected_paths(
+            env,
+            ctx.user_home.as_deref(),
+        ));
     }
     out
 }
@@ -1679,6 +1700,47 @@ mod tests {
         assert!(
             p.allow_read.is_empty(),
             "an allowance reaching the credential must be dropped"
+        );
+    }
+
+    #[test]
+    fn windows_credential_paths_join_the_protected_list_on_windows_only() {
+        let c = ctx(RoleClass::Worker, false);
+        let home = c.user_home.clone().expect("test context has a home");
+        // APPDATA is redirected off the profile drive: the list must follow it.
+        let env = |k: &str| match k {
+            "USERPROFILE" => Some(r"C:\Users\dev".to_string()),
+            "APPDATA" => Some(r"D:\Redirected\Roaming".to_string()),
+            "LOCALAPPDATA" => Some(r"C:\Users\dev\AppData\Local".to_string()),
+            _ => None,
+        };
+
+        // macOS and Linux: exactly the list they always had.
+        let mut expected = vec![
+            c.project_root.join(".ta"),
+            c.project_root.join(".git"),
+            c.state_dir.clone().expect("test context has a state dir"),
+        ];
+        expected.extend(HOME_PROTECTED.iter().map(|rel| home.join(rel)));
+        assert_eq!(protected_paths_for(&c, false, &env), expected);
+
+        // Windows: the same entries first, then the Windows-only stores.
+        let win = protected_paths_for(&c, true, &env);
+        assert_eq!(win[..expected.len()], expected[..]);
+        for must in [
+            r"D:\Redirected\Roaming\gcloud",
+            r"D:\Redirected\Roaming\Microsoft\Credentials",
+            r"C:\Users\dev\AppData\Local\Microsoft\Vault",
+            r"C:\Users\dev\AppData\Local\Google\Chrome\User Data",
+        ] {
+            assert!(
+                win.contains(&PathBuf::from(must)),
+                "{must} must be protected on Windows; got {win:?}"
+            );
+        }
+        assert!(
+            !win.contains(&PathBuf::from(r"C:\Users\dev\AppData\Roaming\gcloud")),
+            "the default Roaming path must not be used when APPDATA says otherwise"
         );
     }
 

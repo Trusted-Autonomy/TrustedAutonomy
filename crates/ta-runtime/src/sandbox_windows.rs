@@ -537,6 +537,12 @@ pub(crate) mod appcontainer_win32 {
     pub const FILE_SHARE_READ: u32 = 1;
     pub const FILE_SHARE_WRITE: u32 = 2;
     pub const OPEN_EXISTING: u32 = 3;
+    pub const WRITE_DAC: u32 = 0x0004_0000;
+    pub const FILE_SHARE_DELETE: u32 = 4;
+    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    pub const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    /// `grfInheritance` of an ACE that applies to the object itself only.
+    pub const NO_INHERITANCE: u32 = 0;
     // HRESULT S_OK
     pub const S_OK: i32 = 0;
     pub const REVOKE_ACCESS: u32 = 4;
@@ -678,6 +684,27 @@ pub(crate) mod appcontainer_win32 {
             p_dacl: *mut c_void,
             p_sacl: *mut c_void,
         ) -> u32;
+
+        /// Legacy ACL write: sets the object's own DACL and does NOT propagate it to
+        /// children (unlike `SetNamedSecurityInfoW`, which re-applies inheritable
+        /// entries down the whole tree). Used for a drive root.
+        pub fn SetFileSecurityW(
+            lp_file_name: *const u16,
+            security_information: u32,
+            p_security_descriptor: *mut c_void,
+        ) -> i32;
+
+        pub fn InitializeSecurityDescriptor(
+            p_security_descriptor: *mut c_void,
+            revision: u32,
+        ) -> i32;
+
+        pub fn SetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            b_dacl_present: i32,
+            p_dacl: *mut c_void,
+            b_dacl_defaulted: i32,
+        ) -> i32;
 
         pub fn SetEntriesInAclW(
             c_count_of_explicit_entries: u32,
@@ -1035,7 +1062,8 @@ impl WindowsAppContainerGuard {
         self.grant_paths(goal_id, &grants, PathAccess::ReadExecute, Some(ledger))
     }
 
-    /// Apply an inheritable ACE of `access` for this container on each path and
+    /// Apply an ACE of `access` for this container on each path (inheritable, except
+    /// for [`PathAccess::VolumeRootAttributes`], which applies to the root only) and
     /// return how many were applied, plus one message per grant that failed.
     ///
     /// With a `ledger`, each grant is recorded BEFORE its ACE is applied (a crash
@@ -1178,8 +1206,26 @@ impl Drop for WindowsAppContainerGuard {
 #[cfg(target_os = "windows")]
 unsafe impl Send for WindowsAppContainerGuard {}
 
-/// Add (`SET_ACCESS`) or remove (`REVOKE_ACCESS`) an inheritable ACE for
-/// `container_sid` on `path`.
+/// Serialises changes to a drive root's DACL inside this process. Changing a DACL is
+/// read, merge, write, so two runs changing the SAME root at once would lose one of
+/// the two entries. Another process changing the same root at the same moment is not
+/// covered; the worst case is a missing entry (the command runs as it did before the
+/// grant existed) or a stale entry for a deleted container SID, which the ledger lets
+/// `ta doctor --fix` clear.
+#[cfg(target_os = "windows")]
+static VOLUME_ROOT_ACL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Add (`SET_ACCESS`) or remove (`REVOKE_ACCESS`) an ACE for `container_sid` on
+/// `path`.
+///
+/// An ordinary directory gets an INHERITABLE ACE, written with
+/// `SetNamedSecurityInfoW`, which also pushes the entry down to every existing child.
+/// A drive root (`C:\`) gets a NON-inheritable ACE written with `SetFileSecurityW`,
+/// which touches only the root's own DACL: a propagating write on a root would walk
+/// the whole volume, and an inheritable one would expose all of it. The root case is
+/// decided from the path alone, so a revoke (also after a crash, from the ledger)
+/// takes the same route as the grant did. Changes to a root hold
+/// `VOLUME_ROOT_ACL_LOCK`.
 #[cfg(target_os = "windows")]
 fn change_path_access(
     path: &std::path::Path,
@@ -1191,6 +1237,12 @@ fn change_path_access(
     use appcontainer_win32::*;
     use std::ptr::null_mut;
 
+    let root = crate::windows_policy::is_volume_root(&path.to_string_lossy());
+    let _root_lock = root.then(|| {
+        VOLUME_ROOT_ACL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    });
     let mut path_wide = path_to_wide(path);
 
     // Get the current DACL.
@@ -1225,7 +1277,11 @@ fn change_path_access(
     let explicit_access = ExplicitAccessW {
         grf_access_permissions: permissions,
         grf_access_mode: mode,
-        grf_inheritance: CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+        grf_inheritance: if root {
+            NO_INHERITANCE
+        } else {
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+        },
         trustee,
     };
 
@@ -1242,25 +1298,79 @@ fn change_path_access(
         ));
     }
 
-    let rc = unsafe {
-        SetNamedSecurityInfoW(
-            path_wide.as_mut_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            new_dacl,
-            null_mut(),
+    let (api, rc) = if root {
+        (
+            "SetFileSecurityW",
+            set_dacl_without_propagation(&path_wide, new_dacl),
         )
+    } else {
+        ("SetNamedSecurityInfoW", unsafe {
+            SetNamedSecurityInfoW(
+                path_wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                new_dacl,
+                null_mut(),
+            )
+        })
     };
     unsafe { LocalFree(new_dacl) };
 
     if rc != ERROR_SUCCESS {
         return Err(format!(
-            "SetNamedSecurityInfoW on {what} {} failed (Win32 error {rc})",
+            "{api} on {what} {} failed (Win32 error {rc})",
             path.display()
         ));
     }
+    Ok(())
+}
+
+/// Replace the DACL of `path_wide` (NUL-terminated) with `dacl`, for that object only.
+/// Returns the Win32 error code, `ERROR_SUCCESS` on success.
+#[cfg(target_os = "windows")]
+fn set_dacl_without_propagation(path_wide: &[u16], dacl: *mut std::ffi::c_void) -> u32 {
+    use appcontainer_win32::*;
+    // An absolute SECURITY_DESCRIPTOR is 40 bytes on 64-bit Windows (20 on 32-bit);
+    // 64 bytes at 8-byte alignment holds either.
+    let mut descriptor = [0u64; 8];
+    let sd = descriptor.as_mut_ptr() as *mut std::ffi::c_void;
+    if unsafe { InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+        return unsafe { win32::GetLastError() };
+    }
+    if unsafe { SetSecurityDescriptorDacl(sd, 1, dacl, 0) } == 0 {
+        return unsafe { win32::GetLastError() };
+    }
+    if unsafe { SetFileSecurityW(path_wide.as_ptr(), DACL_SECURITY_INFORMATION, sd) } == 0 {
+        return unsafe { win32::GetLastError() };
+    }
+    ERROR_SUCCESS
+}
+
+/// Whether this account may rewrite the DACL of `path` (opens it for `WRITE_DAC`),
+/// `Err` with the Win32 error code when not. A drive root usually allows it only to
+/// administrators; checking first lets the caller skip cleanly instead of recording a
+/// grant it cannot make.
+#[cfg(target_os = "windows")]
+fn can_change_dacl(path: &std::path::Path) -> Result<(), u32> {
+    use appcontainer_win32::*;
+    let wide = path_to_wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(unsafe { win32::GetLastError() });
+    }
+    unsafe { win32::CloseHandle(handle) };
     Ok(())
 }
 
@@ -1991,6 +2101,41 @@ impl VerifyContainer {
                 .into_iter()
                 .map(|e| format!("toolchain read grant failed: {e}")),
         );
+
+        // Drive roots, attributes only and best effort. Windows PowerShell mounts a
+        // drive only when it can stat the drive's root; an AppContainer cannot, so
+        // (on the evidence so far) it ends up with no drives and cannot resolve its own
+        // module directory ("The term 'Get-Date' is not recognized"). Changing a
+        // root's permissions needs administrator rights, so a standard account skips
+        // this and says so; nothing else depends on it.
+        const ROOT_HINT: &str = "Windows PowerShell inside the sandbox may then fail to find its \
+             own commands (Get-Date, Write-Output: \"The term ... is not recognized\"). Start \
+             PowerShell scripts with `Import-Module Microsoft.PowerShell.Utility`, or run `ta` \
+             from an elevated (administrator) session so it can grant that access. Commands \
+             that do not run Windows PowerShell are not affected";
+        for g in &plan.volume_roots {
+            match can_change_dacl(&g.path) {
+                Ok(()) => {
+                    let one = [(g.path.as_path(), g.reason.as_str())];
+                    let (_, errors) = guard.grant_paths(
+                        goal_id,
+                        &one,
+                        PathAccess::VolumeRootAttributes,
+                        ledger.as_ref(),
+                    );
+                    notes.extend(
+                        errors.into_iter().map(|e| {
+                            format!("drive root attribute grant failed: {e}. {ROOT_HINT}")
+                        }),
+                    );
+                }
+                Err(code) => notes.push(format!(
+                    "drive {} was not opened to the sandbox for attribute reads: this account \
+                     may not change its permissions (Win32 error {code}). {ROOT_HINT}",
+                    g.path.display()
+                )),
+            }
+        }
         for n in &notes {
             tracing::warn!(container = %name, "{n}");
         }
