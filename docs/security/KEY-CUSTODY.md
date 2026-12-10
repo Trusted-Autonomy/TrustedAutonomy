@@ -184,7 +184,7 @@ Recovery:
 
 ### 7.4 Secrets inside the project tree (legacy layout)
 
-`ta doctor --fix --only secrets` moves in-tree keys, daemon tokens and token files to the state directory, verifying each copy before removing the original, and refuses to overwrite a differing value (`apps/ta-cli/src/commands/doctor_fix.rs:113-125`, `state_secrets.rs`). It never generates or rotates a key. `*.cred` files are reported only.
+TA no longer reads secrets from the old in-project layout under any posture. An old `.ta/credentials.key`, an in-tree audit key, or a plaintext entry in `daemon-tokens.json` is refused with an error that names `ta doctor --fix`. `ta doctor --fix --only secrets` moves in-tree keys, daemon tokens and token files to the state directory, verifying each copy before removing the original, and refuses to overwrite a differing value (`apps/ta-cli/src/commands/doctor_fix.rs:113-125`, `state_secrets.rs`). It never generates or rotates a key. `ta token migrate --kind daemon` hashes plaintext daemon tokens in place. `*.cred` files are reported only. (`CredentialBroker::open(dir)` still reads an in-project `broker_root.key`; only tests call it.)
 
 ---
 

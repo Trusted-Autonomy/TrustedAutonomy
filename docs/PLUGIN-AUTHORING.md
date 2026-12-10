@@ -697,7 +697,7 @@ Details that matter:
 - **Exit codes.** When `state` is `exited`, `exit_code` is required: TA does not guess a code for an agent that may have failed. Report `128 + signal` for an agent killed by a signal. Codes are taken modulo 256 on Unix.
 - **`unknown`.** Report it only briefly. If a plugin reports `unknown` for longer than `call_idle_secs`, TA stops waiting and returns an error.
 - **`env`.** TA removes `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT` and every `DYLD_*` variable from `spawn.env` and from the environment the plugin itself starts with. Do not re-add them for the agent.
-- **`options`.** Reserved. TA currently sends `{}`.
+- **`options`.** The agent's `runtime.options` map, sent as written (`{}` when the user set none). You own what each option means. TA never prints option values in its own logs.
 - **Exit on stdin EOF.** TA ends a session by sending `shutdown` and then closing the plugin's stdin. A plugin must exit when its stdin reaches end-of-file, even without a `shutdown`. The plugin runs in its own process group (Unix), so a Ctrl-C in the terminal does not reach it directly.
 
 ### Deadlines: progress, not wall-clock time
@@ -721,13 +721,15 @@ Each one restarts the idle timer. Blank stdout lines do not.
 
 Users set these keys under `runtime.plugin_timeouts` in the agent YAML (see [USAGE.md](USAGE.md), "Runtime Adapter"). Every value is a whole number of seconds, at least 1.
 
-When a limit is reached, TA:
+One plugin process serves every goal that uses it, so a timeout is handled in steps:
 
-1. kills the plugin and everything it started (the whole process group on Unix, `taskkill /T /F` on Windows) and reaps it,
-2. releases the session so nothing else blocks on it,
-3. returns an error naming the plugin, the method, the limit that fired, the config key to change, the last heartbeat message and the last lines of the plugin's stderr.
+1. A call that times out fails alone. TA leaves the plugin running and drops that call's late answer. The error names the plugin, the method, the limit that fired and the config key to change, and says TA gave up on this call only.
+2. If the plugin also leaves the *next* call unanswered, TA decides it is stuck, kills it and everything it started (the whole process group on Unix, `taskkill /T /F` on Windows) and reaps it. The error says an earlier call went unanswered.
+3. A timeout during `handshake` or `shutdown`, or output on stdout that is not protocol, kills the plugin at once.
+4. After a kill, or if the plugin exits, the next `spawn` starts a new process and sends it a fresh `handshake`. A plugin must tolerate being started again.
+5. A call for an agent that the old process was running fails at once with "runtime plugin '<name>' was restarted after agent <id> was started ... start the goal again". It is not sent to the new process.
 
-The session is gone after that: later calls fail at once with "no longer running" and the original reason. One plugin session serves one goal, so a timeout ends that goal's runtime; the goal reports the error and can be started again.
+Because the protocol has no request ids and no cancel message, answer requests in order. A late answer to a call TA gave up on is dropped, so a plugin may answer late. TA does not stop the containers or VMs of a plugin it killed, because the plugin was their only supervisor. A plugin that is slow on `spawn` may finish the spawn after TA gave up and leave an agent nobody supervises.
 
 **Plugins that never send a heartbeat still work.** They only have to answer within the idle limit, or write to stderr while they are busy. Send heartbeats when a step is quiet for longer than the limit (an image pull that prints nothing, a VM boot). A heartbeat every 10 seconds or so is plenty; the handshake tells you the limits in force in `idle_limits_secs`.
 

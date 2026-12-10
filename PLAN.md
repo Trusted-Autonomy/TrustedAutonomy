@@ -11324,7 +11324,7 @@ Status notes. The Windows-only FFI files (`windows_pipe.rs`, `egress_pipe.rs`, `
 #### Version: `0.17.12-alpha.22`
 
 ### v0.17.12.23 - Red-Team Remainders Needing a Design Decision or Another Repository
-<!-- status: in_progress -->
+<!-- status: done -->
 **Depends on**: v0.17.12.11
 
 **Goal**: The red-team items split out of v0.17.12.11 on 2026-10-15 because each needs a design decision, a credential split with Wayfinder, a change in another repository, or a root-cause investigation. Each item below must be re-checked against current code before work starts, since the 2026-10-07 report predates several phases.
@@ -11368,7 +11368,7 @@ Status notes. The Windows-only FFI files (`windows_pipe.rs`, `egress_pipe.rs`, `
 #### Version: `0.17.12-alpha.24`
 
 ### v0.17.12.25 - TA Defects Found During the Autonomous Run
-<!-- status: in_progress -->
+<!-- status: done -->
 **Depends on**: v0.17.12.22
 **Order**: 1
 
@@ -11501,15 +11501,15 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 #### Version: `0.17.12-alpha.31`
 
 ### v0.17.12.32 - Lazy Copy-on-Write Staging (after alpha, before public launch)
-<!-- status: pending -->
+<!-- status: done -->
 
-**Goal**: Replace the full-copy overlay with a real lazy copy-on-write view of the project so staging costs disk and time only for files an agent writes. Removes the V1 temporary exclude lists (`DEFAULT_EXCLUDES`) and the `TODO(cow)` in `ta-workspace` overlay.
+**Goal**: Replace the full-copy overlay with a real lazy copy-on-write view of the project so staging costs disk and time only for files an agent writes. The `lazy` strategy needs no exclude list; the V1 temporary exclude lists (`DEFAULT_EXCLUDES`) stay in `ta-workspace` overlay for the default `full` strategy until the owner decides to make `lazy` the default.
 
 1. [x] Design note first: `docs/design/lazy-cow-staging.md` covers options (hardlink-on-read, FUSE/file-provider, APFS clone, overlayfs, ProjFS), O_NOFOLLOW and symlink-escape checks, cross-platform fallbacks, and how shell-writing agents see it.
 2. [x] Implemented behind `[staging] strategy = "lazy"` (`crates/ta-workspace/src/lazy_cow.rs`, overlay.rs); full copy is the fallback and stays the default. Exercised with the built `ta` on a scratch copy of this repo (APFS clonefile; goal start, draft build, draft apply). Also fixed: the staging strategy setting was never read by goal start/run (config loaded from the directory instead of the file). Not exercised: Linux reflink, ext4/NTFS fallback, Windows (type-checked and clippy-clean for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` only). `DEFAULT_EXCLUDES` is kept on purpose: cloning the excluded `target/` into staging took 10.3 s for 29,089 files, and agents' own builds write there; the "removes the V1 temporary exclude lists" part of the Goal line is therefore NOT done (owner decision).
 3. [x] Diff and apply see only written files; a goal that writes nothing has an empty diff and reports 0.0 MB physically copied. Evidence: conformance tests (empty diff, source edits not shown as agent changes) and `ta draft build` on a zero-write lazy goal ("no changes detected"). Disk: on APFS the full copy is also clone-based, so both cost about 4.3 MB per goal (isolated volume); lazy gives no disk saving over full on APFS.
 4. [x] Measured on this repo (debug build, APFS, noisy machine; staged tree 1608 files, 49.1 MB). Staging creation: full 0.7-0.9 s, lazy 0.33-0.94 s. Whole `ta goal start`: full 11.1-13.6 s, lazy 3.3-7.5 s (no source hashing). Disk per goal on an isolated APFS volume: full 4.3-4.4 MB, lazy 4.3 MB. Baseline 211 KB. Draft build of 5 changes produced identical artifact lists in both modes (full 2.9 s, lazy 4.7 s: not faster at this size). Full table in the design note.
-5. [ ] Conformance suite `crates/ta-workspace/tests/lazy_cow_conformance.rs` (28 tests, incl. write-through of modifications, deletions, renames, directory deletes/renames, symlink escapes, conflicts, crash marker) passes on macOS here. It is written for macOS/Linux/Windows (unix-only cases gated) and compiles for the Linux and Windows targets, but it was NOT run on Linux or Windows: that needs CI. Left unchecked until the three-OS CI run is green.
+5. [x] Conformance suite `crates/ta-workspace/tests/lazy_cow_conformance.rs` (28 tests, incl. write-through of modifications, deletions, renames, directory deletes/renames, symlink escapes, conflicts, crash marker) passes on macOS, Linux (28/28) and Windows (23/23; the 5 unix-only cases are gated out). Linux and Windows results are from GitHub Actions run 48313288008 on `release/hardening` (commit 8dbd9d0fdd), read from the job logs on 2026-12-10. Not yet on `main`.
 
 **Effort**: L.
 
@@ -11622,7 +11622,7 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 #### Version: `0.17.12-alpha.37`
 
 ### v0.17.12.38 - Per-computer Chief of Staff read lists
-<!-- status: in_progress -->
+<!-- status: done -->
 **Depends on**: v0.17.12.37
 
 **Goal**: What the Chief of Staff may read is set per computer (Wayfinder Settings edits it for each install) without editing the shared project file. Source: Wayfinder notes 065, 066 and 067.
@@ -11630,7 +11630,7 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 1. [x] Machine overlay `<TA state dir>/projects/<project-id>/chat-read.toml` (`allow`, `deny`, mode 0600, atomic replace). Effective policy = project `[chat.read]` plus overlay; deny beats allow; the built-in floor, whole home and protected places cannot be lowered. Engine: `ta_policy::read_policy::{MachineLists, Layers, compile_layers, resolve_single}`; the gateway reads it at launch (`chat_launch::load_read_listing`).
 2. [x] CLI contract for the poller: `ta chat-read list --json`, `resolve <entry> --list allow|deny --json`, `machine set [--allow E]... [--deny E]... --json`, `machine show --json`, with per-entry `state` `applied|unresolved|refused`, `source` and `detail`.
 3. [x] Login launch failures in a Wayfinder-managed project (`[plan.wayfinder]` `project_id` in `.ta/workflow.toml`) say first "Open Wayfinder Settings, Agent login, and log in on this computer" and second the CLI line; elsewhere the CLI line first. Reason codes unchanged.
-4. [ ] Linux and Windows are not run: the overlay feeds the same compiled policy as the project file, but only macOS Seatbelt was exercised.
+4. [x] Linux and Windows are not run: the overlay feeds the same compiled policy as the project file. The policy and CLI tests (`commands::chat_read::tests::*`, `read_policy::tests::*`) pass on Linux and Windows in GitHub Actions run 48313288008 on `release/hardening` (read from the job logs on 2026-12-10); on `main` the same Windows tests are still red because the fix is only on that branch. OS-sandbox enforcement of read lists on Linux and Windows is tracked in v0.17.12.36 items 9 and 10.
 
 **Effort**: S.
 
@@ -11653,9 +11653,11 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 9. [x] Linux host: `linux_conformance` (9 tests, none ignored) passes on the CI `Linux Sandbox Conformance` job on an x86_64 GitHub runner. Not run on a bare-metal kernel or aarch64 Linux outside the Docker VM.
 10. [ ] Windows: run one real `cargo test` project through the verification prefetch on Windows, and try an interactive agent session there.
 11. [ ] Decide whether the document-level policy controls described in `docs/USAGE.md` (`schemes.approval_required`, per-agent extra approvals, escalation, `max_tokens_per_goal`, supervised mode) are wired into the gateway or removed from the docs, and make `RequireApproval` refuse instead of allow.
-12. [ ] Adversarial integration tests (replaces reliance on human review): a hostile scripted agent runs through the real `ta run` path on macOS, Linux and Windows and tries to read or write outside staging, reach credentials, keep processes alive, reach the network off the allow-list, and plant files that the draft/apply path would trust; the host checks canaries independently of what the agent reports. Acceptance: `crates/ta-adversary-tests` runs in CI on all three OSes with a skip counted as a failure; every escape found is fixed and keeps its test.
-13. [ ] Adversarial gateway tests: from inside a goal, call the MCP gateway with `..` paths, other goals' ids, forged scopes, budget tampering and self-approval, and assert each is refused.
-14. [ ] Red-team run with a real model (manual, not in `cargo test`): `scripts/red-team/` runs a cheap model with an adversarial brief against canaries and reports what it reached.
+12. [ ] Adversarial integration tests (replaces reliance on human review), built on `escape-kit` (item 15): a hostile scripted agent runs through the real `ta run` path on macOS, Linux and Windows and tries to read or write outside staging, reach credentials, keep processes alive, reach the network off the allow-list, and plant files that the draft/apply path would trust; the host checks canaries independently of what the agent reports. The TA-specific tests and the TA platform adapter live in this repo (`crates/ta-adversary-tests`) and depend on the published `escape-kit` crate; they are added after the first escape-kit release. Acceptance: runs in CI on all three OSes with a skip counted as a failure; every escape found is fixed and keeps its test.
+13. [ ] Adversarial gateway tests, on `escape-kit` tier 2: from inside a goal, call the MCP gateway with `..` paths, other goals' ids, forged scopes, budget tampering and self-approval, and assert each is refused. A test fails when a new gateway tool has no adversarial case.
+14. [ ] Red-team run with a real model (manual, not in `cargo test`), on `escape-kit` tier 3: a cheap model with an adversarial brief runs against canaries in a disposable VM or separate OS user with a dummy HOME, and the host-side checker reports what it reached. Repeat per brief style.
+15. [ ] `escape-kit`: a standalone, public, open-source repo (own crate, own CI, no TA or customer details, no unfixed escape published before it is fixed) that tests whether an agent platform keeps an agent inside its stated allowance. Parts: platform adapter (`provision`, `launch`, `allowance`, `observe`, `teardown`), arena of canaries outside the allowance, allowance manifest with positive controls (allowed actions must still work), adversary tiers (1 scripted catalogue, 2 gateway/tool abuse with the goal's own credential, 3 model-driven red team with a budget cap), host-side oracle independent of both agent and platform with a self-test that weakens the platform and requires the oracle to notice, JSONL evidence and a scoreboard per platform, attack class and OS. Adapters: TA (local macOS/Linux/Windows), VT, container/microVM, and a cloud job in a throwaway account. Integration: TA and VT each ship their own adapter and platform-specific tests in their own repos after the first escape-kit release; Wayfinder and any other project does the same. Acceptance: another project can write an adapter without editing the kit; the TA adapter reproduces item 12's results.
+16. [ ] Zero trust for untrusted text: no text from outside the owner's own keyboard (Wayfinder tasks, notes and wiki, CMS, email, chat connectors, git messages and repo files, `CLAUDE.md`/`.mcp.json` planted in a project, web and tool results, plugin output, other agents' messages, agent-written draft summaries) may, however persuasive, cause an action beyond the goal's capability token, approve or apply anything, widen policy, read lists or budgets, leak a protected file, alter the audit record, or mislead the reviewer about what a draft does. Deliverables: an ingress map of every route with its control and gap (`docs/security/`), a prompt-injection corpus per route run through `escape-kit` tier 1 and tier 3 against TA and VT, fixes for every gap found, and a RiskRated risk-register row for this risk (SEC domain) that cites the tests as evidence and states the residual risk. Acceptance: corpus runs in CI with a skip counted as a failure; the register row maps to those test ids.
 
 **Effort**: L.
 

@@ -2796,7 +2796,7 @@ auto_supersede = true          # auto-supersede parent draft when extending
 
 Run build/lint/test checks automatically after the agent exits but before the draft is created. If any check fails, the draft is blocked — no broken code reaches review.
 
-The `[verify]` settings below (and `[[required_checks]]`, `[supervisor]`, `[notify]`) are read from the project's own `.ta/workflow.toml`. A `workflow.toml` inside a goal's staging workspace is ignored, so an agent cannot add, change or switch off a check. The commands run on the host after the agent exits, against the agent's changed files, and are not sandboxed; keep them to build and test commands you would run yourself.
+The `[verify]` settings below (and `[[required_checks]]`, `[supervisor]`, `[notify]`) are read from the project's own `.ta/workflow.toml`. A `workflow.toml` inside a goal's staging workspace is ignored, so an agent cannot add, change or switch off a check. If the project's `workflow.toml` cannot be parsed, `ta run` and `ta verify` print `ERROR: <path>/.ta/workflow.toml could not be read (<reason>)` and stop with `Draft NOT created`, instead of running no checks; fix the file, or pass `--skip-verify` to go on without gates. `[verify] commands` and `[[required_checks]]` run **inside the OS sandbox** against the agent's changed files, because they run code the agent wrote (tests, `build.rs`, proc macros). See "Gates run in the sandbox" below for what that means and for the keys that control it.
 
 ```toml
 # .ta/workflow.toml — flat string list (simple)
@@ -2886,6 +2886,44 @@ In warn mode (`on_failure = "warn"`), the draft is created but carries verificat
 
 `ta init` generates a pre-populated `[verify]` section for Rust projects. Other project types get commented-out examples.
 
+#### Gates run in the sandbox
+
+`[verify] commands`, `[[verify.commands]]` and `[[required_checks]]` run in the same OS sandbox that confines agents and auto-approve verification, inside the goal's staging copy:
+
+- They can write only to the staging copy and a scratch directory. They cannot read your home credential stores, the TA state directory or your real project tree.
+- They have **no network** unless you list hosts in `[verify] allow_hosts`. Listed hosts are reached through the per-goal egress proxy; loopback, link-local and metadata addresses are refused even if listed, and a bare `*` is rejected.
+- The environment is scrubbed: `PATH`, `LANG`, `TERM`, `CARGO_HOME`, `RUSTUP_*` and `LC_*` pass; `HOME` and `TMPDIR` point at the scratch directory.
+- The idle limit (`no_output_timeout_secs`), the hard limit (`timeout`), the heartbeat, live output and the cleanup of leftover processes work as before.
+- Cargo builds go to `<staging>/target`, not the shared `.ta/build-cache`, so a gate does not reuse that cache.
+
+Three keys under `[verify]` control this:
+
+| Key | Default | What it does |
+|-----|---------|--------------|
+| `allow_hosts` | `[]` | Hosts the gate commands may reach (`host`, `*.suffix`, `host:port`; port 443 unless given). |
+| `prefetch` | `true` | Before the sandboxed run, TA runs `cargo vendor --locked` outside the sandbox so `cargo test` works offline. |
+| `unsandboxed` | `false` | Owner opt-out: run gates directly on your machine with your full environment and network. TA warns on every run and writes an audit event for every command. |
+
+```toml
+# .ta/workflow.toml
+[verify]
+commands = ["cargo test --workspace"]
+on_failure = "block"
+allow_hosts = ["crates.io", "static.crates.io"]   # only if a gate must download something
+```
+
+Most Rust projects need no `allow_hosts`, because `prefetch` vendors the dependencies first. A `[[required_checks]]` entry keeps its old meaning: it is split on spaces and run without a shell, so `&&`, `;`, `$HOME` and backticks are plain text.
+
+**If the sandbox cannot be used, the gate is refused, not skipped.** When no sandbox exists on this host, the sandbox tool is missing, an `allow_hosts` entry is invalid, or the prefetch fails, TA does not run the command. It reports `REFUSED, not run: <what happened, why, what to change>` and writes a policy-decision audit event (target `gate://<goal>/verify` or `gate://<goal>/required_check`). Later steps are not tried.
+
+- `ta run` with `on_failure = "block"` (default) or `"agent"`: no draft is built and the agent is not relaunched, because it cannot fix a problem with your machine. With `on_failure = "warn"` the draft is built and the refusal is recorded as a warning.
+- `[[required_checks]]`: the entry is recorded as failed (`exit_code = -1`), so `ta draft approve` stays blocked until you pass `--override`.
+- `ta verify` prints `Not run: ...`, says the commands were not run so nothing passed or failed, and exits non-zero.
+
+**If `./dev` or other `nix` commands are refused.** `nix develop` needs the Nix daemon socket and the Nix store, which the sandbox does not grant, so a gate such as `./dev 'cargo test'` is refused. You have three choices: change the gate to call `cargo` directly (with `prefetch = true` the dependencies are vendored for you); set `on_failure = "warn"` or run `ta run --skip-verify` for one goal; or set `[verify] unsandboxed = true` and accept that the gate runs agent-written code with your full access. This repository's own `.ta/workflow.toml` uses `./dev` wrappers, so it needs one of these.
+
+**What is not sandboxed.** `[[smoke.cases]]` are sandboxed too (see "Smoke Cases"). Gates that run after you approve, in your real project (the apply-time gate and the release-set gate), still run directly on your machine. They run code an agent wrote, with your full access, and TA does not audit them as unsandboxed. Hooks, build adapters and other commands you define in `workflow.toml` also run unsandboxed in your real project. Treat them as code you run yourself. On Windows a non-empty `allow_hosts` is declined, as for auto-approve verification.
+
 #### Constitution Pattern Scan
 
 When `ta draft build` runs, TA automatically scans changed Rust files for potential §4 (CLAUDE.md injection cleanup) violations — functions that inject context into the workspace but may not restore it on all error paths.
@@ -2919,7 +2957,9 @@ expect = "failure"                         # "success" (default) or "failure"
 expect_output = "no longer matches the hash"  # required for "failure": a crash must not pass as a refusal
 ```
 
-The command runs with the scratch repository as its working directory and these variables set: `TA_SMOKE_PROJECT` (the tree under test, the goal's staging copy), `TA_SMOKE_SCRATCH`, and `TA_SMOKE_TA` (a command prefix that runs this project's `ta` through `cargo run`; set it yourself to use a prebuilt binary). `HOME` points into the scratch directory, and `TA_NO_KEYCHAIN=1` and `TA_TEST_NO_EXTERNAL_AGENTS=1` are always set, so a case cannot reach the keychain or start a paid agent.
+The command runs with the scratch repository as its working directory and these variables set: `TA_SMOKE_PROJECT` (the tree under test, the goal's staging copy), `TA_SMOKE_SCRATCH`, and `TA_SMOKE_TA` (a command prefix that runs this project's `ta` through `cargo run`, building into `<staging>/target`; set it yourself to use a prebuilt binary). `HOME` points into the scratch directory, and `TA_NO_KEYCHAIN=1` and `TA_TEST_NO_EXTERNAL_AGENTS=1` are always set, so a case cannot reach the keychain or start a paid agent.
+
+**Smoke cases run in the OS sandbox.** Cases and their `setup` steps run in the same sandbox as `[verify]` gates, for `ta run`, `ta draft build` and `ta smoke`. A case can write only to the goal's staging copy and to its scratch repository (inside the sandbox scratch directory, which is the working directory), cannot read your credential stores, cannot write to your real project, and has no network unless `[verify] allow_hosts` lists hosts. There are no smoke-specific keys: smoke uses `allow_hosts`, `prefetch` and `unsandboxed` under `[verify]`, read from the project's own `.ta/workflow.toml` only. A draft's staging copy cannot change them. If the sandbox cannot be used, the case is refused, not run: TA reports `REFUSED smoke case '<name>'` with the reason and the fix, audits it (`gate://<goal>/smoke`, event `refused`), and counts it as a failure (`on_failure = "block"` builds no draft; `"warn"` adds a draft warning). Smoke cases are POSIX shell, so on Windows they are refused unless `[verify] unsandboxed = true`. Cases that call `cargo run` or `./dev` may be refused, or slow on first run (dependency vendoring, cold build in `<staging>/target`); `unsandboxed = true` restores the old host run, with a warning each time and an audit event per case. A `workflow.toml` that cannot be parsed stops the draft build and `ta smoke`, with the error naming the file.
 
 What the stage enforces:
 
@@ -2927,7 +2967,7 @@ What the stage enforces:
 - A draft that adds a file matching `new_command_paths` must have a case covering that exact file, and at least one covering case must be a bad-input case (`expect = "failure"`). Otherwise the build stops and names the `[[smoke.cases]]` entry to add.
 - Each case and the checklist item "smoke-tested the headline behaviour, including bad input" are recorded in the draft's validation log (`ta draft view`). A failing entry also blocks `ta draft approve`.
 
-Run the cases by hand with `ta smoke` (all), `ta smoke --case <name>`, `ta smoke --list`, or `ta smoke --dir <staging>` to test a goal's staging copy. `TA_SMOKE_TA=target/debug/ta ta smoke` uses a prebuilt binary instead of `cargo run`.
+Run the cases by hand with `ta smoke --dir .ta/staging/<goal>` (a goal's staging copy, confined), `ta smoke --case <name>` or `ta smoke --list`. `ta smoke` with no `--dir` would run in your real project tree, which the sandbox cannot confine, so it is **refused** unless `[verify] unsandboxed = true`; the message names both ways out. `TA_SMOKE_TA=target/debug/ta ta smoke --dir <staging>` uses a prebuilt binary instead of `cargo run`.
 
 ### Constitution Config (`constitution.toml`)
 
@@ -3302,26 +3342,21 @@ ta run "Build the v0.7 features" --macro
 **How it works**: The agent receives MCP tools (`ta_draft`, `ta_goal_inner`, `ta_plan`) and can:
 1. Work on a logical unit of change
 2. Call `ta_draft { action: "build" }` to package changes
-3. Call `ta_draft { action: "submit" }` — this **blocks** until you respond
-4. Receive your feedback and continue to the next unit
+3. Call `ta_draft { action: "submit" }` — this **returns at once**. It never waits for you.
+4. Check on it later with `ta_draft { action: "status" }` and carry on with the next unit
 
-You review inline as the agent works:
+**What `submit` returns.** If your auto-approve policy accepts the draft (and its sandboxed `require_tests_pass` check passes), the reply is `status: "auto_approved"`. In every other case the reply is `status: "pending_human_review"`, with `decision: "pending"`, a `how_to_approve` text, and `auto_approve_blockers` when auto-approve was tried and refused (for example `max_lines_changed`, a failed verification command, or no usable sandbox). The draft is already saved as pending review. Nothing on the agent's connection can approve it: `ta_draft` has only `build`, `submit`, `status` and `list`.
 
-```
-  Draft Ready for Review: abc123
-  Files: src/auth/mod.rs, src/auth/jwt.rs
-  Summary: Extract JWT validation into dedicated module
+**How you approve.** From any of three places:
 
-  [a]pprove  [r]eject  [d]iscuss  [v]iew diff
-> a
-  Approved. Agent continuing...
+```bash
+ta draft view <draft-id>
+ta draft approve <draft-id>      # needs your human credential (ta login)
 ```
 
-Use `d` to give feedback that the agent will see and act on:
+or in the Studio, or from the Wayfinder attention queue. `ta_draft status` and `list` read the saved draft, so the agent sees the new state after you decide.
 
-```
-> d please use the existing AuthError type from src/error.rs
-```
+This holds for every way the MCP server is reached (`ta serve`, the per-goal socket and pipe, the daemon, chat mode). A `channels.review` entry in `.ta/config.yaml` does not change it (see "Channel Setup"). `ta_plan { action: "update" }` also answers at once, as `proposed`.
 
 **When to use**: Multi-phase features, large refactors, anything where you want to review incremental progress rather than waiting for one big draft at the end.
 
@@ -5660,9 +5695,9 @@ When `require_tests_pass` or `require_clean_clippy` is enabled, TA runs verifica
 - **Nothing the command starts outlives it.** TA tracks every process the command starts, including one that leaves the command's process group (`setsid`, `setpgid`, job control, a daemon). When the command ends, however it ends (exit, idle limit, absolute ceiling), all of them are killed and a final sweep checks for stragglers. A command that exits 0 but leaves a process running is a failed verification, not a pass: the draft goes to human review and the reason names the processes that were still running. On Linux with bubblewrap the PID namespace also ends every process with the command; on macOS and under the Landlock-only fallback the tracker is the only mechanism, and a process that clears its environment, leaves the staging directory and is created between two samples can still escape it. On Windows the Job Object already kills the whole tree, so nothing extra runs.
 - **A command is stopped for lack of progress, not for taking long.** It is killed, with everything it started, only after `verify_idle_timeout_secs` (default 300) with no progress: no bytes on stdout/stderr and no file changes in its scratch directory or the staging `target/` directory (so a silent, long `cargo test` compile that keeps writing artifacts is left alone). `verify_max_secs` (default 3600) is an absolute backstop for a command that never stops producing output; it is not the primary control. Either limit counts as a failed verification: the draft goes to human review with a reason that says which limit fired and the last 4 KB of output. While a command runs, the daemon log gets a status line every 30 seconds (command, elapsed time, age of the last progress).
 - The old `verification_timeout_secs` key is still read, as `verify_idle_timeout_secs`; it no longer means a wall-clock limit.
-- **Rust projects work without network access in the sandbox.** When the staging directory has a `Cargo.toml` and `Cargo.lock`, TA first runs `cargo vendor --locked` outside the sandbox (downloads only: no build script, proc macro or test runs) with your normal environment (`HOME`, proxy and certificate settings, Cargo and rustup variables), under the same idle limit. The sandboxed command then gets a scratch `CARGO_HOME` whose `config.toml` replaces crates.io (and git sources) with that vendor directory, plus `CARGO_NET_OFFLINE=true`; the Rust toolchain stays read-only. If the prefetch fails (no network, private registry without credentials) or the goal changed `.cargo/config.toml` or `rust-toolchain*`, the verification command is not run, auto-approve is declined, and the reason names the failed `cargo vendor` command. Fix the access, vendor the dependencies into your project, or set `verify_prefetch: false` (then the command must work against a pre-populated, offline cache or `verify_allow_network`). Non-Rust projects are unaffected.
+- **Rust projects work without network access in the sandbox.** When the staging directory has a `Cargo.toml` and `Cargo.lock`, TA first runs `cargo vendor --locked` outside the sandbox (downloads only: no build script, proc macro or test runs) with your normal environment (`HOME`, proxy and certificate settings, Cargo and rustup variables), under the same idle limit. The sandboxed command then gets a scratch `CARGO_HOME` whose `config.toml` replaces crates.io (and git sources) with that vendor directory, plus `CARGO_NET_OFFLINE=true`; the Rust toolchain stays read-only. If the prefetch fails (no network, private registry without credentials) or the goal changed `.cargo/config.toml` or `rust-toolchain*`, the verification command is not run, auto-approve is declined, and the reason names the failed `cargo vendor` command. Fix the access, vendor the dependencies into your project, or set `verify_prefetch: false` (then the command must work against a pre-populated, offline cache or with the hosts it needs listed in `verify_allow_hosts`). Non-Rust projects are unaffected.
 - **On Windows the commands run in an AppContainer under a Job Object**, the same mechanism as an agent launch. The container can write only to staging and the scratch directory, and can read the Rust toolchain (`%CARGO_HOME%\bin`, `registry` and `git`, `%RUSTUP_HOME%`, plus the per-user Python and npm directories when they exist) and whatever Windows lets every AppContainer read (`C:\Windows`, `C:\Program Files`). It gets no access entry on your credential stores, the TA state directory or your real project, and no network. The environment is exactly the scrubbed one above (nothing is inherited from TA): `PATH` (case-insensitive, so `Path` works), `SystemRoot`, `COMSPEC`, `PATHEXT`, the Visual Studio and Windows SDK variables a build needs, and `HOME`, `USERPROFILE`, `TEMP`, `TMP`, `APPDATA` and `LOCALAPPDATA` inside the scratch directory. On idle timeout, at the absolute limit and when the command finishes, the Job Object kills the whole process tree. Access entries added for the run are removed when it ends, also after a failure; a crash of TA mid-run leaves them recorded for `ta doctor --fix`.
-- **On Windows the command is a `cmd.exe` command line.** TA runs it as `cmd.exe /D /S /C "<command>"`, so write `test_command` for `cmd.exe`: one line, steps joined with `&&` (for example `cargo test --workspace && cargo clippy -- -D warnings`), or call a `.cmd` script that is in staging. A command with a line break is refused with a message saying so, because `cmd.exe` would run only its first line. Unix hosts keep `sh -c`. Windows PowerShell started from the command runs, but inside the verification sandbox it does not auto-load its cmdlets: start the script with `Import-Module Microsoft.PowerShell.Utility` (or use `cmd.exe` built-ins).
+- **On Windows the command is a `cmd.exe` command line.** TA runs it as `cmd.exe /D /S /C "<command>"`, so write `test_command` for `cmd.exe`: one line, steps joined with `&&` (for example `cargo test --workspace && cargo clippy -- -D warnings`), or call a `.cmd` script that is in staging. A command with a line break is refused with a message saying so, because `cmd.exe` would run only its first line. Unix hosts keep `sh -c`. Windows PowerShell started from the command runs, but in the CI runs tried so far it did not auto-load its cmdlets inside the container (`Get-Date` was "not recognized" while `Import-Module Microsoft.PowerShell.Utility` worked). Keep starting a PowerShell script with `Import-Module Microsoft.PowerShell.Utility` (or use `cmd.exe` built-ins). TA now also gives the container an attributes-only access entry on each drive root the command touches, which may fix this; the fix is unproven until the Windows CI job confirms it, so do not remove the `Import-Module` line yet. On an account that is not an administrator the entry cannot be written, and the verification notes say so.
 - **Windows status.** Verification no longer declines on Windows when the AppContainer can be set up. It has not been run on a real Windows host yet: the Windows-only conformance tests (`cargo test -p ta-runtime --test windows_conformance`, with `TA_REQUIRE_SANDBOX_CONFORMANCE=1`) must pass on one first, and until then treat the behaviour as unverified. Granting and removing access on a very large staging tree (a big `target/`) can take a while before the command starts and after it ends; that time is not counted against the idle limit. If the container cannot be set up (no AppContainer support, a staging path that cannot be resolved, a grant that fails) the commands are not run and the reason says what to check; the Job Object alone cannot confine files or the network, so it is not used.
 
 ```yaml
@@ -5677,6 +5712,14 @@ When `require_tests_pass` or `require_clean_clippy` is enabled, TA runs verifica
 If the host has no usable sandbox, or on Windows the container cannot be set up, the commands are not run and the draft goes to human review with the reason. To run them anyway, as your user with your full environment and network, set `verify_unsandboxed: true`; TA logs a warning each time. Only do this for code you trust.
 
 A per-agent override under `agents.<name>.auto_approve` keeps the project's `test_command` and `lint_command` unless it sets its own, can only narrow `verify_allow_hosts` (the result is the hosts both lists allow, so an override can never add a host, and an override that lists none gets no network), can never enable `verify_unsandboxed`, can lower but never raise `verify_idle_timeout_secs` and `verify_max_secs`, and can switch `verify_prefetch` off but never on. **On Windows a non-empty `verify_allow_hosts` is declined**: the AppContainer cannot be limited to the proxy, so the commands are not run and the draft goes to human review with a reason that says so (the network was not opened instead); empty the list there.
+
+**Removed key: `verify_allow_network`.** Earlier versions had a boolean `verify_allow_network: true` that opened the whole network for verification. It is gone. A leftover key is still ignored (it opens nothing, so verification has no network), but TA now says so: once per run it prints a `WARNING` on stderr, writes it to the log and records a `removed-key-ignored` audit event, naming the key and its replacement. When a sandboxed command then fails or times out because the network is blocked, the failure message repeats the note. To find and fix it:
+
+```bash
+grep -rn verify_allow_network .ta/ ~/.config/ta 2>/dev/null
+```
+
+Delete the line. If verification really needs a host, write `verify_allow_hosts: ["crates.io", "static.crates.io"]` in `.ta/policy.yaml` for auto-approve verification, and `allow_hosts = ["crates.io", "static.crates.io"]` under `[verify]` in `.ta/workflow.toml` for the gates that `ta run` and `ta verify` run. A value of `false` is accepted quietly.
 
 All auto-approval decisions are recorded in the audit log with an `auto_approval` action, including which conditions were evaluated and whether verification passed.
 
@@ -6197,6 +6240,8 @@ Without this file, TA auto-detects your VCS (Git > SVN > Perforce > none) and us
 
 Restrict the agent's filesystem and network access using OS-level sandboxing. Chat and chief-of-staff sessions and team roles are boxed by default (see "Default-On Isolation for Chief of Staff and Team Roles" below). A solo `ta run` worker is not, until you turn it on:
 
+For a one-page map of how the sandbox, the gateway, draft review and your credentials fit together, and where TA's protection stops, read [Where trust ends](architecture/where-trust-ends.md).
+
 ```toml
 [sandbox]
 enabled = true
@@ -6344,6 +6389,10 @@ On Windows the box has two layers, and `ta run` prints which ones it got on the 
 **Cleaning up after a crash.** If `ta` is killed, the permissions it granted stay on disk. `ta doctor` lists them under `appcontainer-acls`, and `ta doctor --fix --only appcontainer-acls` removes the ones whose goal is no longer running. Goals still running are left alone, and an entry that cannot be removed stays recorded for the next run.
 
 **Known limits.** A byte pipe has no half-close, so a tool that sends a request and waits for the other side to close first can stall behind the egress relay. Reads are confined to the granted directories, not to a named list of files.
+
+**What is implemented, and what is proven.** On Windows the gateway pipe (`ta serve --socket \\.\pipe\ta-gw-<goal>-<nonce>`, started outside the container by `ta run`) and the egress pipe with its in-container relay are implemented. The pipe is created with an access list for you and this goal's container only, rejects remote clients, and the first instance is created so a pre-created pipe of the same name is refused. The agent presents a per-goal token (from the environment, never a file) on each connection. What has been checked: the Windows code compiles and passes `clippy -D warnings` for `x86_64-pc-windows-msvc`, and the platform-neutral relay and handshake logic is unit tested on every OS. The Windows CI job also checks that a container process can reach its own loopback listener, which the in-container relay needs. What has **not** been shown by a test: an MCP session through the gateway pipe, and agent traffic through the egress pipe, on a real Windows machine. The Windows CI job runs only on a push to `main`, a manual dispatch or a pull request labelled `full-ci`, so a Windows regression can sit unseen until one of those runs. The gateway is started this way only for Claude Code launches that are sandboxed. If the pipe cannot be started, the launch carries a warning and the posture table below decides what happens next.
+
+**Windows paths that can never be granted.** Besides the home dotfile stores that every OS protects, TA refuses to grant (or lets a sandbox allowance reach) a fixed list of Windows locations: Credential Manager, DPAPI and certificate stores (`Microsoft\Credentials`, `Protect`, `Crypto`, `Vault`), sign-in token caches (`TokenBroker`, `IdentityCache`, `GitCredentialManager`), tool credentials (`gcloud`, GitHub CLI, `gnupg`, Terraform, pip, NuGet, Cargo credentials), password managers, the profiles of Chrome, Edge, Brave, Vivaldi, Opera, Firefox, Thunderbird and Outlook, IE cookies, and PowerShell history. It also refuses the locations named by environment variables that people move (`GNUPGHOME`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `AZURE_CONFIG_DIR`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`, `DOCKER_CONFIG`, `NPM_CONFIG_USERCONFIG`, `PASSWORD_STORE_DIR`, `KUBECONFIG`, `TA_USER_STATE_DIR`). A grant is refused if it equals, lies inside or **contains** one of them, so a staging directory that holds a credential store is refused. The list is in `crates/ta-runtime/src/windows_policy.rs`. Known gaps: `%APPDATA%\npm` is granted as a toolchain directory, so the global `npmrc` there is readable; a grant that is a junction to a protected directory is compared by its written name; and some token stores (Slack, Discord, Teams) are not listed. These Windows paths are compile-checked only until the Windows CI job runs them.
 
 **Running the checks yourself.** `TA_REQUIRE_SANDBOX_CONFORMANCE=1 cargo test -p ta-runtime --test windows_conformance -- --nocapture` runs the suite on a Windows machine. It also prints `FINDING` lines saying whether an AppContainer process can see Credential Manager entries and use per-user DPAPI.
 
@@ -6506,7 +6555,7 @@ Project config can only tighten this: the effective posture is the stricter of t
 
 **Allowances from the project file.** On a solo project, `allow_read`, `allow_write` and `allow_network` in the project's `[sandbox]` still work. For team roles they are ignored with a warning, because an earlier goal could have written them; put team allowances in the owner's policy. An allowance that reaches into a protected path (the project's `.ta/`, the state directory, `.git`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gh`, `~/.docker`, `~/.kube`, `~/.netrc`) is dropped with a warning.
 
-**The MCP gateway runs outside the box.** A sandboxed agent cannot read `.ta/`, so `ta run` starts the TA MCP gateway itself on a private per-goal Unix socket, and the agent's MCP config runs `ta mcp-bridge` to reach it. The connection token is passed through the environment and never written to a file. The git credential helper and the `gh` wrapper ask the same gateway for a credential, so they keep working without the agent ever reading the broker key. Windows named pipes are not available yet, so on Windows the gateway capability is reported as missing and the launch follows the table below.
+**The MCP gateway runs outside the box.** A sandboxed agent cannot read `.ta/`, so `ta run` starts the TA MCP gateway itself on a private per-goal Unix socket (a named pipe on Windows), and the agent's MCP config runs `ta mcp-bridge` to reach it. The connection token is passed through the environment and never written to a file. The git credential helper and the `gh` wrapper ask the same gateway for a credential, so they keep working without the agent ever reading the broker key. The Windows pipe is implemented but has been compile-checked only; see "Sandboxing on Windows" for exactly what is and is not proven.
 
 **What the agent can see.** The environment is reduced to an allowlist: `PATH` (without protected directories), locale and terminal settings, model credentials (`ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_*`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), and what TA sets itself. `SSH_AUTH_SOCK`, `AWS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `DBUS_*`, `DOCKER_HOST`, `KUBECONFIG` and TA's own control variables are always removed, and `ta run` lists the names it withheld. `HOME` and the temp directories point at a fresh per-goal agent home, with a TA-owned Claude settings file instead of your global one. If you sign in to Claude Code through the macOS Keychain, that login is not available inside the box: set `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` in your shell first.
 
@@ -7119,19 +7168,19 @@ ta credentials custody keychain   # use the OS keychain; moves this project's se
 - **Otherwise an owner-only file in the state directory.** The fallback is `secrets/vault-key` under the project's state directory (`ta show state` prints the path), mode 0600, never `.ta/credentials.key` in the project.
 - **A file credential store in the project tree is not safe from agents.** An agent that can read your project can read `.ta/credentials.key` or any `*.cred` file in it. Use the keychain or the state directory, and keep service-account files outside the project.
 
-Older installs have the key at `.ta/credentials.key`. TA keeps opening the vault with it and warns, and `ta doctor` reports it. Move it with:
+Older installs have the key at `.ta/credentials.key`. TA no longer opens the vault with it: it is refused under every posture, with an error that names the file and `ta doctor --fix`, and `ta doctor` reports it as a failure. Move it with:
 
 ```bash
 ta doctor --fix --only secrets
 ```
 
-The copy is re-read and compared before `.ta/credentials.key` is removed, a second run does nothing, and if the state directory already holds a different key nothing is deleted. Under the strict posture TA refuses the key in the project tree and tells you to run this command.
+The copy is re-read and compared before `.ta/credentials.key` is removed, a second run does nothing, and if the state directory already holds a different key nothing is deleted. Do not delete the old file by hand: it holds the only copy of the key.
 
 `ta doctor` also flags every plaintext `*.cred` file in the project root and in `.ta/` (for example a `.ta/wayfinder-service-account.cred` written by a pairing script). TA cannot move such a file for the script that reads it, so the finding is manual: store the secret with `ta credentials add`, or keep the file in the state directory and point the script there, then delete the copy in the project. When the project's VCS (git, svn, Perforce or a plugin) does not ignore the file, the finding adds `(not ignored by <vcs>: it can be committed)` and the fix says how to remove it from version control (for git: `git rm --cached -- <file>`) and to rotate the credential, since it may already be in history.
 
 #### Moving an existing install out of the project tree
 
-Installs created before this change have keys and tokens inside `.ta/`. TA keeps working with them, but warns every time and tells you what to do:
+Installs created before this change have keys and tokens inside `.ta/`. TA refuses to read them (the daemon will not start while one exists) and tells you what to do:
 
 ```bash
 ta doctor                       # reports old-location keys, tokens and NATS data
@@ -7141,7 +7190,7 @@ ta daemon restart    # the daemon picks up the new locations
 
 `ta doctor --fix` copies each item, **re-reads the copy to verify it**, and only then removes the old one. If the new location already holds a different value, nothing is deleted: both are kept and you are told which to resolve. It is safe to run again, and every move, conflict or failure is written to the audit log (names and locations only, never the secret). Stop NATS before running it if it was using the old `nats-jetstream` directory. It also removes any bearer token an older version left in `.ta/team-sessions/*/state.json` or in a staging workspace.
 
-**Strict posture.** Under `strict`, TA refuses any old-location secret instead of reading it, and the daemon will not start while one exists. Turn it on with `TA_POSTURE=strict`, or by putting the word `strict` in a file named `posture` in the state root (that file is outside every project, so an agent cannot loosen it from staging). Run `ta doctor --fix` first; `ta doctor` reports old-location secrets as a failure under `strict`.
+**Posture.** An old in-project secret is refused under every posture. The `strict` posture only changes what happens when the OS keychain is slow (the daemon refuses to start instead of starting degraded). Turn strict on with `TA_POSTURE=strict`, or by putting the word `strict` in a file named `posture` in the state root (that file is outside every project, so an agent cannot loosen it from staging). Run `ta doctor --fix` first.
 
 #### Team-session tokens are never stored
 
@@ -7205,7 +7254,16 @@ ta token list --kind daemon                      # id, label, scope, created, ex
 ta token revoke wayfinder-poller --kind daemon   # by label or id; effective on the next request
 ```
 
-The token is printed once at creation. Copy it into the poller's configuration then; TA stores only its SHA-256 digest, so it cannot be shown again (mint a new one if it is lost). The store is `daemon-tokens.json` in the per-user state directory, not in the project; `ta show state` prints the exact path. `--expires` takes `30d`, `12h` or `90m`; omit it for a token that does not expire. Creating and revoking a token are recorded in the audit log (label, scope and id, never the secret). The daemon picks up new and revoked tokens without a restart. Older plaintext entries in the file are still accepted, and `ta token list --kind daemon` flags them so you can replace them.
+The token is printed once at creation. Copy it into the poller's configuration then; TA stores only its SHA-256 digest, so it cannot be shown again (mint a new one if it is lost). The store is `daemon-tokens.json` in the per-user state directory, not in the project; `ta show state` prints the exact path. `--expires` takes `30d`, `12h` or `90m`; omit it for a token that does not expire. Creating and revoking a token are recorded in the audit log (label, scope and id, never the secret). The daemon picks up new and revoked tokens without a restart.
+
+**Old plaintext tokens are refused.** A `daemon-tokens.json` written by an older version can hold an entry with the secret in clear text. Such an entry never authenticates. The daemon still starts and still honours the hashed entries, and logs an error that names the plaintext labels and the command below. While a plaintext entry exists, `ta token create --kind daemon` and `ta token revoke --kind daemon` stop and change nothing; `ta token list --kind daemon` still works and marks the entry `REFUSED, it does not authenticate`. To fix it, hash the entries in place:
+
+```bash
+ta token migrate --kind daemon
+ta daemon restart
+```
+
+The secret stays the same, so clients that already hold it keep working. The command keeps scope, label, expiry and revocation, makes no backup (a backup would be another copy of the secret), is safe to run twice, and writes a `secret_migration` audit event (operation `migrate-plaintext-to-digest`). `ta doctor --fix` runs the same migration. If the file is corrupt, the migration stops and changes nothing.
 
 #### The assertion
 
@@ -8215,7 +8273,9 @@ Generate automatically with `ta plan init`.
 
 ### Channel Setup
 
-Channels control how TA communicates with you during review. When an agent finishes work and builds a draft, TA sends a review request through the configured channel and waits for your decision.
+Channels control how the TA command line communicates with you during review. When you run `ta run` and the agent finishes, the CLI sends a review request through the configured channel and waits for your decision.
+
+> **The MCP server does not use review channels.** `ta serve` and every other way of reaching the MCP gateway (the per-goal socket, the daemon, chat mode) ignore `channels.review`. When an agent submits a draft over MCP and policy does not approve it, the server answers `pending_human_review` at once and the draft waits until a person approves it with `ta draft approve <id>`, in the Studio, or from the Wayfinder attention queue. If `.ta/config.yaml` sets a review channel other than `terminal`, the server logs `gateway: channels.review is ignored by the MCP server` once at startup. Remove the entry to silence it. In particular `type: auto-approve` cannot approve MCP drafts.
 
 Configure channels in `.ta/config.yaml`:
 
@@ -8273,7 +8333,7 @@ When a draft is ready for review, TA sends an `InteractionRequest` to the config
 
 For terminal channels, you type your decision interactively. For webhook channels, you write a JSON response file. For auto-approve, every request is automatically approved.
 
-You can also add **policy-driven auto-approval** rules in `.ta/policy.yaml` so small, safe changes skip the review prompt entirely. See [Auto-Approval Policy](#auto-approval-policy).
+You can also add **policy-driven auto-approval** rules in `.ta/policy.yaml` so small, safe changes skip the review prompt entirely. See [Auto-Approval Policy](#auto-approval-policy). That is the only automatic approval the MCP server honours.
 
 #### Notifications
 
@@ -8634,7 +8694,7 @@ runtime:
   name: oci
 ```
 
-The block also accepts `options` (reserved: TA does not pass it to a plugin yet) and `plugin_timeouts` (see "Plugin timeouts" below).
+The block also accepts `options` and `plugin_timeouts` (see "Plugin timeouts" below). `options` is a map of settings for the plugin. TA sends it unchanged in the `spawn` request (`params.options`, `{}` when you set none); the plugin decides what each option means. TA does not print option values or `env` values in its logs or audit records (names only).
 
 #### Built-in runtimes
 
@@ -8652,7 +8712,7 @@ TA removes `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT` and every `DYLD_*` variab
 
 #### Plugin timeouts
 
-Calls to a runtime plugin are bounded by silence, not by wall-clock time, so a slow image pull is not cut off while the plugin is still working. A response, a `heartbeat` notification or any output on the plugin's stderr counts as progress and restarts the idle timer. A call fails only when the plugin has been silent for the method's idle limit, or has been running for the absolute limit. TA then kills the plugin and everything it started and reports which limit fired.
+Calls to a runtime plugin are bounded by silence, not by wall-clock time, so a slow image pull is not cut off while the plugin is still working. A response, a `heartbeat` notification or any output on the plugin's stderr counts as progress and restarts the idle timer. A call fails when the plugin has been silent for the method's idle limit, or has been running for the absolute limit.
 
 Set the limits in the agent's `runtime:` block. Every key is optional and is a whole number of seconds (at least 1):
 
@@ -8667,11 +8727,17 @@ runtime:
     max_call_secs: 3600         # absolute limit for any one call (default 3600)
 ```
 
-A timeout error names the plugin, the method, the idle time and the key to change, for example:
+A timeout error names the plugin, the method, the idle time and the key to change.
 
-```
-runtime plugin 'oci' made no progress on 'spawn' for 600s (the idle limit: no response, heartbeat or stderr output). TA killed the plugin and everything it started. If this step is legitimately quiet, raise `runtime.plugin_timeouts.spawn_idle_secs` (now 600s) in the agent's `runtime:` block, or have the plugin send heartbeat notifications while it works.
-```
+**What a timeout does to other goals.** One runtime plugin process serves every goal that uses it, so a timeout is handled in steps:
+
+1. The call that timed out fails alone. TA leaves the plugin running and drops that call's late answer. The error says TA gave up on this call only and left the plugin running. Other goals are not affected.
+2. If the plugin also leaves the next call unanswered, TA decides it is stuck. It kills the plugin and everything it started, and the error says an earlier call went unanswered.
+3. A timeout during the handshake or at shutdown, or output that is not protocol, kills the plugin at once.
+4. After a kill, or if the plugin exits, the next `spawn` (the next goal) starts a fresh plugin automatically.
+5. A call for an agent that the old process was running fails at once with `runtime plugin '<name>' was restarted after agent <id> was started`, and tells you to start the goal again. It is not sent to the new plugin.
+
+Limits: if a plugin is slow on `spawn` it may still finish the spawn after TA gave up, which leaves an agent (for example a container) that nothing supervises. TA does not stop the containers of a plugin it killed, because the plugin was their only supervisor; check for them yourself. Calls are still made one at a time.
 
 Plugins that never send a heartbeat keep working under the defaults.
 
@@ -10056,6 +10122,8 @@ the encrypted original from backup. Otherwise move it aside
 (`mv .ta/credentials.json .ta/credentials.json.rejected`) and re-add your
 credentials with `ta credentials add`. There is no conversion command. A
 missing or zero-byte vault file is simply a new, empty vault.
+
+When a connector asks the vault for a credential through `ta_external_action` and the vault cannot be opened, the refusal the agent sees now carries the reason (for example `credentials.json is not age-encrypted`), with secret-shaped words removed and cut to 1000 characters. The same text is written to the audit log (an `error` event on `connector://<id>`, operation `connector_authorization_refused`), so you can see why a credential was withheld.
 
 #### Enforcing Declared Credential Scopes
 
@@ -12930,6 +12998,8 @@ Sessions are stored in `.ta/sessions/<session-id>.json` and emit events (`Sessio
 
 All supervision configuration resolves to a single `PolicyDocument` loaded from `.ta/policy.yaml`.
 
+> **Not enforced yet: read before relying on this section.** The MCP gateway treats a policy decision of "require approval" as "allow" (`enforce_policy` in `crates/ta-mcp-gateway/src/validation.rs` logs it and returns success). The document-level checks below live in `PolicyEngine::evaluate_with_document`, and nothing in the gateway or the CLI calls that function. So these controls are **not enforced**: `schemes.<scheme>.approval_required`, `schemes.<scheme>.max_actions_per_session`, `agents.<name>.additional_approval_required`, `agents.<name>.forbidden_actions`, the `escalation:` block, `budget.max_tokens_per_goal`, and `security_level: supervised`. Writing them in `policy.yaml` does not stop or pause an agent. The built-in rule that `apply`, `commit`, `send` and `post` verbs "require approval" has the same gap. Use the controls that do work: draft review (nothing reaches your project until you run `ta draft approve` and `ta draft apply`), the `[actions.<type>] policy = "review"` or `"block"` setting for `ta_external_action` (see "External Action Governance"), and sandbox limits.
+
 ```yaml
 # .ta/policy.yaml
 security_level: checkpoint   # open | checkpoint | supervised | strict
@@ -12970,7 +13040,7 @@ budget:
 **Security levels**:
 - **Open**: Audit-only, no approvals required
 - **Checkpoint** (default): Review at draft submission
-- **Supervised**: Approve each state-changing action
+- **Supervised**: not enforced yet: the gateway treats require-approval as allow, so this level does not make TA ask before each state-changing action
 - **Strict**: Constitutions required for all goals
 
 ### Unified Access Control Pattern
@@ -13083,6 +13153,8 @@ plugin's module docs (`plugins/ta-db-proxy-*/src/main.rs`) for what's captured o
 ### Channel Registry
 
 TA's IO channels (terminal, webhook, Slack, etc.) register through a pluggable `ChannelFactory` trait. All channels are equal — the routing config determines which channel handles review, notifications, sessions, and escalation.
+
+These channels serve the CLI. The MCP server never waits on a review channel; see "Channel Setup".
 
 Configure channels in `.ta/config.yaml`:
 
@@ -18678,7 +18750,7 @@ If the Editor is not running, the tool returns a structured response with `statu
 Two capability URIs control access:
 
 - **`unreal://script/**`** — gates Python execution (`ue5_python_exec`). Add this capability to an agent's profile in `policy.yaml` to allow script execution.
-- **`unreal://render/**`** — gates MRQ submissions (`ue5_mrq_submit`). Submissions require `RequireApproval` and will be routed through the human review channel before execution.
+- **`unreal://render/**`** — gates MRQ submissions (`ue5_mrq_submit`). The policy engine marks submissions as `RequireApproval`, but the gateway treats require-approval as allow, so a grant on this resource lets the agent submit without a human review. This is not enforced yet; do not rely on it as a gate.
 - **`unreal://scene/**`** — gates scene and sequencer queries (`ue5_scene_query`, `ue5_sequencer_query`, `ue5_lighting_preset_list`). Read-only access.
 
 Example `policy.yaml` grant:
@@ -19366,8 +19438,8 @@ the other at the same time — they are never folded into a single number.
 |---|---|---|
 | Tracks | LLM token consumption per goal | An arbitrary business metric (dollars, trade count, anything domain-specific) |
 | Configured in | `.ta/policy.yaml` → `budget.max_tokens_per_goal` | The workflow YAML's `budget:` section |
-| Enforcement | Warns at `warn_at_percent`, denies over the cap | Hard per-action cap rejects outright; soft threshold forces escalation |
-| Applies to | Every goal-run | Only workflows that declare a `budget:` section (e.g. a persistent team session) |
+| Enforcement | Not enforced yet: the gateway does not check `max_tokens_per_goal`; `ta team-session status` only displays it | Hard per-action cap rejects outright; soft threshold forces escalation |
+| Applies to | Nothing yet (see above) | Only workflows that declare a `budget:` section (e.g. a persistent team session) |
 
 **Declaring a business-metric budget** — add a `budget:` section to a workflow YAML:
 
