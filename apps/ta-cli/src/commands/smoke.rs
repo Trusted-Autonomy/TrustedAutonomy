@@ -1369,7 +1369,13 @@ mod tests {
                 None,
             );
             let blocked = run_one(&w, &sandbox_cfg(), &c);
-            assert!(!blocked.passed, "a write outside staging succeeded");
+            // Seatbelt refuses the write, so the case fails. The Linux sandbox gives the
+            // case its own private view of the project path, so the write "succeeds" there
+            // and never reaches the real tree: the checks on the host files below are the
+            // property that matters on every platform.
+            if cfg!(target_os = "macos") {
+                assert!(!blocked.passed, "a write outside staging succeeded");
+            }
             assert!(!escaped.exists(), "the case wrote outside staging");
             assert!(!planted.exists(), "the case wrote into the real project");
             // Control: unconfined, the same writes land.

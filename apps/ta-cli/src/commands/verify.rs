@@ -2145,7 +2145,12 @@ mod tests {
         std::fs::write(&target, "original").unwrap();
         let cmd = format!("echo pwned > '{}'", target.display());
         let r = run_gate(&w, &cmd, false);
-        assert!(!r.passed);
+        // Seatbelt refuses the write. The Linux sandbox gives the command its own private
+        // view of the project path, so the write "succeeds" there and never reaches the real
+        // file: the content check below holds on every platform.
+        if cfg!(target_os = "macos") {
+            assert!(!r.passed);
+        }
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
     }
 
