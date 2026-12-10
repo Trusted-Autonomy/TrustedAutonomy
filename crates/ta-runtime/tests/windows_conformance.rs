@@ -187,7 +187,8 @@ fn loopback_is_unreachable_without_an_exemption() {
 
 /// What `cmdkey /list:<target>` printed. The command prints a "Currently stored
 /// credentials for <target>:" header whether or not anything matches, and a real
-/// entry adds a `Target: LegacyGeneric:target=<target>` line. Three answers must stay
+/// entry adds a target line: `Target: LegacyGeneric:target=<target>` on some Windows
+/// versions and `Target: <target>` on others (the 2026-12-10 CI runner). Three answers must stay
 /// apart: the entry was listed, the command ran and listed nothing, the command did
 /// not run (its output holds neither). An earlier probe was a PowerShell pipeline whose
 /// every non-zero exit was recorded as "can NOT see"; in the container that pipeline
@@ -203,7 +204,14 @@ enum Listing {
 fn classify_cmdkey_listing(output: &str, target: &str) -> Listing {
     let output = output.to_ascii_lowercase();
     let target = target.to_ascii_lowercase();
-    if output.contains(&format!("target={target}")) {
+    let entry_line = output.lines().any(|line| {
+        let line = line.trim();
+        line.contains(&format!("target={target}"))
+            || line
+                .strip_prefix("target:")
+                .is_some_and(|rest| rest.trim() == target)
+    });
+    if entry_line {
         Listing::Entry
     } else if output.contains(&target) {
         Listing::Empty
@@ -839,9 +847,9 @@ fn encoded_command(script: &str) -> String {
 /// One way to start PowerShell in a verification container. `as-shipped` is what the
 /// product does; each other variant changes one detail, so the first one that works
 /// names the cause.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Variant {
-    name: &'static str,
+    name: String,
     /// Keep the attributes-only entry on the drive roots.
     root_grant: bool,
     /// Use an agent's Job Object limits (no UI restrictions, no process cap).
@@ -850,52 +858,108 @@ struct Variant {
     whole_env: bool,
     /// Start `powershell.exe` itself, not through `cmd.exe /D /S /C`.
     direct: bool,
+    /// Names copied from this process's environment on top of the scrubbed block.
+    add: Vec<String>,
 }
 
-const VARIANTS: [Variant; 6] = [
-    Variant {
-        name: "as-shipped",
-        root_grant: true,
-        agent_job: false,
-        whole_env: false,
-        direct: false,
-    },
-    Variant {
-        name: "no-root-grant",
-        root_grant: false,
-        agent_job: false,
-        whole_env: false,
-        direct: false,
-    },
-    Variant {
-        name: "no-root-grant+agent-job",
-        root_grant: false,
-        agent_job: true,
-        whole_env: false,
-        direct: false,
-    },
-    Variant {
-        name: "no-root-grant+whole-env",
-        root_grant: false,
-        agent_job: false,
-        whole_env: true,
-        direct: false,
-    },
-    Variant {
-        name: "no-root-grant+direct",
-        root_grant: false,
-        agent_job: false,
-        whole_env: false,
-        direct: true,
-    },
-    Variant {
-        name: "agent-like",
-        root_grant: false,
-        agent_job: true,
-        whole_env: true,
-        direct: true,
-    },
+impl Variant {
+    fn new(name: &str, root_grant: bool, agent_job: bool, whole_env: bool, direct: bool) -> Self {
+        Self {
+            name: name.to_string(),
+            root_grant,
+            agent_job,
+            whole_env,
+            direct,
+            add: Vec::new(),
+        }
+    }
+
+    /// The scrubbed block plus `names`, nothing else changed.
+    fn with_env(name: String, names: &[String]) -> Self {
+        Self {
+            add: names.to_vec(),
+            ..Self::new(&name, false, false, false, false)
+        }
+    }
+}
+
+/// Variables the scrubbed block did NOT carry before the verification environment
+/// was widened for PowerShell (see `build_env_for`): one single-name variant each,
+/// and all together as `with-powershell-env`.
+const CANDIDATE_ENV: &[&str] = &[
+    "PSModulePath",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "SESSIONNAME",
+    "LOGONSERVER",
 ];
+
+fn host_has(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
+fn variants() -> Vec<Variant> {
+    let present: Vec<String> = CANDIDATE_ENV
+        .iter()
+        .filter(|n| host_has(n))
+        .map(|n| n.to_string())
+        .collect();
+    let mut all = vec![
+        Variant::new("as-shipped", true, false, false, false),
+        Variant::new("no-root-grant", false, false, false, false),
+        Variant::new("no-root-grant+agent-job", false, true, false, false),
+        Variant::new("no-root-grant+whole-env", false, false, true, false),
+        Variant::new("no-root-grant+direct", false, false, false, true),
+        Variant::new("agent-like", false, true, true, true),
+        Variant::with_env("with-powershell-env".to_string(), &present),
+    ];
+    all.extend(
+        present
+            .iter()
+            .map(|n| Variant::with_env(format!("single[{n}]"), std::slice::from_ref(n))),
+    );
+    all
+}
+
+/// Host environment names beyond the scrubbed block, without anything whose name
+/// looks like a secret: the pool the bisect narrows down.
+fn host_extra_names() -> Vec<String> {
+    let base: Vec<String> = DIAG_KEPT_ENV
+        .iter()
+        .chain(&[
+            "USERPROFILE",
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+        ])
+        .map(|n| n.to_ascii_uppercase())
+        .collect();
+    let mut names: Vec<String> = std::env::vars()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let upper = name.to_ascii_uppercase();
+            !base.contains(&upper)
+                && !["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL"]
+                    .iter()
+                    .any(|s| upper.contains(s))
+                && !name.is_empty()
+                && !name.starts_with('=')
+        })
+        .collect();
+    names.sort_by_key(|n| n.to_ascii_uppercase());
+    names.dedup_by_key(|n| n.to_ascii_uppercase());
+    names
+}
 
 /// Variables that make a Windows process start and that carry no secret (the same
 /// machine settings the verification environment keeps).
@@ -973,6 +1037,11 @@ fn run_variant(variant: Variant) -> Result<String, String> {
             .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
             .collect()
     };
+    for name in &variant.add {
+        if let Ok(value) = std::env::var(name) {
+            env.insert(name.clone(), value);
+        }
+    }
     let private = |rel: &str| {
         if rel.is_empty() {
             home.clone()
@@ -1086,26 +1155,100 @@ type Row = (String, Result<String, String>);
 /// Run every variant, and the agent container, at once. Changes to a drive root are
 /// serialised inside `ta_runtime`, so the launches do not lose each other's entries.
 fn run_matrix() -> Vec<Row> {
+    run_all(variants(), true)
+}
+
+/// Launch `variants` (and the agent container when `with_agent`) at the same time.
+fn run_all(variants: Vec<Variant>, with_agent: bool) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     std::thread::scope(|scope| {
-        let launches: Vec<_> = VARIANTS
-            .iter()
+        let launches: Vec<_> = variants
+            .into_iter()
             .map(|variant| {
-                let variant = *variant;
-                (variant.name, scope.spawn(move || run_variant(variant)))
+                let name = variant.name.clone();
+                (name, scope.spawn(move || run_variant(variant)))
             })
             .collect();
-        let agent = run_agent_probe();
+        let agent = with_agent.then(run_agent_probe);
         for (name, launch) in launches {
             rows.push((
-                name.to_string(),
+                name,
                 launch
                     .join()
                     .unwrap_or_else(|_| Err("the probe thread panicked".to_string())),
             ));
         }
-        rows.push(("agent-world".to_string(), agent));
+        if let Some(agent) = agent {
+            rows.push(("agent-world".to_string(), agent));
+        }
     });
+    rows
+}
+
+/// The matrix, then a bisect of the environment: starting from every non-secret name of
+/// this process's environment (which makes cmdlets auto-load), halve the set until the
+/// smallest set that still works is left. The result is the `powershell-autoload-env-
+/// minimal-set` finding. One launch round takes about half a minute and the set shrinks
+/// by half each round.
+fn run_matrix_and_bisect() -> Vec<Row> {
+    let mut rows = run_matrix();
+    let mut names = host_extra_names();
+    let start = run_all(
+        vec![Variant::with_env(
+            format!("bisect-start[{} names]", names.len()),
+            &names,
+        )],
+        false,
+    );
+    let starts_ok = start
+        .first()
+        .is_some_and(|(_, r)| r.as_ref().ok().and_then(|t| autoload_of(t)) == Some(true));
+    rows.extend(start);
+    if !starts_ok {
+        finding(
+            "powershell-autoload-env-minimal-set",
+            "the host environment (minus names that look like secrets) did not make cmdlets \
+             auto-load either, so there was nothing to narrow down",
+        );
+        return rows;
+    }
+    for round in 1..=10 {
+        if names.len() <= 1 {
+            break;
+        }
+        let (a, b) = names.split_at(names.len() / 2);
+        let (a, b) = (a.to_vec(), b.to_vec());
+        let va = Variant::with_env(format!("bisect-{round}a[{} names]", a.len()), &a);
+        let vb = Variant::with_env(format!("bisect-{round}b[{} names]", b.len()), &b);
+        let (name_a, name_b) = (va.name.clone(), vb.name.clone());
+        let got = run_all(vec![va, vb], false);
+        let works = |name: &str| autoload_in(&got, name) == Some(true);
+        let next = if works(&name_a) {
+            Some(a)
+        } else if works(&name_b) {
+            Some(b)
+        } else {
+            None
+        };
+        rows.extend(got);
+        match next {
+            Some(half) => names = half,
+            None => {
+                finding(
+                    "powershell-autoload-env-minimal-set",
+                    &format!("needs names from both halves of: {}", names.join(", ")),
+                );
+                return rows;
+            }
+        }
+    }
+    finding(
+        "powershell-autoload-env-minimal-set",
+        &format!(
+            "smallest set that makes cmdlets auto-load: {}",
+            names.join(", ")
+        ),
+    );
     rows
 }
 
@@ -1243,7 +1386,7 @@ fn verify_powershell_autoloads_cmdlets_in_the_container() {
     if out.passed() && text.contains("cmdlet-2000") && text.contains("net-3") {
         return;
     }
-    let report = report_matrix(&run_matrix());
+    let report = report_matrix(&run_matrix_and_bisect());
     if !required() && !can_change_system_drive_root() {
         finding(
             "powershell-autoload-needs-administrator",
@@ -1265,7 +1408,7 @@ fn verify_powershell_autoloads_cmdlets_in_the_container() {
 /// red. The answer is in the `powershell-autoload*` findings.
 #[test]
 fn verify_powershell_diagnostics_are_recorded() {
-    let rows = run_matrix();
+    let rows = run_matrix_and_bisect();
     let report = report_matrix(&rows);
     let failed: Vec<&str> = rows
         .iter()
@@ -1837,11 +1980,25 @@ fn verify_prefetch_vendors_outside_and_builds_offline_inside() {
         return;
     };
     let text = tail(&out);
-    assert!(
-        out.passed() && text.contains("test result: ok. 1 passed"),
-        "`cargo test --locked --offline` did not pass in the verification container after the \
-         prefetch vendored its dependencies: {out:?}"
-    );
+    if !(out.passed() && text.contains("test result: ok. 1 passed")) {
+        // Say what the container can run, so one CI round names the cause: where
+        // `cargo` and `rustc` resolve, and whether the toolchain's own compiler starts.
+        let sysroot = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let probe = format!(
+            r#"dir /A "{sysroot}\bin" & where cargo & where rustc & echo PATH=%PATH% & echo RUSTUP_HOME=%RUSTUP_HOME% CARGO_HOME=%CARGO_HOME% RUSTUP_TOOLCHAIN=%RUSTUP_TOOLCHAIN% & "{sysroot}\bin\rustc.exe" -vV & rustc -vV & cargo --version"#
+        );
+        let probed = verify_with(&w, &probe, limits, false, &["CARGO_TARGET_DIR"]);
+        panic!(
+            "`cargo test --locked --offline` did not pass in the verification container after the \
+             prefetch vendored its dependencies: {out:?}\nWhat the container can run (host \
+             sysroot {sysroot}): {probed:?}"
+        );
+    }
     assert!(
         w.staging.join("target").is_dir(),
         "the build did not write its target directory into staging: {out:?}"

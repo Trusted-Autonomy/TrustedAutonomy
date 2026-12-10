@@ -139,6 +139,17 @@ const WINDOWS_ENV_MACHINE: &[&str] = &[
     "INCLUDE",
     "LIB",
     "LIBPATH",
+    // Identity and profile names Windows PowerShell reads while it starts (module
+    // paths, the default drives, `$HOME`). None is a secret. Without them Windows
+    // PowerShell 5.1 in the container could not auto-load its cmdlets (Get-Date was
+    // "not recognized" until the host's whole environment was passed).
+    "PSModulePath",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "COMPUTERNAME",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
 ];
 
 /// Per-user names the trusted dependency prefetch (which runs as the user, outside
@@ -793,10 +804,20 @@ pub(crate) fn build_env_for(
     if windows {
         // Machine settings (no secrets) that MSVC and SDK discovery read, and the
         // per-user roots of tools that do not honour HOME, all inside the scratch dir.
-        for name in WINDOWS_ENV_MACHINE {
+        for name in WINDOWS_ENV_MACHINE
+            .iter()
+            .chain(&["USERNAME", "USERDOMAIN"])
+        {
             if let Some(v) = source.get(*name) {
                 env.insert((*name).to_string(), v.clone());
             }
+        }
+        // The user-profile variables that name the scratch home, so `~` and `$HOME`
+        // resolve there and not to nothing.
+        let home_text = scratch_home.to_string_lossy();
+        if home_text.as_bytes().get(1) == Some(&b':') {
+            env.insert("HOMEDRIVE".to_string(), home_text[..2].to_string());
+            env.insert("HOMEPATH".to_string(), home_text[2..].to_string());
         }
         for (name, rel) in [
             ("APPDATA", r"AppData\Roaming"),

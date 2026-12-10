@@ -1183,6 +1183,36 @@ fn win_join(base: &Path, rel: &str) -> PathBuf {
     PathBuf::from(format!("{}\\{rel}", base.trim_end_matches(['\\', '/'])))
 }
 
+/// Rustup toolchain directories named by the `bin` entries of a `PATH` value. Only the
+/// exact shape `<anything>\toolchains\<name>\bin` counts, and the grant is the
+/// toolchain directory `<anything>\toolchains\<name>` (the compiler needs its `lib`
+/// next to `bin`), never `toolchains` itself or any other PATH entry.
+fn toolchain_dirs_on_path(path: &str) -> Vec<ToolchainGrant> {
+    let mut out: Vec<ToolchainGrant> = Vec::new();
+    for entry in path.split(';') {
+        let entry = plain_windows_path(entry.trim().trim_matches('"'));
+        let parts: Vec<&str> = entry
+            .trim_end_matches(['\\', '/'])
+            .split(['\\', '/'])
+            .collect();
+        let n = parts.len();
+        if n < 4
+            || !parts[n - 1].eq_ignore_ascii_case("bin")
+            || !parts[n - 3].eq_ignore_ascii_case("toolchains")
+        {
+            continue;
+        }
+        let dir = PathBuf::from(parts[..n - 1].join("\\"));
+        if !out.iter().any(|g| g.path == dir) {
+            out.push(ToolchainGrant {
+                path: dir,
+                reason: "Rust toolchain on PATH (read-only)".to_string(),
+            });
+        }
+    }
+    out
+}
+
 /// Decide what the verification container may touch.
 ///
 /// - read-write: staging and the scratch home, both validated;
@@ -1237,6 +1267,14 @@ pub fn plan_verify_container(
                 reason: format!("Rust toolchain ({var}, read-only)"),
             });
         }
+    }
+    // The compiler the command will run: each PATH entry that is a rustup toolchain's
+    // `bin` directory (`...\toolchains\<name>\bin`) makes that ONE toolchain directory
+    // readable and executable, wherever the install is (an unusual `RUSTUP_HOME`, a
+    // shared tools drive). Nothing else on PATH is granted, only that exact shape, and
+    // every grant is validated against `protected` like the rest.
+    if let Some(path) = env("PATH") {
+        extras.extend(toolchain_dirs_on_path(&path));
     }
     let read_only = plan_toolchain_grants(env, &extras, &[], protected, exists);
 
@@ -2632,6 +2670,57 @@ mod tests {
         assert_eq!(
             plan.read_write[0].path,
             PathBuf::from(r"C:\work\proj\.ta\staging\g2")
+        );
+    }
+
+    #[test]
+    fn a_toolchain_bin_dir_on_path_grants_that_one_toolchain_and_nothing_else_on_path() {
+        let protected = win_protected();
+        let staging = PathBuf::from(r"C:\work\proj\.ta\staging\g1");
+        let scratch = PathBuf::from(r"C:\Users\me\AppData\Local\Temp\ta-verify-1\home");
+        let path = [
+            r"D:\tools\rust\.rustup\toolchains\1.97.0-x86_64-pc-windows-msvc\bin",
+            r"D:\tools\rust\.rustup\toolchains\bin",
+            r"C:\Windows\system32",
+            r"E:\other\toolchains\nightly\lib",
+            r"C:\Users\me\.ssh\toolchains\x\bin",
+        ]
+        .join(";");
+        let env = env_of(&[("USERPROFILE", r"C:\Users\me"), ("PATH", path.as_str())]);
+        let plan = plan_verify_container(
+            &plan_input(&staging, &scratch, &protected, &[]),
+            &env,
+            &|_| true,
+        )
+        .unwrap();
+        let granted: Vec<String> = plan
+            .read_only
+            .grants
+            .iter()
+            .map(|g| g.path.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            granted.contains(
+                &r"D:\tools\rust\.rustup\toolchains\1.97.0-x86_64-pc-windows-msvc".to_string()
+            ),
+            "the toolchain on PATH is not readable: {granted:?}"
+        );
+        for wrong in [
+            r"D:\tools\rust\.rustup\toolchains",
+            r"C:\Windows\system32",
+            r"E:\other\toolchains\nightly",
+        ] {
+            assert!(
+                !granted.iter().any(|g| g.eq_ignore_ascii_case(wrong)),
+                "{wrong} must not be granted: {granted:?}"
+            );
+        }
+        assert!(
+            plan.read_only
+                .skipped
+                .iter()
+                .any(|(p, _)| p.to_string_lossy().contains(r".ssh\toolchains\x")),
+            "a toolchain-shaped PATH entry inside a credential store is refused and reported"
         );
     }
 
