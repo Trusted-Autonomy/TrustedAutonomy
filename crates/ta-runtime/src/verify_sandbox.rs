@@ -526,6 +526,57 @@ fn toolchain_dirs_in(
     out
 }
 
+/// The sysroot of the compiler a Rust project's command will run: `rustc --print sysroot`
+/// evaluated on the host, as the user and with the prefetch's environment, before the
+/// container starts. `None` when this is not a Rust project or the question has no answer;
+/// it only ever adds a read grant, so a missing answer leaves the other grants as they are.
+fn host_rust_sysroot(req: &VerifyRequest<'_>) -> Option<PathBuf> {
+    if !is_rust_project(req.staging) {
+        return None;
+    }
+    let env: HashMap<String, String> = req
+        .inherited_env
+        .iter()
+        .filter(|(k, _)| is_prefetch_env_allowed(k, cfg!(windows)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let path = env.get("PATH")?;
+    let rustc = which::which_in("rustc", Some(path), req.staging).ok()?;
+    let mut child = Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .env_clear()
+        .envs(&env)
+        .current_dir(req.staging)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // One short line and no progress to watch, so this is a flat bound (a rustup proxy that
+    // starts installing a missing toolchain must not stall the verification).
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!(
+                    rustc = %rustc.display(),
+                    "`rustc --print sysroot` did not finish within 60s; the toolchain is granted from the environment only"
+                );
+                return None;
+            }
+        }
+    }
+    let mut line = String::new();
+    child.stdout.take()?.read_to_string(&mut line).ok()?;
+    let dir = PathBuf::from(line.trim());
+    (!line.trim().is_empty() && dir.is_dir()).then_some(dir)
+}
+
 /// How the sandboxed command reaches the egress proxy.
 #[derive(Debug, Clone)]
 pub(crate) struct EgressRoute {
@@ -1063,10 +1114,17 @@ fn run_sandboxed_windows(req: &VerifyRequest<'_>, extras: &mut VerifyExtras<'_>)
     };
 
     let protected = protected_paths(&wreq);
-    let toolchain_homes: Vec<(String, PathBuf)> = toolchain_dirs(&wreq)
+    // The toolchain homes the environment names, plus the one toolchain the command will
+    // actually run: its sysroot, asked of the host's own `rustc` before the container starts.
+    // Granted read-only (and execute) as that one directory, never its parent, and refused
+    // like any other grant when it falls under a protected path.
+    let mut toolchain_homes: Vec<(String, PathBuf)> = toolchain_dirs(&wreq)
         .into_iter()
         .map(|(var, dir)| (var, canon(&dir)))
         .collect();
+    if let Some(sysroot) = host_rust_sysroot(&wreq) {
+        toolchain_homes.push(("RUSTC_SYSROOT".to_string(), canon(&sysroot)));
+    }
     let plan = match plan_verify_container(
         &VerifyContainerInput {
             staging: &staging,
@@ -2906,6 +2964,42 @@ mod tests {
     fn make_rust_project(w: &World) {
         std::fs::write(w.staging.join("Cargo.toml"), "[package]\nname = \"t\"\n").unwrap();
         std::fs::write(w.staging.join("Cargo.lock"), "version = 3\n").unwrap();
+    }
+
+    /// The grant comes from what the host's own `rustc` reports, not from a guess at a
+    /// directory: the answer is used only when it is an existing directory, and a failing
+    /// or non-Rust-project question grants nothing.
+    #[cfg(unix)]
+    #[test]
+    fn the_toolchain_grant_follows_the_host_rustc_sysroot() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = world();
+        let sysroot = w.outside.join("toolchains").join("stable-x");
+        std::fs::create_dir_all(&sysroot).unwrap();
+        let bin = w.outside.join("rbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let write_rustc = |body: &str| {
+            let p = bin.join("rustc");
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let mut env = w.env.clone();
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+
+        // Not a Rust project: nothing is run and nothing is granted.
+        write_rustc(&format!("echo '{}'", sysroot.display()));
+        let mut req = request(&w, "true", 5);
+        req.inherited_env = &env;
+        assert_eq!(host_rust_sysroot(&req), None);
+
+        make_rust_project(&w);
+        assert_eq!(host_rust_sysroot(&req), Some(sysroot.clone()));
+
+        // An answer that is not a directory, or a compiler that fails, grants nothing.
+        write_rustc("echo /definitely/not/a/directory");
+        assert_eq!(host_rust_sysroot(&req), None);
+        write_rustc(&format!("echo '{}'; exit 1", sysroot.display()));
+        assert_eq!(host_rust_sysroot(&req), None);
     }
 
     #[cfg(unix)]

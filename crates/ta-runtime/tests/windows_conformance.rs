@@ -1981,8 +1981,11 @@ fn verify_prefetch_vendors_outside_and_builds_offline_inside() {
     };
     let text = tail(&out);
     if !(out.passed() && text.contains("test result: ok. 1 passed")) {
-        // Say what the container can run, so one CI round names the cause: where
-        // `cargo` and `rustc` resolve, and whether the toolchain's own compiler starts.
+        // Say what the container can run, so one CI round names the cause. The probe goes
+        // through the SAME call as the real run (prefetch on: the same plan, the same
+        // environment, the scratch CARGO_HOME), so a difference between the two is not
+        // hidden. It shows the toolchain's compiler started directly and by plain name, the
+        // permissions on that file, and the failing step reproduced through cargo.
         let sysroot = std::process::Command::new("rustc")
             .args(["--print", "sysroot"])
             .output()
@@ -1990,9 +1993,9 @@ fn verify_prefetch_vendors_outside_and_builds_offline_inside() {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
         let probe = format!(
-            r#"dir /A "{sysroot}\bin" & where cargo & where rustc & echo PATH=%PATH% & echo RUSTUP_HOME=%RUSTUP_HOME% CARGO_HOME=%CARGO_HOME% RUSTUP_TOOLCHAIN=%RUSTUP_TOOLCHAIN% & "{sysroot}\bin\rustc.exe" -vV & rustc -vV & cargo --version"#
+            r#"echo CARGO_HOME=%CARGO_HOME% RUSTUP_HOME=%RUSTUP_HOME% RUSTUP_TOOLCHAIN=%RUSTUP_TOOLCHAIN% & "{sysroot}\bin\rustc.exe" -vV & rustc -vV & icacls "{sysroot}\bin\rustc.exe" & icacls "{sysroot}\bin\cargo.exe" & cargo --version & cargo rustc --offline --locked --lib -- -vV"#
         );
-        let probed = verify_with(&w, &probe, limits, false, &["CARGO_TARGET_DIR"]);
+        let probed = verify_with(&w, &probe, limits, true, &["CARGO_TARGET_DIR"]);
         panic!(
             "`cargo test --locked --offline` did not pass in the verification container after the \
              prefetch vendored its dependencies: {out:?}\nWhat the container can run (host \
