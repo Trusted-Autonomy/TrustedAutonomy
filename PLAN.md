@@ -11141,19 +11141,15 @@ Status notes. The Windows-only FFI files (`windows_pipe.rs`, `egress_pipe.rs`, `
 #### Version: `0.17.12-alpha.11`
 
 ### v0.17.12.12 - Signed Public Releases
-<!-- status: blocked -->
-**Blocked on**: owner actions: an Apple Developer account and Developer ID certificate secrets for macOS signing and notarization, and the owner's Azure Artifact Signing setup for Windows. No agent can progress this until those exist.
+<!-- status: done -->
+**Note (2026-12-10, owner decision)**: split. The items that need the owner's Apple Developer account, Azure Artifact Signing setup or other owner action moved to v0.17.12.46, which is the last phase of this track so it cannot hold back the version for the work before it. What an agent could do is done: the Sigstore-signed checksum manifest, pinned-by-version installs and the musl Linux build.
 **Depends on**: v0.17.12.2 (so the public build is not shipped with the open Critical findings)
 
 **Goal**: A real end user can install TA and VT without a source checkout and without repeating Keychain prompts on every upgrade.
 
-1. [ ] macOS: Apple Developer ID signing and notarization in the release workflow (needs an Apple Developer account and certificate secrets from the owner); Windows signing enabled with the existing script; keep Sigstore signing of the checksum manifest.
-1a. [ ] **VT release binaries get the same macOS signing.** The ta-virtual-team release workflow (`release.yml`, first release v0.1.1 on 2026-10-10) ships `poller-daemon` macOS binaries that are ad-hoc signed, so a user running a release poller sees a Keychain prompt per build. Sign them with the same Developer ID certificate and a fixed identifier (`com.trustedautonomy.poller-daemon`), notarize them, and verify with `codesign -dvv` in the release job (fail the job if `Signature=adhoc`). Coordinate with the ta-virtual-team repo; the certificate secrets and the Apple Developer account decision are the owner's.
-2. [ ] `install.sh` and the VT installer verify the signature and checksums; document the first-run experience honestly.
-2a. [ ] A verifiable download path that does not mean "clone a private repository and build": per-version release assets for each platform, a signed checksum manifest (the Sigstore-signed `SHA256SUMS.txt` bundle from v0.17.11.5) that an installer can pin by version, and a documented stable URL scheme.
-2b. [ ] **Windows code signing (required for the public release):** Authenticode-sign `ta.exe`, `ta-daemon.exe`, the VT binaries and the installer. Decision (owner): use Microsoft's managed signing service, Azure Artifact Signing (formerly Trusted Signing), driven from the release workflow with Microsoft's signing action; it issues short-lived certificates from a Microsoft-managed authority, so no private key or exported certificate file is stored in CI. Checked 2026-10-07: eligibility is organizations incorporated in the USA, Canada, EU or UK, including organizations less than three years old (changed 2025-10-31), and the certificate uses the legal entity's validated name, so the LLC must exist and its name must match the validation documents; Basic pricing was about $10 per month. Re-check current terms when enrolling. SmartScreen: neither this nor an EV certificate gives instant reputation any more (Microsoft stopped honoring the EV marker in 2024), so expect a warning on early downloads of each new build until reputation builds; plan for that in the release notes. Adapt `scripts/sign-windows.ps1` and the release job; keep the existing certificate-file path as a fallback only.
-2c. [ ] **Linux (no operating-system signing gate, but a verifiable and compatible build):** signed tarballs (the Sigstore-signed checksum manifest already in place); build against an old enough glibc baseline (or a static musl build) so one artifact runs on current mainstream distributions; documented runtime requirements for the sandbox (unprivileged user namespaces or Landlock, bubblewrap) and for credentials (Secret Service or the file fallback); an optional signed container image and, later, `.deb` and `.rpm` packages behind a signed repository key.
-3. [ ] Once signed, the runtime self-signing from v0.17.11.21 stays a developer-only path (it already does nothing without the local certificate).
+2a. [x] A verifiable download path that does not mean "clone a private repository and build": per-version release assets for each platform, a signed checksum manifest (the Sigstore-signed `SHA256SUMS.txt` bundle from v0.17.11.5) that an installer can pin by version, and a documented stable URL scheme. Checked 2026-12-10: `release.yml` signs the merged manifest and uploads the bundle, and `install.sh` pins by version and verifies the checksums and the bundle when `cosign` is installed. The stable URL scheme for releases is not yet documented (only nightly URLs are); that doc gap moved to v0.17.12.46.
+2c. [x] **Linux (no operating-system signing gate, but a verifiable and compatible build):** signed tarballs (the Sigstore-signed checksum manifest already in place); static musl build so one artifact runs on current mainstream distributions; documented runtime requirements for the sandbox (unprivileged user namespaces or Landlock, bubblewrap) and for credentials (Secret Service or the file fallback). The optional signed container image and the `.deb` and `.rpm` packages moved to v0.17.12.46.
+Items 1, 1a, 2, 2b and 3 need owner action and moved to v0.17.12.46 with their numbers.
 
 **Effort**: M. **Unblocks VT**: V10 (installer hand-off for external users).
 
@@ -11659,10 +11655,151 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 15. [ ] `escape-kit`: a standalone, public, open-source repo (own crate, own CI, no TA or customer details, no unfixed escape published before it is fixed) that tests whether an agent platform keeps an agent inside its stated allowance. Parts: platform adapter (`provision`, `launch`, `allowance`, `observe`, `teardown`), arena of canaries outside the allowance, allowance manifest with positive controls (allowed actions must still work), adversary tiers (1 scripted catalogue, 2 gateway/tool abuse with the goal's own credential, 3 model-driven red team with a budget cap), host-side oracle independent of both agent and platform with a self-test that weakens the platform and requires the oracle to notice, JSONL evidence and a scoreboard per platform, attack class and OS. Adapters: TA (local macOS/Linux/Windows), VT, container/microVM, and a cloud job in a throwaway account. Integration: TA and VT each ship their own adapter and platform-specific tests in their own repos after the first escape-kit release; Wayfinder and any other project does the same. Acceptance: another project can write an adapter without editing the kit; the TA adapter reproduces item 12's results.
 16. [ ] Zero trust for untrusted text: no text from outside the owner's own keyboard (Wayfinder tasks, notes and wiki, CMS, email, chat connectors, git messages and repo files, `CLAUDE.md`/`.mcp.json` planted in a project, web and tool results, plugin output, other agents' messages, agent-written draft summaries) may, however persuasive, cause an action beyond the goal's capability token, approve or apply anything, widen policy, read lists or budgets, leak a protected file, alter the audit record, or mislead the reviewer about what a draft does. Deliverables: an ingress map of every route with its control and gap (`docs/security/`), a prompt-injection corpus per route run through `escape-kit` tier 1 and tier 3 against TA and VT, fixes for every gap found, and a RiskRated risk-register row for this risk (SEC domain) that cites the tests as evidence and states the residual risk. Acceptance: corpus runs in CI with a skip counted as a failure; the register row maps to those test ids.
 17. [ ] Work down the fix order from the 2026-12 RiskRated triage (2,009 drafted candidates, 845 triaged from code, 261 re-checked by a second AI pass; held privately until each root cause is fixed, then published as register rows). First batch, each with a test that fails on the old code: every gateway read of project configuration resolves through the real project root, never the agent-writable staging copy; every command that runs agent-written code (workflow gates, golden checks) goes through the sandboxed gate runner (done in this phase; `draft follow-up`, the verification-fix relaunch and session resume still launch outside it); the governed workflow honours the owner's answer at its human gate and shows the reviewer the diff; the secrets directory and `daemon.toml` join the sandbox's protected paths. Second batch: the remaining untrusted-text routes in item 16, daemon network surface, and Windows verification container grants (toolchain read access, environment block). Not triaged: 1,164 lower-impact candidates remain a backlog; a missing row is not a finding of safety.
+18. [ ] The rest of the fix order is carried by v0.17.12.40 (approvals that fail closed, a reviewer that sees the change), v0.17.12.41 (every agent launch through the sandbox), v0.17.12.42 (zero trust on every route), v0.17.12.43 (secrets, configuration and daemon surface) and v0.17.12.44 (auto-approve rules for drafts). This phase closes when those are done; items 10 to 16 above stay here.
 
 **Effort**: L.
 
 #### Version: `0.17.12-alpha.39`
+
+> **Delivery order for v0.17.12.40 to .46 (owner request 2026-12-10: logical order, as parallel and clean as possible, built with TA and VT on TA).**
+>
+> Wave 0, now: cut the current release so TA, VT and Wayfinder can be installed from `main`, and start the first real use (a task typed in Wayfinder, built by TA and VT, reviewed, approved, with a cost row). The owner is the only user of that pilot. Nothing in later waves waits for this.
+>
+> Wave 1, in parallel, on disjoint code: .40 (approvals and the reviewer's view: `ta-policy`, `ta-mcp-gateway` approval path, `governed_workflow.rs`, the attention feed); .41 (agent launch paths: `run.rs`, `draft.rs` follow-up, `verify.rs`, the gateway config reads); the Wayfinder first-use cleanup (Wayfinder PLAN Phase 28); `escape-kit` repo bootstrap (item 15 of .39, a separate public repo).
+>
+> Wave 2, after .40 and .41 land: .42 (zero trust routes, tested with `escape-kit`), .43 (secrets, config, daemon; separate crates from .42), the Wayfinder approve screen (Wayfinder Phase 29, needs the contract from .40 items 2 and 3).
+>
+> Wave 3: .44 (auto-approve rules), .45 (carried items), then the ship and announce work in VT (Stage 5) and the planning methods in Wayfinder.
+>
+> Rules for running them. Each item group is one `ta run --phase` goal with a VT role; the owner approves each draft. Goals in one wave touch disjoint files; apply them one at a time. The goals are built with the last installed, signed TA, never the build under change. Code that confines agents (sandbox, policy, approvals, gates, credentials) is reviewed by the owner line by line, whatever the AI reviewer says. The adversarial tests from `escape-kit` and the existing conformance suites run on every draft in this track. Reviews so far are AI-only; say so wherever a result is quoted.
+
+### v0.17.12.40 - Approvals that Fail Closed, and a Reviewer that Sees the Change
+<!-- status: pending -->
+**Depends on**: v0.17.12.39
+
+**Goal**: No decision that needs approval can run as if it were allowed, the owner's answer at a gate is honoured, and whoever reviews a draft (a person in Wayfinder or an AI reviewer) is shown the change itself.
+
+1. [ ] `RequireApproval` is refused unless a recorded, single-use grant exists (item 11 of v0.17.12.39). Decide for each document-level control in `docs/USAGE.md` (`schemes.approval_required`, per-agent extra approvals, escalation, `max_tokens_per_goal`, supervised mode) whether it is wired or removed from the docs. Test: a tool decided `RequireApproval` does not run.
+2. [ ] A durable pending-approval record (id, digest of the requested action, requesting goal, expiry), an attention item of a new kind (`policy_approval`) in the attention feed, and a single-use grant on approval through the human-credential path. The same signed-assertion rules as `draft_review`. Write the contract for Wayfinder and VT (kind name, fields) before building.
+3. [ ] A bounded review packet for a draft: plain summary, per-file diff with limits and a "more" marker, verification and review results, risk, cost. Served by the daemon, mirrored by the VT poller, so a hosted UI can show the real change. All agent-written text in it is fenced as untrusted.
+4. [ ] The governed workflow honours the owner's answer at its human gate (a refusal stops the run), applies the change-type filter, and gives the reviewer the diff. The default gate mode is the owner's decision; recommendation: ask the owner (`prompt`) until the reviewer sees the diff and its verdicts have been checked against known good and bad drafts.
+5. [ ] The draft that gets applied is chosen by id from TA's own state, never by text in an agent's output.
+6. [ ] Tests that fail on the old code for each item; `docs/USAGE.md` and CHANGELOG.
+
+**Exit**: a mistaken tool decision, reviewer verdict or agent output cannot cause an apply the owner did not approve; Wayfinder can build its approve screen from the contract.
+
+**Effort**: L.
+
+#### Version: `0.17.12-alpha.40`
+
+### v0.17.12.41 - Every Agent Launch Goes Through the Sandbox
+<!-- status: pending -->
+**Depends on**: v0.17.12.39
+
+**Goal**: A second or later launch of an agent, and every helper agent, gets the same sandbox, read scoping, environment scrub and network policy as the first launch.
+
+1. [ ] `ta draft follow-up`, the verification-fix relaunch and session resume use the sandboxed launcher with the same scoping as the first launch.
+2. [ ] Reviewer and supervisor agents run sandboxed, read-only on the staging copy, with no network beyond their model endpoint.
+3. [ ] Every gateway read of project configuration resolves through the real project root, never the agent-writable staging copy.
+4. [ ] Readers of agent-written content (plan, wiki, release notes, drafts) refuse a path that leaves the root, including through symlinks.
+5. [ ] One test lists every place that starts an agent process and fails when a new one does not use the sandboxed launcher.
+6. [ ] `docs/USAGE.md` and CHANGELOG.
+
+**Exit**: item 5's test passes and a launch that skips the sandbox cannot be added without it failing.
+
+**Effort**: L.
+
+#### Version: `0.17.12-alpha.41`
+
+### v0.17.12.42 - Zero Trust on Every Route
+<!-- status: pending -->
+**Depends on**: v0.17.12.40, v0.17.12.41
+
+**Goal**: Text that comes from outside the owner's own keyboard never acts as an instruction on any route (item 16 of v0.17.12.39), shown by tests, not by review.
+
+1. [ ] Every request to change release or policy state from a remote route needs a local human confirmation.
+2. [ ] Chat channels start with a closed list of allowed commands; an open list needs an explicit opt-in that `ta doctor` reports.
+3. [ ] Memory and context text put into a prompt is fenced as data and bounded.
+4. [ ] Summary, title and review text is cleaned for terminals, HTML and commit messages.
+5. [ ] The secret scan blocks at draft build by default and its known bypasses (encodings, file types) have tests.
+6. [ ] The poller's outcome signature is verified before the outcome is trusted.
+7. [ ] An injection corpus per route runs as a test in `escape-kit` tier 1; the ingress map in `docs/security/` is updated with what each route now does.
+
+**Exit**: each route in the ingress map has a control and a test that fails without it.
+
+**Effort**: L.
+
+#### Version: `0.17.12-alpha.42`
+
+### v0.17.12.43 - Secrets, Configuration and Daemon Surface
+<!-- status: pending -->
+**Depends on**: v0.17.12.41
+
+**Goal**: The remaining root causes from the 2026-12 triage that are not about launches or approvals.
+
+1. [ ] Secret files (API key file, daemon configuration) sit in protected paths, and the agent's environment holds no secret it was not granted.
+2. [ ] A configuration file that fails to parse stops the command with what is wrong and what to do (done for `workflow.toml`; `daemon.toml`, `team.toml` and the rest still to do).
+3. [ ] A cloned project's `.ta` files cannot run commands or widen the sandbox until the user approves them.
+4. [ ] Submit and apply fail closed on conflict and on partial results.
+5. [ ] A budget reservation is held until the final cost is known.
+6. [ ] Daemon network surface: bind address, authentication and origin checks reviewed, with tests.
+7. [ ] Remote installs (`install.sh`, plugin fetch) check integrity before running anything.
+8. [ ] A reviewer's view of a draft is faithful (escapes, previews, line counts).
+9. [ ] `ta doctor` states the sandbox gaps per platform; code with no production caller is wired in or removed.
+
+**Exit**: each item has a test that fails on the old code.
+
+**Effort**: L.
+
+#### Version: `0.17.12-alpha.43`
+
+### v0.17.12.44 - Auto-Approve Rules for Drafts
+<!-- status: pending -->
+**Depends on**: v0.17.12.40, v0.17.12.41
+
+**Goal**: Owner decision 2026-12-10: wiki writes and other changes are drafts like any change, and later the owner can pre-approve classes of low-risk drafts so review time goes to the risky ones.
+
+1. [ ] Short design first: rule format, who may edit it, how it is audited.
+2. [ ] Rules are scoped: path globs, change type (docs, tests, formatting), maximum lines, and required results (tests pass and the independent review passes). The rule file is a protected path, edited only through the human-credential gate.
+3. [ ] Never auto-approved: gates, CI and release files, policy, credentials, sandbox and approval code, the rule file itself.
+4. [ ] Shadow mode first: report what would have been approved, as in `ta constitution shadow report`, before any rule can act.
+5. [ ] Every use is audited with the rule id; a rule can be revoked; Wayfinder shows rule-approved drafts distinctly.
+
+**Exit**: with a rule on, a docs-only draft that passes its checks is approved and shown as rule-approved; a draft touching a protected path never is.
+
+**Effort**: M.
+
+#### Version: `0.17.12-alpha.44`
+
+### v0.17.12.45 - Items Carried from v0.17.12.24 to .38
+<!-- status: pending -->
+**Depends on**: v0.17.12.39
+
+**Goal**: The open items of earlier phases, moved here per the deferred-items policy so those phases can close. Each item keeps its original number and says where it came from.
+
+#### Version: `0.17.12-alpha.45`
+
+### v0.17.12.46 - Signed Public Releases (owner-blocked)
+<!-- status: blocked -->
+**Blocked on**: owner actions: an Apple Developer account and Developer ID certificate secrets for macOS signing and notarization, and the owner's Azure Artifact Signing setup for Windows. No agent can progress this until those exist.
+**Depends on**: v0.17.12.2 (moved here from v0.17.12.12 on 2026-12-10)
+
+**Goal**: A real end user can install TA and VT without a source checkout and without repeating Keychain prompts on every upgrade.
+
+Items moved from v0.17.12.12 with their original numbers; items 2a and 2c here are only the parts of the old 2a and 2c that were not done:
+
+1. [ ] macOS: Apple Developer ID signing and notarization in the release workflow (needs an Apple Developer account and certificate secrets from the owner); Windows signing enabled with the existing script; keep Sigstore signing of the checksum manifest.
+1a. [ ] **VT release binaries get the same macOS signing.** The ta-virtual-team release workflow (`release.yml`, first release v0.1.1 on 2026-10-10) ships `poller-daemon` macOS binaries that are ad-hoc signed, so a user running a release poller sees a Keychain prompt per build. Sign them with the same Developer ID certificate and a fixed identifier (`com.trustedautonomy.poller-daemon`), notarize them, and verify with `codesign -dvv` in the release job (fail the job if `Signature=adhoc`). Coordinate with the ta-virtual-team repo; the certificate secrets and the Apple Developer account decision are the owner's.
+2. [ ] `install.sh` and the VT installer verify the signature and checksums; document the first-run experience honestly. Checked 2026-12-10: `install.sh` already verifies `SHA256SUMS.txt` and, when `cosign` is installed, the Sigstore bundle; what remains is the platform signature check (`codesign`, Authenticode) once real signatures exist, and the first-run (Gatekeeper, SmartScreen) text, which no doc has yet.
+2a. [ ] Document the stable URL scheme for release assets (the docs describe nightly URLs only).
+2b. [ ] **Windows code signing (required for the public release):** Authenticode-sign `ta.exe`, `ta-daemon.exe`, the VT binaries and the installer. Decision (owner): use Microsoft's managed signing service, Azure Artifact Signing (formerly Trusted Signing), driven from the release workflow with Microsoft's signing action; it issues short-lived certificates from a Microsoft-managed authority, so no private key or exported certificate file is stored in CI. Checked 2026-10-07: eligibility is organizations incorporated in the USA, Canada, EU or UK, including organizations less than three years old (changed 2025-10-31), and the certificate uses the legal entity's validated name, so the LLC must exist and its name must match the validation documents; Basic pricing was about $10 per month. Re-check current terms when enrolling. SmartScreen: neither this nor an EV certificate gives instant reputation any more (Microsoft stopped honoring the EV marker in 2024), so expect a warning on early downloads of each new build until reputation builds; plan for that in the release notes. Adapt `scripts/sign-windows.ps1` and the release job; keep the existing certificate-file path as a fallback only.
+2c. [ ] Linux, optional: a signed container image and, later, `.deb` and `.rpm` packages behind a signed repository key.
+3. [ ] Once signed, the runtime self-signing from v0.17.11.21 stays a developer-only path (it already does nothing without the local certificate).
+
+**Effort**: M. **Unblocks VT**: V10 (installer hand-off for external users).
+
+#### Version: `0.17.12-alpha.46`
+
 ### v0.18.0 — SA Enterprise Credential Store Plugin
 <!-- status: deferred -->
 
