@@ -693,6 +693,24 @@ pub fn plan_toolchain_grants(
         }
         plan.grants.push(c);
     }
+    // A grant inside another grant adds nothing: the outer entry is inheritable and
+    // already reaches it. Each grant is a read-modify-write of a DACL plus a walk of the
+    // whole tree below it (`.rustup` is hundreds of megabytes), and each is revoked the
+    // same way afterwards, so overlapping ones (`.rustup`, `.rustup\toolchains`, one
+    // toolchain) cost three walks and leave nested entries that can outlive a revoke.
+    let folded: Vec<String> = plan
+        .grants
+        .iter()
+        .map(|g| fold_path(&g.path.to_string_lossy()))
+        .collect();
+    let mut index = 0;
+    plan.grants.retain(|_| {
+        let me = &folded[index];
+        index += 1;
+        !folded
+            .iter()
+            .any(|other| other != me && is_ancestor_or_equal(other, me))
+    });
     plan
 }
 
@@ -2721,6 +2739,54 @@ mod tests {
                 .iter()
                 .any(|(p, _)| p.to_string_lossy().contains(r".ssh\toolchains\x")),
             "a toolchain-shaped PATH entry inside a credential store is refused and reported"
+        );
+    }
+
+    /// `.rustup`, `.rustup\toolchains` and one toolchain inside it are three overlapping
+    /// grants for one need. Only the outermost is applied: the others cost a tree walk
+    /// each and, being nested, can leave entries behind when revoked. A grant outside
+    /// them, and one that merely shares a name prefix, stay.
+    #[test]
+    fn overlapping_toolchain_grants_collapse_to_the_outermost() {
+        let protected = win_protected();
+        let env = env_of(&[("USERPROFILE", r"C:\Users\me")]);
+        let extra = |p: &str| ToolchainGrant {
+            path: PathBuf::from(p),
+            reason: "test".to_string(),
+        };
+        let plan = plan_toolchain_grants(
+            &env,
+            &[
+                extra(r"C:\Users\me\.rustup\toolchains\1.97.0-x86_64-pc-windows-msvc"),
+                extra(r"C:\Users\me\.rustup"),
+                extra(r"C:\Users\me\.rustup-other"),
+                extra(r"D:\tools\rust"),
+            ],
+            &[],
+            &protected,
+            &|_| true,
+        );
+        let granted: Vec<String> = plan
+            .grants
+            .iter()
+            .map(|g| g.path.to_string_lossy().to_lowercase())
+            .collect();
+        for kept in [
+            r"c:\users\me\.cargo\bin",
+            r"c:\users\me\.rustup",
+            r"c:\users\me\.rustup-other",
+            r"d:\tools\rust",
+        ] {
+            assert!(
+                granted.iter().any(|g| g == kept),
+                "{kept} lost: {granted:?}"
+            );
+        }
+        assert!(
+            !granted
+                .iter()
+                .any(|g| g.starts_with(r"c:\users\me\.rustup\")),
+            "a grant inside .rustup stayed: {granted:?}"
         );
     }
 

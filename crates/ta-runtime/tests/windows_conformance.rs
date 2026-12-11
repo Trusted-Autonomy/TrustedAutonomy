@@ -1981,25 +1981,68 @@ fn verify_prefetch_vendors_outside_and_builds_offline_inside() {
     };
     let text = tail(&out);
     if !(out.passed() && text.contains("test result: ok. 1 passed")) {
-        // Say what the container can run, so one CI round names the cause. The probe goes
-        // through the SAME call as the real run (prefetch on: the same plan, the same
-        // environment, the scratch CARGO_HOME), so a difference between the two is not
-        // hidden. It shows the toolchain's compiler started directly and by plain name, the
-        // permissions on that file, and the failing step reproduced through cargo.
+        // Say what the container can run, so one CI round names the cause. Every probe goes
+        // through the SAME call as the real run (prefetch on: the same plan, environment and
+        // scratch CARGO_HOME), one command each so no output is cut off, and a failed one
+        // carries the sandbox's own file-access report (grants applied, refused, host
+        // sysroot). What differs between them is WHO starts the compiler: cmd.exe, the
+        // rustup proxy, a Rust program (cargo), PowerShell. The file's permissions are
+        // printed too.
         let sysroot = std::process::Command::new("rustc")
             .args(["--print", "sysroot"])
             .output()
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
-        let probe = format!(
-            r#"echo CARGO_HOME=%CARGO_HOME% RUSTUP_HOME=%RUSTUP_HOME% RUSTUP_TOOLCHAIN=%RUSTUP_TOOLCHAIN% & "{sysroot}\bin\rustc.exe" -vV & rustc -vV & icacls "{sysroot}\bin\rustc.exe" & icacls "{sysroot}\bin\cargo.exe" & cargo --version & cargo rustc --offline --locked --lib -- -vV"#
-        );
-        let probed = verify_with(&w, &probe, limits, true, &["CARGO_TARGET_DIR"]);
+        let cargo_bin = std::env::var("CARGO_HOME")
+            .or_else(|_| std::env::var("USERPROFILE").map(|p| format!(r"{p}\.cargo")))
+            .unwrap_or_default();
+        let probes: Vec<(&str, String)> = vec![
+            (
+                "environment",
+                "echo CARGO_HOME=%CARGO_HOME% RUSTUP_HOME=%RUSTUP_HOME% \
+                 RUSTUP_TOOLCHAIN=%RUSTUP_TOOLCHAIN% USERPROFILE=%USERPROFILE%"
+                    .to_string(),
+            ),
+            (
+                "cmd starts the toolchain rustc.exe by full path",
+                format!(r#""{sysroot}\bin\rustc.exe" -vV"#),
+            ),
+            ("cmd starts rustc by name", "rustc -vV".to_string()),
+            (
+                "cmd starts the rustup proxy rustc.exe (which starts the toolchain's)",
+                format!(r#""{cargo_bin}\bin\rustc.exe" -vV"#),
+            ),
+            (
+                "PowerShell starts the toolchain rustc.exe",
+                format!(r#"powershell -NoProfile -Command "& '{sysroot}\bin\rustc.exe' -vV""#),
+            ),
+            (
+                "the toolchain cargo.exe runs rustc (the failing step)",
+                format!(r#""{sysroot}\bin\cargo.exe" rustc --offline --locked --lib -- -vV"#),
+            ),
+            (
+                "cargo by name runs rustc",
+                "cargo rustc --offline --locked --lib -- -vV".to_string(),
+            ),
+            (
+                "permissions of the toolchain's rustc.exe",
+                format!(r#"icacls "{sysroot}\bin\rustc.exe""#),
+            ),
+            (
+                "permissions of the toolchain's bin directory",
+                format!(r#"icacls "{sysroot}\bin" /Q"#),
+            ),
+        ];
+        let mut report = String::new();
+        for (what, command) in &probes {
+            let probed = verify_with(&w, command, limits, true, &["CARGO_TARGET_DIR"]);
+            report.push_str(&format!("\n--- {what}: {command}\n{probed:?}\n"));
+        }
         panic!(
             "`cargo test --locked --offline` did not pass in the verification container after the \
-             prefetch vendored its dependencies: {out:?}\nWhat the container can run (host \
-             sysroot {sysroot}): {probed:?}"
+             prefetch vendored its dependencies: {out:?}\nHost sysroot {sysroot}. What the \
+             container can run:{report}"
         );
     }
     assert!(

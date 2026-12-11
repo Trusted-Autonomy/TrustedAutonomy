@@ -1206,14 +1206,18 @@ impl Drop for WindowsAppContainerGuard {
 #[cfg(target_os = "windows")]
 unsafe impl Send for WindowsAppContainerGuard {}
 
-/// Serialises changes to a drive root's DACL inside this process. Changing a DACL is
-/// read, merge, write, so two runs changing the SAME root at once would lose one of
-/// the two entries. Another process changing the same root at the same moment is not
-/// covered; the worst case is a missing entry (the command runs as it did before the
-/// grant existed) or a stale entry for a deleted container SID, which the ledger lets
-/// `ta doctor --fix` clear.
+/// Serialises every DACL change in this process. Changing a DACL is read, merge, write,
+/// so two changes to the SAME object (or to a parent and a child, whose inheritable
+/// entries propagate into each other) at once lose an entry: a grant that never takes
+/// effect, or a revoke that leaves an entry behind. Containers made by parallel runs in
+/// one process share the toolchain directories (`.rustup`, `.cargo\bin`), so without this
+/// a run could start without access to the toolchain, and entries of finished
+/// containers stayed on the toolchain files (16 stale entries of dead containers were
+/// seen on `cargo.exe` after a conformance run). Another PROCESS changing the same
+/// object at the same moment is not covered; the worst case is the same two outcomes,
+/// and the ledger lets `ta doctor --fix` clear a stale entry.
 #[cfg(target_os = "windows")]
-static VOLUME_ROOT_ACL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ACL_CHANGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Add (`SET_ACCESS`) or remove (`REVOKE_ACCESS`) an ACE for `container_sid` on
 /// `path`.
@@ -1224,8 +1228,7 @@ static VOLUME_ROOT_ACL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// which touches only the root's own DACL: a propagating write on a root would walk
 /// the whole volume, and an inheritable one would expose all of it. The root case is
 /// decided from the path alone, so a revoke (also after a crash, from the ledger)
-/// takes the same route as the grant did. Changes to a root hold
-/// `VOLUME_ROOT_ACL_LOCK`.
+/// takes the same route as the grant did. Every change holds `ACL_CHANGE_LOCK`.
 #[cfg(target_os = "windows")]
 fn change_path_access(
     path: &std::path::Path,
@@ -1238,11 +1241,9 @@ fn change_path_access(
     use std::ptr::null_mut;
 
     let root = crate::windows_policy::is_volume_root(&path.to_string_lossy());
-    let _root_lock = root.then(|| {
-        VOLUME_ROOT_ACL_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    });
+    let _acl_lock = ACL_CHANGE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut path_wide = path_to_wide(path);
 
     // Get the current DACL.

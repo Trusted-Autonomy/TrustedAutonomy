@@ -139,17 +139,11 @@ const WINDOWS_ENV_MACHINE: &[&str] = &[
     "INCLUDE",
     "LIB",
     "LIBPATH",
-    // Identity and profile names Windows PowerShell reads while it starts (module
-    // paths, the default drives, `$HOME`). None is a secret. Without them Windows
-    // PowerShell 5.1 in the container could not auto-load its cmdlets (Get-Date was
-    // "not recognized" until the host's whole environment was passed).
+    // Windows PowerShell 5.1 builds its module search path from this; without it the
+    // cmdlets (Get-Date, Write-Output) are "not recognized". The conformance bisect
+    // found it to be the only variable that matters. It is a list of install paths,
+    // not a secret.
     "PSModulePath",
-    "ALLUSERSPROFILE",
-    "PUBLIC",
-    "COMPUTERNAME",
-    "PROCESSOR_IDENTIFIER",
-    "PROCESSOR_LEVEL",
-    "PROCESSOR_REVISION",
 ];
 
 /// Per-user names the trusted dependency prefetch (which runs as the user, outside
@@ -577,6 +571,59 @@ fn host_rust_sysroot(req: &VerifyRequest<'_>) -> Option<PathBuf> {
     (!line.trim().is_empty() && dir.is_dir()).then_some(dir)
 }
 
+/// What the sandbox was allowed to read, for a failed Windows command: the read-only
+/// toolchain grants that were applied, the ones refused or that failed (with the reason),
+/// and what the host's `rustc` reported as its sysroot. A command that cannot start its
+/// compiler ("Access is denied") is otherwise a mystery, because the grants are logged
+/// only to the daemon log.
+fn access_report(
+    read_only: &crate::windows_policy::GrantPlan,
+    notes: &[String],
+    sysroot: Option<&Path>,
+) -> String {
+    let list = |paths: Vec<String>| {
+        if paths.is_empty() {
+            "none".to_string()
+        } else {
+            paths.join("; ")
+        }
+    };
+    let granted = list(
+        read_only
+            .grants
+            .iter()
+            .map(|g| g.path.display().to_string())
+            .collect(),
+    );
+    let refused = list(
+        read_only
+            .skipped
+            .iter()
+            .map(|(p, why)| format!("{} ({why})", p.display()))
+            .collect(),
+    );
+    let sysroot = sysroot.map_or("not reported by the host's rustc".to_string(), |p| {
+        p.display().to_string()
+    });
+    format!(
+        "[sandbox file access] read-only grants applied: {granted}. Refused: {refused}. \
+         Host rustc sysroot: {sysroot}. Setup notes: {}.",
+        list(notes.to_vec())
+    )
+}
+
+/// Add the sandbox's file-access report to the output of a command that failed, so the
+/// reader sees which directories the sandbox could read when the command died.
+fn with_access_report(outcome: VerifyOutcome, report: &str) -> VerifyOutcome {
+    match outcome {
+        VerifyOutcome::Failed { exit, output_tail } => VerifyOutcome::Failed {
+            exit,
+            output_tail: format!("{output_tail}\n{report}"),
+        },
+        other => other,
+    }
+}
+
 /// How the sandboxed command reaches the egress proxy.
 #[derive(Debug, Clone)]
 pub(crate) struct EgressRoute {
@@ -805,7 +852,16 @@ pub(crate) fn build_policy(
         deny_paths: deny,
         // Granted after the denies: staging lies inside the denied project `.ta`.
         goal_paths: vec![req.staging.to_path_buf(), scratch_home.to_path_buf()],
-        goal_read_files: Vec::new(),
+        // Staging lies under the project's `.ta`, so cargo walks up from it and reads the
+        // project's own `.cargo/config.toml`, which the project deny would otherwise turn
+        // into EPERM ("failed to read configuration file") and abort every cargo command.
+        // Read-only, only the files that exist, and the same content the staging copy
+        // already holds.
+        goal_read_files: [".cargo/config.toml", ".cargo/config"]
+            .iter()
+            .map(|rel| req.project_root.join(rel))
+            .filter(|p| p.is_file())
+            .collect(),
         unix_sockets: Vec::new(),
         egress_proxy_port: route.map(|r| r.port),
         egress_unix_socket: route.and_then(|r| r.unix_socket.clone()),
@@ -855,20 +911,10 @@ pub(crate) fn build_env_for(
     if windows {
         // Machine settings (no secrets) that MSVC and SDK discovery read, and the
         // per-user roots of tools that do not honour HOME, all inside the scratch dir.
-        for name in WINDOWS_ENV_MACHINE
-            .iter()
-            .chain(&["USERNAME", "USERDOMAIN"])
-        {
+        for name in WINDOWS_ENV_MACHINE {
             if let Some(v) = source.get(*name) {
                 env.insert((*name).to_string(), v.clone());
             }
-        }
-        // The user-profile variables that name the scratch home, so `~` and `$HOME`
-        // resolve there and not to nothing.
-        let home_text = scratch_home.to_string_lossy();
-        if home_text.as_bytes().get(1) == Some(&b':') {
-            env.insert("HOMEDRIVE".to_string(), home_text[..2].to_string());
-            env.insert("HOMEPATH".to_string(), home_text[2..].to_string());
         }
         for (name, rel) in [
             ("APPDATA", r"AppData\Roaming"),
@@ -1118,12 +1164,13 @@ fn run_sandboxed_windows(req: &VerifyRequest<'_>, extras: &mut VerifyExtras<'_>)
     // actually run: its sysroot, asked of the host's own `rustc` before the container starts.
     // Granted read-only (and execute) as that one directory, never its parent, and refused
     // like any other grant when it falls under a protected path.
+    let host_sysroot = host_rust_sysroot(&wreq);
     let mut toolchain_homes: Vec<(String, PathBuf)> = toolchain_dirs(&wreq)
         .into_iter()
         .map(|(var, dir)| (var, canon(&dir)))
         .collect();
-    if let Some(sysroot) = host_rust_sysroot(&wreq) {
-        toolchain_homes.push(("RUSTC_SYSROOT".to_string(), canon(&sysroot)));
+    if let Some(sysroot) = &host_sysroot {
+        toolchain_homes.push(("RUSTC_SYSROOT".to_string(), canon(sysroot)));
     }
     let plan = match plan_verify_container(
         &VerifyContainerInput {
@@ -1203,7 +1250,7 @@ fn run_sandboxed_windows(req: &VerifyRequest<'_>, extras: &mut VerifyExtras<'_>)
 
     // `container` was declared after `scratch`, so it is dropped first once this
     // returns: its access grants are revoked, then the scratch directory is removed.
-    run_process(
+    let outcome = run_process(
         Run {
             label: req.command,
             launch: Launch::Contained {
@@ -1217,6 +1264,10 @@ fn run_sandboxed_windows(req: &VerifyRequest<'_>, extras: &mut VerifyExtras<'_>)
             watch: &watch_dirs(&wreq, &scratch.dir),
         },
         extras,
+    );
+    with_access_report(
+        outcome,
+        &access_report(&plan.read_only, container.notes(), host_sysroot.as_deref()),
     )
 }
 
@@ -2582,6 +2633,39 @@ mod tests {
         assert_eq!(p.goal_paths, vec![w.staging.clone(), scratch]);
     }
 
+    /// Cargo reads `<project>/.cargo/config.toml` by walking up from staging (which lies
+    /// under the denied project `.ta`); without a read grant for the file every cargo
+    /// command aborts with EPERM. Only files that exist are listed, and only the file,
+    /// never the `.cargo` directory or the project.
+    #[test]
+    fn the_projects_cargo_config_files_are_readable_and_nothing_else_of_it() {
+        let w = world();
+        let scratch = w.outside.join("scratch");
+        let req = request(&w, "true", 5);
+        let p = build_policy(&req, SandboxProvider::MacosSandboxExec, &scratch, None);
+        assert!(p.goal_read_files.is_empty(), "{:?}", p.goal_read_files);
+
+        std::fs::create_dir_all(w.project.join(".cargo")).unwrap();
+        std::fs::write(w.project.join(".cargo/config.toml"), "[build]\n").unwrap();
+        let p = build_policy(&req, SandboxProvider::MacosSandboxExec, &scratch, None);
+        assert_eq!(
+            p.goal_read_files,
+            vec![w.project.join(".cargo/config.toml")]
+        );
+        assert!(p.deny_paths.contains(&w.project));
+        assert!(!p.goal_paths.contains(&w.project.join(".cargo")));
+
+        std::fs::write(w.project.join(".cargo/config"), "[build]\n").unwrap();
+        let p = build_policy(&req, SandboxProvider::LinuxBwrap, &scratch, None);
+        assert_eq!(
+            p.goal_read_files,
+            vec![
+                w.project.join(".cargo/config.toml"),
+                w.project.join(".cargo/config")
+            ]
+        );
+    }
+
     fn hosts(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -3526,6 +3610,108 @@ mod tests {
         assert!(!env.contains_key("Path"));
         assert!(!env.contains_key("APPDATA"));
         assert_eq!(env["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin");
+    }
+
+    /// A Windows command that dies because it could not start the compiler must say which
+    /// directories the sandbox could read and which grants were refused and why; only a
+    /// failure carries it, a pass or a timeout keeps its own output.
+    #[test]
+    fn a_failed_windows_command_carries_the_sandbox_file_access_report() {
+        use crate::windows_policy::{GrantPlan, ToolchainGrant};
+        let plan = GrantPlan {
+            grants: vec![ToolchainGrant {
+                path: PathBuf::from(r"C:\Users\me\.rustup"),
+                reason: "Rust toolchain".to_string(),
+            }],
+            skipped: vec![(
+                PathBuf::from(r"C:\Users\me\.cargo"),
+                "contains a protected path".to_string(),
+            )],
+        };
+        let notes = vec!["toolchain read grant failed: x (Win32 error 5)".to_string()];
+        let report = access_report(&plan, &notes, Some(Path::new(r"C:\Users\me\.rustup\t")));
+        let failed = with_access_report(
+            VerifyOutcome::Failed {
+                exit: Some(101),
+                output_tail: "rustc.exe: Access is denied".to_string(),
+            },
+            &report,
+        );
+        let VerifyOutcome::Failed { output_tail, .. } = failed else {
+            panic!("a failure stays a failure");
+        };
+        for needle in [
+            "Access is denied",
+            r"applied: C:\Users\me\.rustup.",
+            r"C:\Users\me\.cargo (contains a protected path)",
+            r"sysroot: C:\Users\me\.rustup\t.",
+            "toolchain read grant failed",
+        ] {
+            assert!(
+                output_tail.contains(needle),
+                "{needle} missing: {output_tail}"
+            );
+        }
+        let none = access_report(&GrantPlan::default(), &[], None);
+        assert!(
+            none.contains("applied: none") && none.contains("not reported"),
+            "{none}"
+        );
+        let passed = with_access_report(
+            VerifyOutcome::Passed {
+                output_tail: "ok".to_string(),
+            },
+            &report,
+        );
+        assert!(matches!(passed, VerifyOutcome::Passed { output_tail } if output_tail == "ok"));
+    }
+
+    /// The Windows verification environment carries `PSModulePath` (the one variable the
+    /// PowerShell bisect proved necessary, spelled however the host spells it) and none of
+    /// the identity names tried while hunting for it.
+    #[test]
+    fn windows_env_carries_psmodulepath_and_not_the_names_ruled_out() {
+        let w = world();
+        let mut inherited = HashMap::new();
+        for (k, v) in [
+            (
+                "PSMODULEPATH",
+                r"C:\Windows\system32\WindowsPowerShell\v1.0\Modules",
+            ),
+            ("COMPUTERNAME", "box"),
+            ("USERNAME", "me"),
+            ("USERDOMAIN", "dom"),
+            ("ALLUSERSPROFILE", r"C:\ProgramData"),
+            ("PUBLIC", r"C:\Users\Public"),
+            ("PROCESSOR_IDENTIFIER", "x"),
+            ("HOMEDRIVE", "C:"),
+            ("HOMEPATH", r"\Users\me"),
+        ] {
+            inherited.insert(k.to_string(), v.to_string());
+        }
+        let mut req = request(&w, "cargo test", 5);
+        req.inherited_env = &inherited;
+        let env = build_env_for(&req, &w.outside.join("scratch"), true);
+        assert_eq!(
+            env.get("PSModulePath").map(String::as_str),
+            Some(r"C:\Windows\system32\WindowsPowerShell\v1.0\Modules"),
+            "{env:?}"
+        );
+        for ruled_out in [
+            "COMPUTERNAME",
+            "USERNAME",
+            "USERDOMAIN",
+            "ALLUSERSPROFILE",
+            "PUBLIC",
+            "PROCESSOR_IDENTIFIER",
+            "HOMEDRIVE",
+            "HOMEPATH",
+        ] {
+            assert!(
+                !env.contains_key(ruled_out),
+                "{ruled_out} is not needed by PowerShell and must not be forwarded: {env:?}"
+            );
+        }
     }
 
     #[test]
