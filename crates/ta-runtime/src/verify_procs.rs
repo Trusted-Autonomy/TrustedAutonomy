@@ -677,6 +677,23 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no pid written");
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
+        // The pid file is written between fork and exec. While the kernel swaps the
+        // process image, its environment cannot be read, so a sweep that lands in
+        // that window misses the marker. Wait until the orphan has become `sleep`.
+        #[cfg(target_os = "linux")]
+        {
+            let comm = std::path::PathBuf::from(format!("/proc/{orphan}/comm"));
+            while matches!(
+                std::fs::read_to_string(&comm).map(|c| c.trim() != "sleep"),
+                Ok(true)
+            ) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the orphan never started `sleep`"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         (t.finish(&mut || {}), orphan)
     }
 
