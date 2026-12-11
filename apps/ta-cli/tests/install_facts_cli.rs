@@ -44,6 +44,18 @@ impl Sandbox {
         cmd
     }
 
+    /// Create the human credential in this sandbox's own state directory, the
+    /// way a person does once with `ta login --file`. `credentials add` needs
+    /// it because the test process has no terminal.
+    fn sign_in(&self) {
+        let out = self.run(&["login", "--file"]);
+        assert!(
+            out.status.success(),
+            "ta login --file failed: {}",
+            text(&out.stderr)
+        );
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().expect("failed to run ta")
     }
@@ -226,6 +238,7 @@ fn a_changed_terms_text_makes_the_recorded_acceptance_stale() {
 fn a_stdin_secret_is_stored_and_never_echoed() {
     const SECRET: &str = "tok-from-stdin-Zk93qLmP";
     let sb = Sandbox::new();
+    sb.sign_in();
     let out = sb.run_with_stdin(
         &[
             "credentials",
@@ -281,6 +294,7 @@ fn credentials_add_without_a_secret_source_fails_with_the_options() {
 #[test]
 fn an_unset_secret_env_variable_is_named_in_the_error() {
     let sb = Sandbox::new();
+    sb.sign_in();
     let out = sb
         .command(&[
             "credentials",
