@@ -658,13 +658,20 @@ mod tests {
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.args(["-c", "sleep 30 & echo $! > pid"])
             .current_dir(run_dir);
+        // One marker value per call: tests run in parallel, and a sweep claims every
+        // process carrying its marker, so a shared value let one test's sweep kill
+        // the other test's orphan before that test looked for it.
+        let marker = format!(
+            "unit-orphan-{}",
+            run_dir.file_name().unwrap().to_string_lossy()
+        );
         if scrub_env {
             cmd.env_clear().env("PATH", "/usr/bin:/bin");
         } else {
-            cmd.env(MARKER_VAR, "unit-orphan");
+            cmd.env(MARKER_VAR, &marker);
         }
         let mut child = cmd.spawn().unwrap();
-        let mut t = Tracker::new(child.id(), "unit-orphan", tracker_dir);
+        let mut t = Tracker::new(child.id(), &marker, tracker_dir);
         let _ = child.wait();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let orphan = loop {
@@ -677,23 +684,6 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no pid written");
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        // The pid file is written between fork and exec. While the kernel swaps the
-        // process image, its environment cannot be read, so a sweep that lands in
-        // that window misses the marker. Wait until the orphan has become `sleep`.
-        #[cfg(target_os = "linux")]
-        {
-            let comm = std::path::PathBuf::from(format!("/proc/{orphan}/comm"));
-            while matches!(
-                std::fs::read_to_string(&comm).map(|c| c.trim() != "sleep"),
-                Ok(true)
-            ) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the orphan never started `sleep`"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        }
         (t.finish(&mut || {}), orphan)
     }
 
