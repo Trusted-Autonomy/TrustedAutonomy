@@ -11337,12 +11337,12 @@ Items 1, 1a, 2, 2b and 3 need owner action and moved to v0.17.12.46 with their n
 #### Version: `0.17.12-alpha.23`
 
 ### v0.17.12.24 - Optimizer Integrations: RTK Adapter, Windows Smoke Check, First-Party Minimizers
-<!-- status: in_progress -->
+<!-- status: done -->
 **Depends on**: v0.17.12.21
 
 **Goal**: The parts of the optimizer-slot work (v0.17.12.21) that need a real binary, a Windows host, or consumers that do not exist yet. They are separate because ticking them in v0.17.12.21 would have claimed behaviour that was never run. Spec: `docs/superpowers/specs/2026-10-13-token-cost-optimization-and-ab-harness.md` section 5 (items S5c, S5d).
 
-1. [ ] **RTK adapter (input slot, spec S5c).** Install and remove RTK's hook for a goal's agent, only for the goal's lifetime and only in the goal's staging (TA writes the one `rtk hook claude` settings entry itself; `rtk init` would write the user's home), record the installed version and licence in the metrics record, and make `ensure_wired` accept `rtk` once this works. Trial it through `ta golden replay --set optimizers.input.use=rtk` against `none` on a real golden entry and record the measured token and cost delta. Confirm the open decision D7 (RTK full edition is Apache-2.0 plus BUSL-1.1) before TA bundles or recommends it.
+1. [x] **RTK adapter (input slot, spec S5c).** Install and remove RTK's hook for a goal's agent, only for the goal's lifetime and only in the goal's staging (TA writes the one `rtk hook claude` settings entry itself; `rtk init` would write the user's home), record the installed version and licence in the metrics record, and make `ensure_wired` accept `rtk` once this works. Trial it through `ta golden replay --set optimizers.input.use=rtk` against `none` on a real golden entry and record the measured token and cost delta. Confirm the open decision D7 (RTK full edition is Apache-2.0 plus BUSL-1.1) before TA bundles or recommends it. The adapter is built and verified; the whole-goal measurement moved to v0.17.12.45 (item 1 under "From v0.17.12.24").
    Progress on item 1 (D7 decided: Option A, `rtk-oss` only, Apache-2.0; design in `docs/design/rtk-optimizer-integration.md`):
    - [x] Generic hook lifecycle in `crates/ta-context-opt/src/hook.rs`: `HookSpec` (data), `HookInstaller`, guard, orphan sweep under `.ta/compression/installs/`. No RTK-specific code in the runner (`run.rs::install_input_hook`).
    - [x] `rtk-oss` supplied as one default `HookSpec` in `Registry::builtin()`, overridable under `[optimizers.input.rtk]`; `ta golden replay --set optimizers.input.use=rtk` validates against the project's spec and installs through the same path.
@@ -11350,14 +11350,16 @@ Items 1, 1a, 2, 2b and 3 need owner action and moved to v0.17.12.46 with their n
    - [x] Licence guard: full edition and unknown edition refused; `allow_busl = true` opt-in recorded in `.ta/compression/hook-<goal-id>.json`. TA never downloads or installs RTK.
    - [x] Safety tests with a fake `rtk` (tempdir fixtures, no network): install touches only staging, user config byte-identical after success, failure and a simulated kill; orphan sweep; agent edits made after install are kept; unverified hook runs the goal unoptimised and records `optimizer: none (rtk hook not verified: <reason>)`; `lossless` computed from real before/after text (`measure_pair`); a partial `settings_hook` table keeps the defaults it does not name; a blank or escaping settings path is refused and writes nothing.
    - [x] Proven against the real `rtk-oss` 1.0.1 (design steps 2 and 3 done): `--agent claude-code` is rejected (the name is `claude`); project-scope `rtk init` does NOT install the hook; `rtk init -g` writes the user's `~/.claude`; the hook is a `PreToolUse` `Bash` entry running `rtk hook claude`, verified by `rtk hook check "git status"`. The shipped default does exactly that. A one-off test ran the real binary through `HookInstaller`: active, edition `Oss`, staging restored byte-identical, user home untouched. Measured command output savings in this repo: `git log -n 40` 93%, `ls -la crates` 70%, `git status` 51%, `git diff --stat` 0% (`docs/design/rtk-optimizer-integration.md`).
-   - [ ] NOT DONE: the whole-goal measurement. Replay one real golden entry with `ta golden replay <id> --set optimizers.input.use=rtk` against `--set optimizers.input.use=none`, read `ta golden report`, and record the token and cost delta (design steps 6 and 7). It needs a real RTK-assisted agent goal, which spends money, so it waits for the owner. The per-command byte savings above are output sizes only, not whole-goal tokens.
-2. [ ] **Run the Windows no-window smoke check.** Execute the manual check in `docs/RELEASING.md` on a real Windows build with a failing optimizer and confirm no console window appears, then record the result here. Until it is run, `CREATE_NO_WINDOW` is verified only by a unit test of the constant and a Windows CI compile of the call.
-3. [ ] **First-party minimizers call `apply`.** Wire at least the `cargo`, `git` and `ta` output minimizers through the `InputOptimizer` contract so the metrics record and the stored original are produced for real, and replay them against `rtk` and `none` (spec S5d). Nothing in the repo calls `apply` outside tests today.
+   - Moved to v0.17.12.45 (item 1 under "From v0.17.12.24"): the whole-goal measurement (replay one real golden entry with `rtk` against `none`; needs a paid agent goal).
+2. Moved to v0.17.12.45 (item 2 under "From v0.17.12.24"): the Windows no-window smoke check (needs a Windows desktop session).
+3. [x] **First-party minimizers call `apply`.** Wire at least the `cargo`, `git` and `ta` output minimizers through the `InputOptimizer` contract so the metrics record and the stored original are produced for real, and replay them against `rtk` and `none` (spec S5d). Nothing in the repo calls `apply` outside tests today. The wiring is built; the replay comparison moved to v0.17.12.45 (item 3 under "From v0.17.12.24").
    - [x] `crates/ta-context-opt/src/minimize.rs` holds the `cargo`, `git` and `ta` text minimizers; `Registry::builtin()` registers them as `cargo`, `git`, `ta` and the per-command router `first-party` (kind `InProcess`, Apache-2.0). `InputOptimizer::apply_for_command` lets the router pick by command line.
    - [x] The verification-failure context in `ta run` (`[verify] on_failure = "agent"`, both re-launch sites in `run.rs`, via `commands/input_minimizer.rs`) now calls `apply_for_command` when a first-party minimizer is selected: the original is stored under `.ta/compression/originals/`, each use is appended to `.ta/compression/input-metrics.jsonl`, `ta compression status` shows the totals, and `--set optimizers.input.use=first-party` reaches it through `experiment_overrides`. Tested: per-kind reductions keep errors, failing tests and summaries; metrics and recoverable original through the real `apply`; other commands' output left alone; no minimizer selected keeps the old line cap.
-   - [ ] NOT DONE: the replay comparison (spec S5d). Replay one golden entry with `--set optimizers.input.use=first-party`, with `rtk` and with `none`, and read `ta golden report`. It needs real agent goals, which spend money, so it waits for the owner. Until then the byte reductions are measured on fixtures only, not whole-goal tokens, and a minimizer is not recommended as a default.
+   - Moved to v0.17.12.45 (item 3 under "From v0.17.12.24"): the replay comparison (spec S5d; needs paid agent goals).
 4. [x] **Keep failure history across a daemon restart.** `run_supervisor` used to delete `.ta/compression/status.json` at startup, discarding the previous run's `last_failure` and `notice`. It now keeps them (`begin_run`), resets the process fields and restart count, marks the record `carried_over`, and `ta compression status` shows the failure as from before the last daemon restart. It clears when the optimizer passes its first health check, and a failure in the new run replaces it. Tested in `prompt_optimizer_supervisor.rs` (carry-over, clear on healthy, new failure not cleared, disabled start keeps it).
-5. [ ] **Investigate "Portal by Spotify" (the `shunt` plugin) as another way to cut input tokens.** Source: https://engineering.atspotify.com/2026/9/portal-by-spotify-cut-my-claude-code-token-usage-by-90 (Dimitri Mazmanov, Spotify Engineering); code: https://github.com/sorantis/portal-ai-plugins (the plugin) and https://github.com/spotify/portal-ai-plugins (marketplace). What it claims: Claude Code spends most input tokens READING files, so a `PreToolUse` hook blocks a `Read` over a size threshold (`SHUNT_MIN_LINES`, default 350) and a `cat`/`head`/`tail` of a large file, and tells the agent to hand the reading to a cheaper model (Portal "AiKA modes" `bulk-reader` and `code-writer`, both Gemini 2.5 Flash) through two wrapper scripts. Reported mean saving on bulk reads about 90%. Reported limits: delegation cannot edit or reason (the agent must still do that itself), each delegated call adds 10 to 30 seconds with a 30 second cap, and it depends on Spotify's own Portal service (access not verified), so TA cannot depend on it. What to do: (a) read the plugin's hooks and decide whether the "block a big read, return a summary from a cheaper model" pattern belongs in the `InputOptimizer` slot next to RTK (`ta-context-opt`: a hook-kind optimizer whose summary comes from a configurable cheap model, with the original kept on disk so it is reversible); (b) measure on TA's own golden entries (`ta golden replay --set optimizers.input.use=...`) against `none`, `rtk` and `first-party`, and record the whole-goal token and cost delta, because the 90% is per bulk read, not per goal; (c) check the quality risk (a summary loses detail an agent needs to edit correctly) and the latency cost before recommending it. Outcome to record here: adopt, adopt behind an opt-in setting, or reject, with the numbers. Needs real agent goals, so it waits for the owner like items 1 and 3.
+5. Moved to v0.17.12.45 (item 5 under "From v0.17.12.24"): the investigation of the `shunt` plugin (needs real agent goals and an owner decision).
+
+Open items moved to v0.17.12.45; this phase is closed.
 
 **Effort**: M.
 
@@ -11413,7 +11415,7 @@ Items 1, 1a, 2, 2b and 3 need owner action and moved to v0.17.12.46 with their n
 #### Version: `0.17.12-alpha.26`
 
 ### v0.17.12.27 - Constitution Shadow Mode and Promotion Report
-<!-- status: pending -->
+<!-- status: done -->
 **Depends on**: v0.17.12.26 (shadow mode applies to the constitution v2 rules and supervisor review that phase adds)
 **Order**: 4
 
@@ -11422,9 +11424,9 @@ Items 1, 1a, 2, 2b and 3 need owner action and moved to v0.17.12.46 with their n
 1. [x] `mode = shadow|enforce` at file, rule and project level (project can only move toward shadow).
 2. [x] `.ta/audit/auto-approve-shadow.jsonl` with draft, item, rule, would-be action, human action, agreement.
 3. [x] `ta constitution shadow report` per rule: count, agreement, disagreements; recommendation threshold configurable (default 50 decisions, at most 2 percent disagreement, no machine-approve of a human-rejected item). Reaching it only shows a recommendation with a link to the setting, or raises an ask-human; it never switches a rule automatically.
-4. [ ] Mode setting and report exposed to Wayfinder (message 013).
+4. Moved to v0.17.12.45 (item 4 under "From v0.17.12.27"): mode setting and report exposed to Wayfinder (message 013).
 
-Status note: items 1 to 3 are built and tested; the report only shows a recommendation (the optional ask-human is not implemented). Item 4 is half built: `ta constitution shadow report --wayfinder` produces the snapshot in the shape of Wayfinder message 018, but nothing pushes it (the push is the poller's job and needs Wayfinder to confirm the shape, route and credential), and TA does not yet read the mode from Wayfinder's stored document. The phase stays pending until those are done or moved.
+Status note: items 1 to 3 are built and tested; the report only shows a recommendation (the optional ask-human is not implemented). Item 4 moved to v0.17.12.45: `ta constitution shadow report --wayfinder` already produces the snapshot in the shape of Wayfinder message 018, and what remains is cross-repo (the push, and reading the mode from Wayfinder's stored document).
 
 **Effort**: M.
 
@@ -11479,17 +11481,17 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 #### Version: `0.17.12-alpha.30`
 
 ### v0.17.12.31 - Shared Build Cache for Goal Agents
-<!-- status: in_progress -->
+<!-- status: done -->
 
 **Depends on**: v0.17.12.30
 
 **Goal**: Stop every goal compiling the whole workspace from scratch into its own staging `target/`. Goal agents build into one shared cache outside staging.
 
 1. [x] Set `CARGO_TARGET_DIR` for goal agents to `.ta/build-cache/<toolchain-key>/target` (key from rustc version, target triple and Cargo.lock hash of dependencies), outside staging and excluded from staging copies. Configurable, default on, off with `--no-build-cache`. Also `[staging] build_cache = false`. The key is chosen once per goal and the verification gates use the same directory. A sandboxed agent cannot write under `.ta/`, so it builds in `<staging>/target` and says so.
-2. [ ] Concurrent goals: Cargo's own build lock serializes the same target directory; document the wait and surface "waiting for build lock held by goal <id>" in goal output. Option for per-goal subdirectories sharing a registry-level cache (sccache) when contention is measured to matter. **Done**: the wait is documented in USAGE and printed at goal start (goals register as holders of their key). **Open**: the sccache / per-goal-subdirectory option; it is conditional on measured contention, which needs data from real goals.
+2. [x] Concurrent goals: Cargo's own build lock serializes the same target directory; document the wait and surface "waiting for build lock held by goal <id>" in goal output. **Done**: the wait is documented in USAGE and printed at goal start (goals register as holders of their key). The option for per-goal subdirectories sharing a registry-level cache (sccache) when contention is measured to matter moved to v0.17.12.45 (item 2 under "From v0.17.12.31").
 3. [x] Size management: cap the cache (`[staging] build_cache_max_gb`), evict least recently used toolchain keys, and show it in `ta doctor` and `ta cleanup`. Keys a live goal uses are never evicted.
 4. [x] Isolation: a goal's build output never leaves the cache into a draft; the cache is not readable through MCP file tools; document that a shared cache is shared across goals of one project only.
-5. [ ] Measurement (monitor): record per-goal wall time and bytes of build output before and after, and report the first ten goals in `ta cost report`/`ta doctor`. Flag any goal whose result differs from a clean build. **Done**: each goal's agent wall time and build output before/after are recorded (`.ta/build-cache/measurements.jsonl`) and `ta doctor` reports them. **Open**: `ta cost report` does not show them yet, and nothing compares a goal's result with a clean build (that needs a second, clean build per goal; decide whether to spend the compute).
+5. [x] Measurement (monitor): record per-goal wall time and bytes of build output before and after. **Done**: each goal's agent wall time and build output before/after are recorded (`.ta/build-cache/measurements.jsonl`) and `ta doctor` reports them. Showing them in `ta cost report` and flagging a goal whose result differs from a clean build moved to v0.17.12.45 (item 5 under "From v0.17.12.31").
 6. [x] Tests: key changes with toolchain and lockfile, eviction, two goals share the cache, exclude from staging copy and from drafts.
 
 **Effort**: M.
@@ -11512,28 +11514,19 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 #### Version: `0.17.12-alpha.32`
 
 ### v0.17.12.33 - Model and Effort Mapping Correctness (codex, gemini, ollama, others)
-<!-- status: pending -->
+<!-- status: done -->
 **Depends on**: v0.17.12.32
 
 **Goal**: Sort out the codex, gemini and other model mapping issues so every framework maps tiers (`local|light|standard|max`) and effort (`default|low|medium|high|xhigh|max`) to **real, verified** ids and flags. PR #748 shipped the abstraction (profiles, per-framework `model_map` / `effort_map` / `env`, overrides in `.ta/model-profiles.toml` and `~/.config/ta/model-profiles.toml`, catalog `crates/ta-runtime/model-profiles.default.toml`); this phase makes the content correct.
 
-1. [ ] Verify every shipped model id and flag against vendor docs **on the day of the work**, recording URL and date next to each in the catalog. Known suspects: Codex id `gpt-6.1-sol` was not independently verified; the Codex built-in manifest still passes `--approval-mode full-auto` while Codex docs say `--full-auto` is no longer supported; the effort override `-c model_reasoning_effort=...` must be checked against `codex --help` and the config reference. Acceptance: each catalog entry has a source URL and date; wrong ones fixed.
-2. [ ] Gemini CLI vs Antigravity (`agy`): determine each one's model flag and whether any effort/thinking control exists; map Antigravity tiers (unmapped today) or declare them unsupported explicitly. Acceptance: no tier silently falls through.
-3. [ ] Ollama hardware-aware hook: tier to model is user-local. The installer (MLAppInstaller `mlai hardware detect` + `mlai catalog resolve`, VRAM-tier catalog) picks local models; TA reads the chosen mapping from `~/.config/ta/model-profiles.toml` / `.ta/model-profiles.toml`. Define and document that file contract, and add a `ta doctor` check that the `local` tier maps to a model `ollama list` really has (actionable message: the `ollama pull` command). Acceptance: doctor test with a fake `ollama` script in a tempdir.
-4. [ ] claude-flow and every other manifest in `agents/`: map, or declare unsupported with a loud error when a profile is requested. Acceptance: a test enumerates all manifests and fails on an unclassified one.
-5. [ ] `--phases` (serial), `--sub-goals` (swarm) and `build_shadow_experiment_command` currently ignore `--profile/--tier/--effort`: forward them or reject loudly. Acceptance: tests for each path.
-6. [ ] Real-launch smoke, **local only, never in CI or tests**: a real `claude` launch proving settings injection and `CLAUDE_CODE_EFFORT_LEVEL` pass through the sandbox, plus equivalent real launches for codex and gemini when installed. Record the commands and results in the PR.
-7. [ ] Freshness guard: a script or `ta doctor --models` that re-reads the vendor doc URLs recorded in the catalog and flags ids or levels that no longer appear. Run locally (Actions is unavailable). Acceptance: fixture-based test with a stubbed fetch.
-8. [ ] Pricing rows in `.ta/pricing.toml` for any new ids, with a cost-report test.
-9. [ ] VT side: per-role tier/profile selection in VT team config uses these names (cross-reference VT Phase 19); PR in the VT repo.
-10. [ ] docs/USAGE.md updated with the verified tables.
+Items 1 to 10 moved to v0.17.12.45 (items 1 to 10 under "From v0.17.12.33", same numbers). The only part shipped in this phase is PR #748 (the abstraction); the catalog content verification is carried over.
 
 **Effort**: M.
 
 #### Version: `0.17.12-alpha.33`
 
 ### v0.17.12.34 - Release branches, one release goal, cut by merging to main
-<!-- status: in_progress -->
+<!-- status: done -->
 **Depends on**: v0.17.12.33
 
 **Goal**: Stop spending GitHub Actions minutes on one PR per goal. One open release per project; every goal commits onto `release/<name>`; the release is cut with ONE PR to main. A hotfix is the recorded exception.
@@ -11546,16 +11539,13 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 6. [x] The release goal is an umbrella macro goal (`is_macro`, `sub_goal_ids`, `parent_macro_id`); Wayfinder status mapping treats it as in progress.
 7. [x] `ta release-set status --json` stable schema, documented in docs/USAGE.md. CLAUDE.md Git Workflow and docs/USAGE.md updated.
 8. [x] Tests: state machine, routing precedence, hotfix, drift advice, cut refusal on a failing gate, and an end-to-end scratch repo with a local bare origin and a mock `gh` (two goals land, no PR, hotfix, off-track advice, one push, one PR).
-9. [ ] VT Wayfinder poller (VT repo, out of scope here): read `ta release-set status --json` per project, mirror `release.goal` / `goals_landed` / `off_track` / `hotfixes` / `ahead` / `behind` into the Wayfinder goal named by `release.goal.wayfinder_goal_id`, and report the cut PR URL.
-10. [ ] Model-based supervisor drift judgement (today's check is deterministic keyword and phase overlap only).
-11. [ ] Windows run of the cut path (the tests that use a mock `gh` shell script are unix-only).
-12. [ ] `ta run --hotfix` for `--phases` / `--sub-goals` launches (refused today; single-goal launches only).
+Items 9 to 12 moved to v0.17.12.45 (items 9 to 12 under "From v0.17.12.34", same numbers).
 
 **Effort**: M.
 
 
 ### v0.17.12.35 - Chief of Staff Read Access
-<!-- status: in_progress -->
+<!-- status: done -->
 **Depends on**: v0.17.12.33
 
 **Goal**: The chat-mode Chief of Staff reads the real project (Wayfinder config, wiki, plan, files) read-only instead of an empty staging copy, with no project copy, a capability grant for exactly that, an opt-in registry of other readable projects, and a read-only sandbox mirror. Trigger: Wayfinder note 063.
@@ -11566,18 +11556,14 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 4. [x] Grant: `ChatReadAccess` + `compile_chat_manifest_with_read_access` (read on `fs://project/**` and the named read tools, nothing else); the grant is minted into the credential broker (biscuit custody) at launch and verified by the gateway; without it the old refusal stands.
 5. [x] Answer G: `[chat] readable_projects` in the source `.ta/workflow.toml` (absolute path or a project name from `office.yaml`); default empty; unlisted paths and symlinks out of a listed root are refused; each root has the same deny-list.
 6. [x] Answer H documented in docs/USAGE.md (agent and model selection keys).
-7. [ ] Attenuate the CoS token further at the Wayfinder handoff (per-tool narrowing hops), plus rotation/revocation wiring. The manifest-level grant and the biscuit scope strings are implemented; biscuit block attenuation per hop is not.
-8. [ ] `ta_goal_list` / `ta_goal_status` over the real goal store and `ta_fs_list` directory browsing of the real root for chat sessions (they still see the session dir).
-9. [ ] Windows AppContainer read grant on the project root: not implemented. The Windows policy refuses a grant that is an ancestor of a protected path (an inheritable ACE would expose `.ta`); the CoS reads project content through the out-of-sandbox gateway meanwhile.
-10. [ ] bwrap and Landlock paths are covered by unit tests of the generated view only; not run on Linux.
-11. [ ] `readable_projects` lives in `.ta/workflow.toml`, which agents cannot change through drafts today; consider moving it to owner state policy.
+Items 7 to 11 moved to v0.17.12.45 (items 7 to 11 under "From v0.17.12.35", same numbers).
 
 **Effort**: M.
 
 #### Version: `0.17.12-alpha.35`
 
 ### v0.17.12.36 - Chief of Staff read allow/deny lists
-<!-- status: in_progress -->
+<!-- status: done -->
 **Depends on**: v0.17.12.35
 
 **Goal**: The chat-mode Chief of Staff has a read ALLOW list and a DENY list over arbitrary files and folders (other projects, a notes folder, a Documents subfolder, registered projects' Wayfinder data), still with no project copy, with ALL write access blocked in every layer, and the whole policy carried by the biscuit capability token. One compiled policy feeds the gateway tools, the token and the OS sandbox profile.
@@ -11590,11 +11576,7 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 6. [x] Cross-project Wayfinder: an `allow` entry naming a registered project lets every `ta_wayfinder_*` tool take `project`, resolving that project's `[plan.wayfinder]` pin and its credential from TA custody, read-only. Unit-tested against a fake Wayfinder; not exercised end to end. No Wayfinder-side change was needed for this.
 7. [x] `ta chat-read check <path>` and `ta chat-read list`.
 8. [x] Real launch path run on macOS: `ta run --chat-mode --headless` on a /tmp scratch project with a fake local Wayfinder and a stub agent (never a real model) through the real sandbox and the `ta mcp-bridge`/gateway: config resolved from the real root, allowed outside file read, denied and unlisted and built-in paths refused with the config key named, `ta_fs_write` absent, direct OS writes refused. The daemon wake path is covered by the shared `build_ta_run_args` unit test (`--headless --chat-mode`); the daemon itself was not run.
-9. [ ] Linux bwrap and Landlock: `fs_view` already mounts `allow_read` read-only and masks `deny_paths` from the same profile, with unit coverage; not run on Linux. Globs are expanded once at launch.
-10. [ ] Windows: AppContainer grants no read on arbitrary roots (reads go through the out-of-sandbox gateway and the token); not run on Windows.
-11. [ ] macOS reads outside the user's home stay allow-all by Seatbelt default: an allow/deny entry outside the home is enforced by the gateway and token, not by the sandbox's read rules. Decide whether to confine more of the filesystem (agent compatibility unverified for a real Claude Code run under home confinement and its toolchain re-allow list).
-12. [ ] Wayfinder-side: a read-scoped service-account token per project (so a CoS credential cannot be used for writes by construction) is a Wayfinder change; TA only issues GETs today.
-13. [ ] Move `[chat.read]` to owner state policy: agents cannot change `.ta/workflow.toml` through drafts today, but a draft applied by the owner could widen it.
+Items 9 to 13 moved to v0.17.12.45 (items 9 to 13 under "From v0.17.12.36", same numbers).
 
 **Effort**: M.
 
@@ -11775,7 +11757,80 @@ Status note: items 1 to 3 are built and tested; the report only shows a recommen
 <!-- status: pending -->
 **Depends on**: v0.17.12.39
 
-**Goal**: The open items of earlier phases, moved here per the deferred-items policy so those phases can close. Each item keeps its original number and says where it came from.
+**Goal**: The open items of earlier phases (v0.17.12.24 to v0.17.12.38), moved here per the deferred-items policy so those phases can close. Numbering scheme: items are grouped under one heading per source phase and keep the number they had there, so cite an item as "item N under From v0.17.12.XX". Each group starts with a line naming its source. Several items need the owner (a paid agent goal, a Windows desktop session, an owner decision) or another repository; the item says which.
+
+#### From v0.17.12.24
+
+Source: v0.17.12.24 (optimizer integrations). Items 1 to 3 are the unfinished parts of items that are otherwise built.
+
+1. [ ] Whole-goal measurement for the RTK adapter: replay one real golden entry with `ta golden replay <id> --set optimizers.input.use=rtk` against `--set optimizers.input.use=none`, read `ta golden report`, and record the token and cost delta (design steps 6 and 7 in `docs/design/rtk-optimizer-integration.md`). Needs a real agent goal, which spends money: owner run. Also add a smoke case for the `rtk` slot to `.ta/workflow.toml` (from v0.17.12.25 item 7).
+2. [ ] Run the Windows no-window smoke check: execute the manual check in `docs/RELEASING.md` on a real Windows build with a failing optimizer and confirm no console window appears, then record the result here. Needs a Windows desktop session (CI cannot observe a console window). Until it is run, `CREATE_NO_WINDOW` is verified only by a unit test of the constant and a Windows CI compile of the call.
+3. [ ] Replay comparison for the first-party minimizers (spec S5d): replay one golden entry with `--set optimizers.input.use=first-party`, with `rtk` and with `none`, and read `ta golden report`. Needs real agent goals, which spend money: owner run. Until then the byte reductions are measured on fixtures only, and a minimizer is not recommended as a default.
+5. [ ] **Investigate "Portal by Spotify" (the `shunt` plugin) as another way to cut input tokens.** Source: https://engineering.atspotify.com/2026/9/portal-by-spotify-cut-my-claude-code-token-usage-by-90 (Dimitri Mazmanov, Spotify Engineering); code: https://github.com/sorantis/portal-ai-plugins (the plugin) and https://github.com/spotify/portal-ai-plugins (marketplace). What it claims: Claude Code spends most input tokens READING files, so a `PreToolUse` hook blocks a `Read` over a size threshold (`SHUNT_MIN_LINES`, default 350) and a `cat`/`head`/`tail` of a large file, and tells the agent to hand the reading to a cheaper model (Portal "AiKA modes" `bulk-reader` and `code-writer`, both Gemini 2.5 Flash) through two wrapper scripts. Reported mean saving on bulk reads about 90%. Reported limits: delegation cannot edit or reason (the agent must still do that itself), each delegated call adds 10 to 30 seconds with a 30 second cap, and it depends on Spotify's own Portal service (access not verified), so TA cannot depend on it. What to do: (a) read the plugin's hooks and decide whether the "block a big read, return a summary from a cheaper model" pattern belongs in the `InputOptimizer` slot next to RTK (`ta-context-opt`: a hook-kind optimizer whose summary comes from a configurable cheap model, with the original kept on disk so it is reversible); (b) measure on TA's own golden entries (`ta golden replay --set optimizers.input.use=...`) against `none`, `rtk` and `first-party`, and record the whole-goal token and cost delta, because the 90% is per bulk read, not per goal; (c) check the quality risk (a summary loses detail an agent needs to edit correctly) and the latency cost before recommending it. Outcome to record here: adopt, adopt behind an opt-in setting, or reject, with the numbers. Needs real agent goals, so it waits for the owner like items 1 and 3.
+
+#### From v0.17.12.27
+
+Source: v0.17.12.27 (constitution shadow mode). Items 1 to 3 are done there.
+
+4. [ ] Mode setting and report exposed to Wayfinder (message 013). Built in TA: `ta constitution shadow report --wayfinder` produces the snapshot (`crates/ta-policy/src/constitution_shadow.rs`, documented in `docs/USAGE.md`). Missing: nothing pushes the snapshot (the ta-virtual-team poller's job, once Wayfinder confirms the shape, route and credential), and TA does not read the mode from Wayfinder's stored document. Cross-repo.
+
+#### From v0.17.12.31
+
+Source: v0.17.12.31 (shared build cache). Items 1, 3, 4 and 6 are done there.
+
+2. [ ] Per-goal subdirectories sharing a registry-level cache (sccache), only if contention between concurrent goals is measured to matter. Conditional on data from real goals: owner decision whether to measure.
+5. [ ] Show the per-goal build measurements (`.ta/build-cache/measurements.jsonl`) in `ta cost report`, and flag a goal whose result differs from a clean build. The clean-build comparison needs a second, clean build per goal: owner decides whether to spend that compute.
+
+#### From v0.17.12.33
+
+Source: v0.17.12.33 (model and effort mapping correctness). All ten items are open; only PR #748 shipped. State on 2026-12-10: the catalog (`crates/ta-runtime/src/model-profiles.default.toml`) already carries a URL and read date per entry, so item 1 is the re-verification on the day of work plus the Codex manifest flag; item 2 is mostly designed (Gemini tiers set, Gemini effort declared unmapped, `agy` effort mapped, `agy` tiers declared unmapped) and lacks a test; `docs/USAGE.md` says `--phases`, `--sub-goals` and shadow experiments ignore the profile flags with a warning, which is neither forwarding nor a loud refusal. Items 6 and 9 need the owner (paid launches, the VT repository).
+
+1. [ ] Verify every shipped model id and flag against vendor docs **on the day of the work**, recording URL and date next to each in the catalog. Known suspects: Codex id `gpt-6.1-sol` was not independently verified; the Codex built-in manifest still passes `--approval-mode full-auto` while Codex docs say `--full-auto` is no longer supported; the effort override `-c model_reasoning_effort=...` must be checked against `codex --help` and the config reference. Acceptance: each catalog entry has a source URL and date; wrong ones fixed.
+2. [ ] Gemini CLI vs Antigravity (`agy`): determine each one's model flag and whether any effort/thinking control exists; map Antigravity tiers (unmapped today) or declare them unsupported explicitly. Acceptance: no tier silently falls through (add a test).
+3. [ ] Ollama hardware-aware hook: tier to model is user-local. The installer (MLAppInstaller `mlai hardware detect` + `mlai catalog resolve`, VRAM-tier catalog) picks local models; TA reads the chosen mapping from `~/.config/ta/model-profiles.toml` / `.ta/model-profiles.toml`. Define and document that file contract, and add a `ta doctor` check that the `local` tier maps to a model `ollama list` really has (actionable message: the `ollama pull` command). Acceptance: doctor test with a fake `ollama` script in a tempdir.
+4. [ ] claude-flow and every other manifest in `agents/`: map, or declare unsupported with a loud error when a profile is requested. Acceptance: a test enumerates all manifests and fails on an unclassified one.
+5. [ ] `--phases` (serial), `--sub-goals` (swarm) and `build_shadow_experiment_command` currently ignore `--profile/--tier/--effort`: forward them or reject loudly. Acceptance: tests for each path.
+6. [ ] Real-launch smoke, **local only, never in CI or tests**: a real `claude` launch proving settings injection and `CLAUDE_CODE_EFFORT_LEVEL` pass through the sandbox, plus equivalent real launches for codex and gemini when installed. Record the commands and results in the PR. Owner run (paid launches).
+7. [ ] Freshness guard: a script or `ta doctor --models` that re-reads the vendor doc URLs recorded in the catalog and flags ids or levels that no longer appear. Run locally (Actions is unavailable). Acceptance: fixture-based test with a stubbed fetch.
+8. [ ] Pricing rows in `.ta/pricing.toml` for any new ids (none yet for the codex, gemini or qwen ids), with a cost-report test.
+9. [ ] VT side: per-role tier/profile selection in VT team config uses these names (cross-reference VT Phase 19); PR in the VT repo. Other repository.
+10. [ ] docs/USAGE.md updated with the verified tables (depends on item 1).
+
+#### From v0.17.12.34
+
+Source: v0.17.12.34 (release branches). Items 1 to 8 are done there.
+
+9. [ ] VT Wayfinder poller (VT repo, out of scope here): read `ta release-set status --json` per project, mirror `release.goal` / `goals_landed` / `off_track` / `hotfixes` / `ahead` / `behind` into the Wayfinder goal named by `release.goal.wayfinder_goal_id`, and report the cut PR URL.
+10. [ ] Model-based supervisor drift judgement (today's check is deterministic keyword and phase overlap only; this is an enhancement).
+11. [ ] Windows run of the cut path. The end-to-end tests that use a mock `gh` shell script are unix-only; they pass on Linux CI (GitHub Actions run 48313288008 on `release/hardening`). Windows needs a Windows-capable mock `gh`.
+12. [ ] `ta run --hotfix` for `--phases` / `--sub-goals` launches. Today these are refused with a message pointing at a single-goal `ta run --hotfix`; decide whether that refusal is the intended design (then drop this item) or whether the launches should be supported.
+
+#### From v0.17.12.35
+
+Source: v0.17.12.35 (Chief of Staff read access). Items 1 to 6 are done there.
+
+7. [ ] Attenuate the CoS token further at the Wayfinder handoff (per-tool narrowing hops), plus rotation/revocation wiring. The manifest-level grant and the biscuit scope strings are implemented and `attenuate` exists with unit tests; no handoff hop calls it yet.
+8. [ ] `ta_goal_list` / `ta_goal_status` over the real goal store for chat sessions (they still see the session dir). The `ta_fs_list` browsing of the real root was done in v0.17.12.36 item 2.
+9. [ ] Windows AppContainer read grant on the project root: not implemented, by design for now. The Windows policy refuses a grant that is an ancestor of a protected path (an inheritable ACE would expose `.ta`); the CoS reads project content through the out-of-sandbox gateway meanwhile. Same work as item 10 under "From v0.17.12.36".
+10. [ ] bwrap and Landlock paths are covered by unit tests of the generated view only. Add a Linux conformance test for read roots, a denied subtree and write refusal (the existing Linux conformance policy allows reads of the probe directory only). Same work as item 9 under "From v0.17.12.36".
+11. [ ] `readable_projects` lives in `.ta/workflow.toml`, which agents cannot change through drafts today; consider moving it to owner state policy. Owner decision; partly covered by the per-computer overlay of v0.17.12.38, and merges with item 13 under "From v0.17.12.36".
+
+#### From v0.17.12.36
+
+Source: v0.17.12.36 (Chief of Staff read allow/deny lists). Items 1 to 8 are done there.
+
+9. [ ] Linux bwrap and Landlock: `fs_view` already mounts `allow_read` read-only and masks `deny_paths` from the same profile, with unit coverage; not run on Linux. Globs are expanded once at launch. Shared fix with item 10 under "From v0.17.12.35"; v0.17.12.38 item 4 points here for the sandbox layer.
+10. [ ] Windows: AppContainer grants no read on arbitrary roots (reads go through the out-of-sandbox gateway and the token); the policy tests pass on Windows CI (run 48313288008), the sandbox layer is not run on Windows. Same work as item 9 under "From v0.17.12.35"; needs a Windows run.
+11. [ ] macOS reads outside the user's home stay allow-all by Seatbelt default: an allow/deny entry outside the home is enforced by the gateway and token, not by the sandbox's read rules. Decide whether to confine more of the filesystem (agent compatibility unverified for a real Claude Code run under home confinement and its toolchain re-allow list). Owner decision.
+12. [ ] Wayfinder-side: a read-scoped service-account token per project (so a CoS credential cannot be used for writes by construction) is a Wayfinder change; TA only issues GETs today. Other repository.
+13. [ ] Move `[chat.read]` to owner state policy: agents cannot change `.ta/workflow.toml` through drafts today, but a draft applied by the owner could widen it. Owner decision; merges with item 11 under "From v0.17.12.35".
+
+#### Residual notes from v0.17.12.23 and v0.17.12.25
+
+Those phases are done; these are caveats they stated in prose, recorded here so they are not lost.
+
+- From v0.17.12.23 item 2: wiki page results (`ta_wiki_get`/`ta_wiki_search`), chat text and the VT poller are not yet fenced as untrusted text.
+- From v0.17.12.25 item 14a: the Windows branch of the detached-apply launcher (`apps/ta-cli/src/commands/apply_detach.rs`, `cfg(windows)`) compiles but has never been executed; needs a Windows run.
 
 #### Version: `0.17.12-alpha.45`
 
