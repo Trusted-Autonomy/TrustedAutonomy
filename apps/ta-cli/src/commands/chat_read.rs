@@ -160,7 +160,7 @@ pub fn execute(cmd: &ChatReadCommands, config: &GatewayConfig) -> anyhow::Result
                         "cannot find the TA state directory to store the machine read lists: {e}"
                     )
                 })?;
-                let out = machine_set(&root, &locator, allow, deny)?;
+                let out = machine_set(&root, &locator, allow, deny, &config.audit_log)?;
                 print_set(&out, *json)
             }
             MachineCommands::Show { json } => {
@@ -506,6 +506,80 @@ struct SetOutcome {
     machine_file: std::path::PathBuf,
     written_allow: usize,
     written_deny: usize,
+    change: ListChange,
+}
+
+/// How a new overlay differs from the one it replaces.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ListChange {
+    added_allow: Vec<String>,
+    removed_allow: Vec<String>,
+    added_deny: Vec<String>,
+    removed_deny: Vec<String>,
+    /// The old overlay could not be read (corrupt file), so nothing can be said
+    /// about what it contained; counted as widening.
+    old_unreadable: bool,
+}
+
+impl ListChange {
+    fn between(old: Option<&MachineLists>, new: &MachineLists) -> Self {
+        let Some(old) = old else {
+            return ListChange {
+                added_allow: new.allow.clone(),
+                added_deny: new.deny.clone(),
+                old_unreadable: true,
+                ..Default::default()
+            };
+        };
+        let only_in = |a: &[String], b: &[String]| -> Vec<String> {
+            a.iter().filter(|e| !b.contains(e)).cloned().collect()
+        };
+        ListChange {
+            added_allow: only_in(&new.allow, &old.allow),
+            removed_allow: only_in(&old.allow, &new.allow),
+            added_deny: only_in(&new.deny, &old.deny),
+            removed_deny: only_in(&old.deny, &new.deny),
+            old_unreadable: false,
+        }
+    }
+
+    /// More of this computer becomes readable: a new allow entry, or a deny
+    /// entry that goes away. Fewer allow entries and more deny entries only
+    /// narrow what a chat session may read.
+    fn widens(&self) -> bool {
+        self.old_unreadable || !self.added_allow.is_empty() || !self.removed_deny.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.old_unreadable
+            && self.added_allow.is_empty()
+            && self.removed_allow.is_empty()
+            && self.added_deny.is_empty()
+            && self.removed_deny.is_empty()
+    }
+
+    fn label(&self) -> &'static str {
+        if self.is_empty() {
+            "unchanged"
+        } else if self.widens() {
+            "widened"
+        } else {
+            "narrowed"
+        }
+    }
+
+    fn audit_event(&self) -> ta_audit::AuditEvent {
+        ta_audit::AuditEvent::new("ta-chat-read", ta_audit::AuditAction::ReadScopeChanged)
+            .with_target("chat-read://machine".to_string())
+            .with_metadata(json!({
+                "change": self.label(),
+                "added_allow": self.added_allow,
+                "removed_allow": self.removed_allow,
+                "added_deny": self.added_deny,
+                "removed_deny": self.removed_deny,
+                "previous_overlay_unreadable": self.old_unreadable,
+            }))
+    }
 }
 
 fn unique_trimmed(entries: &[String]) -> Vec<String> {
@@ -521,11 +595,18 @@ fn unique_trimmed(entries: &[String]) -> Vec<String> {
 
 /// Resolve the requested entries against this machine, then atomically replace the
 /// overlay with the writable ones (see [`MachineCommands::Set`]).
+///
+/// A change that widens what a chat session may read needs a person
+/// ([`super::human_auth::require_human_for`]) and is recorded in the audit log at
+/// `audit_log` BEFORE it is written, so an unwritable audit log refuses the
+/// widening. A narrowing change needs no person and is applied at once; it is
+/// recorded afterwards (a failure to record is a warning).
 fn machine_set(
     root: &Path,
     locator: &StateLocator,
     allow: &[String],
     deny: &[String],
+    audit_log: &Path,
 ) -> anyhow::Result<SetOutcome> {
     let requested = MachineLists {
         allow: unique_trimmed(allow),
@@ -574,8 +655,46 @@ fn machine_set(
             }
         }
     }
+
+    let old = chat_launch::read_machine_lists(&state.chat_read_path()).ok();
+    let change = ListChange::between(old.as_ref(), &keep);
+    if change.widens() {
+        super::human_auth::require_human_for("chat-read machine set").map_err(|e| {
+            anyhow::anyhow!(
+                "{e:#}\nThis change would widen what the chat-mode session may read (new allow \
+                 entries: {:?}; deny entries removed: {:?}{}). Nothing was written. Changes \
+                 that only narrow the lists (fewer allow entries, more deny entries) do not \
+                 need a person.",
+                change.added_allow,
+                change.removed_deny,
+                if change.old_unreadable {
+                    "; the current overlay could not be read"
+                } else {
+                    ""
+                }
+            )
+        })?;
+        // Record the widening first: with no audit record it does not happen.
+        record_change(audit_log, &change).map_err(|e| {
+            anyhow::anyhow!(
+                "could not write the audit record for this widening to {} ({e}); nothing was \
+                 written. Check the file's permissions and run `ta chat-read machine set` \
+                 again.",
+                audit_log.display()
+            )
+        })?;
+    }
     let machine_file = chat_launch::write_machine_lists(root, locator, &keep)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if !change.widens() && !change.is_empty() {
+        if let Err(e) = record_change(audit_log, &change) {
+            eprintln!(
+                "[warn] The machine read lists were narrowed but the change could not be \
+                 written to the audit log at {} ({e}). Check the file's permissions.",
+                audit_log.display()
+            );
+        }
+    }
     // The policy after the write, as a new session would compile it.
     let (policy, _) = ta_policy::read_policy::compile_layers(
         &env,
@@ -593,21 +712,29 @@ fn machine_set(
         machine_file,
         written_allow: keep.allow.len(),
         written_deny: keep.deny.len(),
+        change,
     })
+}
+
+fn record_change(audit_log: &Path, change: &ListChange) -> Result<(), ta_audit::AuditError> {
+    let mut log = ta_audit::AuditLog::open(audit_log)?;
+    log.append(&mut change.audit_event())
 }
 
 fn print_set(out: &SetOutcome, json: bool) -> anyhow::Result<()> {
     if json {
         let mut v = listing_json(&out.entries, &out.policy, &out.machine_file);
         v["written"] = json!({"allow": out.written_allow, "deny": out.written_deny});
+        v["change"] = json!(out.change.label());
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
     println!(
-        "Replaced the machine read lists in {} ({} allow, {} deny written).",
+        "Replaced the machine read lists in {} ({} allow, {} deny written; {}).",
         display_path(&out.machine_file),
         out.written_allow,
-        out.written_deny
+        out.written_deny,
+        out.change.label()
     );
     print_entries(&out.entries);
     let skipped = out
@@ -783,8 +910,26 @@ mod tests {
         fn project_toml(&self, body: &str) {
             std::fs::write(self.root.join(".ta/workflow.toml"), body).unwrap();
         }
+        fn audit_log(&self) -> PathBuf {
+            self.base.join("audit.jsonl")
+        }
         fn set(&self, allow: &[String], deny: &[String]) -> SetOutcome {
-            machine_set(&self.root, &self.locator, allow, deny).unwrap()
+            machine_set(&self.root, &self.locator, allow, deny, &self.audit_log()).unwrap()
+        }
+        fn try_set(&self, allow: &[String], deny: &[String]) -> anyhow::Result<SetOutcome> {
+            machine_set(&self.root, &self.locator, allow, deny, &self.audit_log())
+        }
+        /// The `change` of every recorded read-scope event, oldest first.
+        fn recorded_changes(&self) -> Vec<serde_json::Value> {
+            if !self.audit_log().exists() {
+                return Vec::new();
+            }
+            ta_audit::AuditLog::read_all(self.audit_log())
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.action == ta_audit::AuditAction::ReadScopeChanged)
+                .map(|e| e.metadata)
+                .collect()
         }
         fn listing(&self, strict: bool) -> ReadListing {
             chat_launch::load_read_listing_in(&self.root, Some(&self.locator), strict).unwrap()

@@ -269,6 +269,13 @@ pub enum LedgerCommands {
         ledger: Option<String>,
     },
     /// Remove entries older than a retention period while preserving chain integrity.
+    ///
+    /// Needs a person (see `ta login`). The ledger is verified first (hash
+    /// chain, signatures, signed checkpoints) and gc refuses to re-chain one
+    /// that fails. Removed entries are written to a file under
+    /// `goal-audit-archive/` next to the ledger before anything is deleted, and
+    /// a signed epoch is recorded. A retention that would remove every entry is
+    /// refused unless `--remove-all` is given.
     Gc {
         /// Remove entries older than this duration (e.g. "1y", "6m", "90d").
         #[arg(long, default_value = "1y")]
@@ -276,6 +283,9 @@ pub enum LedgerCommands {
         /// Show what would be removed without making changes.
         #[arg(long)]
         dry_run: bool,
+        /// Allow the retention to remove every entry (an empty ledger).
+        #[arg(long)]
+        remove_all: bool,
         /// Path to ledger (defaults to .ta/goal-audit.jsonl).
         #[arg(long)]
         ledger: Option<String>,
@@ -733,9 +743,13 @@ fn execute_ledger(cmd: &LedgerCommands, config: &GatewayConfig) -> anyhow::Resul
         LedgerCommands::Gc {
             older_than,
             dry_run,
+            remove_all,
             ledger,
         } => {
-            ledger_gc(config, older_than, *dry_run, ledger.as_deref())?;
+            if !*dry_run {
+                super::human_auth::require_human_for("audit ledger gc")?;
+            }
+            ledger_gc(config, older_than, *dry_run, *remove_all, ledger.as_deref())?;
         }
 
         LedgerCommands::Migrate { history, ledger } => {
@@ -1109,6 +1123,7 @@ fn ledger_gc(
     config: &GatewayConfig,
     older_than: &str,
     dry_run: bool,
+    remove_all: bool,
     override_path: Option<&str>,
 ) -> anyhow::Result<()> {
     let path = ledger_path(config, override_path);
@@ -1119,7 +1134,29 @@ fn ledger_gc(
     }
 
     let retention = parse_retention_duration(older_than)?;
-    let cutoff = chrono::Utc::now() - retention;
+    let now = chrono::Utc::now();
+    let cutoff = now - retention;
+
+    // Re-chaining rewrites every hash, so a ledger that is already broken
+    // would come out looking intact. Verify first (hash chain, signatures and
+    // signed checkpoints) and refuse to touch one that fails.
+    let mut verify_report = Vec::new();
+    if let Err(e) = ledger_verify(config, override_path, false, &mut verify_report) {
+        let report = String::from_utf8_lossy(&verify_report);
+        anyhow::bail!(
+            "refusing to gc the goal audit ledger {}: it failed verification, so re-chaining \
+             it would make the damage look like it never happened. Nothing was changed.\n{}{e:#}\n\
+             Run `ta audit ledger verify` to see the details, keep a copy of the ledger as \
+             evidence, and find out why it no longer verifies. gc works again once \
+             `ta audit ledger verify` passes.",
+            path.display(),
+            if report.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", report.trim_end())
+            },
+        );
+    }
 
     let all = GoalAuditLedger::read_all(&path)?;
     let (retain, remove): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| e.recorded_at >= cutoff);
@@ -1129,6 +1166,18 @@ fn ledger_gc(
         return Ok(());
     }
 
+    if retain.is_empty() && !remove_all {
+        anyhow::bail!(
+            "refusing to gc {}: `--older-than {older_than}` covers all {} entries and would \
+             leave an empty ledger. Nothing was changed. Choose a longer retention such as \
+             `--older-than 90d`, or pass `--remove-all` to empty the ledger on purpose (the \
+             removed entries are archived first).",
+            path.display(),
+            remove.len()
+        );
+    }
+
+    let archive = gc_archive_path(&path, now);
     if dry_run {
         println!(
             "[dry-run] Would remove {} entries (recorded before {}).",
@@ -1139,9 +1188,28 @@ fn ledger_gc(
         return Ok(());
     }
 
+    // The removed entries are kept before anything is deleted.
+    write_gc_archive(&archive, &remove)?;
+    println!(
+        "Archived {} removed entries to {}.",
+        remove.len(),
+        archive.display()
+    );
+
     // Rewrite ledger with only retained entries (re-chains hashes).
     // Write to a temp file first, then rename atomically.
     let tmp_path = path.with_extension("jsonl.tmp");
+    // A temp file left by an interrupted run would be appended to.
+    match std::fs::remove_file(&tmp_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => anyhow::bail!(
+            "could not clear the leftover temp file {} ({e}); the ledger was not changed \
+             (the removed entries are archived at {}). Delete that file and re-run.",
+            tmp_path.display(),
+            archive.display()
+        ),
+    }
     {
         let mut ledger = GoalAuditLedger::open(&tmp_path)?;
         for mut entry in retain.clone() {
@@ -1151,6 +1219,14 @@ fn ledger_gc(
     }
     std::fs::rename(&tmp_path, &path)?;
 
+    println!(
+        "Removed {} entries older than {} (before {}).",
+        remove.len(),
+        older_than,
+        cutoff.format("%Y-%m-%d")
+    );
+    println!("Retained {} entries. Chain re-anchored.", retain.len());
+
     // The rewrite is deliberate: record a signed epoch so the shorter ledger
     // is the new baseline rather than looking like tampering.
     if override_path.is_none() {
@@ -1159,24 +1235,20 @@ fn ledger_gc(
         {
             match sink.record(&path, true) {
                 Ok(cp) => println!(
-                    "Recorded signed checkpoint #{} for the re-anchored ledger.",
+                    "Recorded signed epoch checkpoint #{} for the re-anchored ledger.",
                     cp.seq
                 ),
-                Err(e) => eprintln!(
-                    "[warn] Could not record a signed checkpoint after gc: {e} Run \
-                     `ta audit ledger checkpoint --epoch` to finish."
+                Err(e) => anyhow::bail!(
+                    "the ledger was rewritten and {} entries archived at {}, but the signed \
+                     epoch checkpoint could not be recorded ({e}); `ta audit ledger verify` \
+                     will report the shorter ledger until it is. Run `ta audit ledger \
+                     checkpoint --epoch` to finish.",
+                    remove.len(),
+                    archive.display()
                 ),
             }
         }
     }
-
-    println!(
-        "Removed {} entries older than {} (before {}).",
-        remove.len(),
-        older_than,
-        cutoff.format("%Y-%m-%d")
-    );
-    println!("Retained {} entries. Chain re-anchored.", retain.len());
     Ok(())
 }
 
@@ -2089,5 +2161,165 @@ mod tests {
         let err = execute_verify_attestation(&config, None, None, custom.to_str()).unwrap_err();
         assert!(format!("{err:#}").contains("attestation.pkcs8"));
         assert!(!custom.exists());
+    }
+
+    // ── ledger gc: human gate, verify first, archive, no silent wipe ──
+
+    /// A ledger at the project's own path with one entry per `(title, days_ago)`,
+    /// oldest first. Returns the project and its config.
+    fn project_with_ledger(entries: &[(&str, i64)]) -> (tempfile::TempDir, GatewayConfig) {
+        let project = tempfile::tempdir().unwrap();
+        let path = GoalAuditLedger::path_for(project.path());
+        let mut ledger = GoalAuditLedger::open(&path).unwrap();
+        for (title, days_ago) in entries {
+            let mut e = ta_audit::AuditEntry::abandoned(Uuid::new_v4(), title, "a", None);
+            e.recorded_at = chrono::Utc::now() - chrono::Duration::days(*days_ago);
+            ledger.append(&mut e).unwrap();
+        }
+        let config = GatewayConfig::for_project(project.path());
+        (project, config)
+    }
+
+    fn gc_cmd(older_than: &str, dry_run: bool, remove_all: bool) -> LedgerCommands {
+        LedgerCommands::Gc {
+            older_than: older_than.to_string(),
+            dry_run,
+            remove_all,
+            ledger: None,
+        }
+    }
+
+    fn archive_files(project: &tempfile::TempDir) -> Vec<std::path::PathBuf> {
+        let dir = project.path().join(".ta").join("goal-audit-archive");
+        match std::fs::read_dir(&dir) {
+            Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_headless_caller_cannot_gc_the_ledger() {
+        let (project, config) = project_with_ledger(&[("old", 400), ("new", 1)]);
+        let path = GoalAuditLedger::path_for(project.path());
+        let before = std::fs::read(&path).unwrap();
+        super::super::human_auth::test_support_headless_agent();
+
+        let err = execute_ledger(&gc_cmd("1y", false, false), &config).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("refusing to audit ledger gc"), "{msg}");
+        assert!(msg.contains("ta login"), "{msg}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "ledger untouched");
+        assert!(archive_files(&project).is_empty(), "nothing archived");
+
+        // A dry run only reads, so it stays open.
+        execute_ledger(&gc_cmd("1y", true, false), &config).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn gc_refuses_a_ledger_whose_hash_chain_is_broken_and_changes_nothing() {
+        let (project, config) = project_with_ledger(&[("old", 400), ("mid", 300), ("new", 1)]);
+        let path = GoalAuditLedger::path_for(project.path());
+        // Rewrite the first entry: the next entry's previous_hash no longer matches.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replacen("\"title\":\"old\"", "\"title\":\"edited\"", 1),
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let err = execute_ledger(&gc_cmd("1y", false, false), &config).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("failed verification"), "{msg}");
+        assert!(msg.contains("HASH CHAIN BROKEN at line 2"), "{msg}");
+        assert!(
+            msg.contains("ta audit ledger verify"),
+            "says what to do: {msg}"
+        );
+        assert!(msg.contains("Nothing was changed"), "{msg}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "ledger untouched");
+        assert!(archive_files(&project).is_empty());
+    }
+
+    #[test]
+    fn gc_archives_what_it_removes_and_the_kept_ledger_still_verifies() {
+        let (project, config) =
+            project_with_ledger(&[("old-a", 500), ("old-b", 400), ("recent", 1)]);
+        let path = GoalAuditLedger::path_for(project.path());
+        let originals = GoalAuditLedger::read_all(&path).unwrap();
+
+        execute_ledger(&gc_cmd("1y", false, false), &config).unwrap();
+
+        let kept = GoalAuditLedger::read_all(&path).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].title, "recent");
+        assert!(GoalAuditLedger::verify_chain(&path).unwrap());
+
+        let archives = archive_files(&project);
+        assert_eq!(archives.len(), 1, "one archive file per run");
+        let archived: Vec<ta_audit::AuditEntry> = std::fs::read_to_string(&archives[0])
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(archived.len(), 2);
+        assert_eq!(archived[0].goal_id, originals[0].goal_id);
+        assert_eq!(archived[1].goal_id, originals[1].goal_id);
+        assert_eq!(archived[1].previous_hash, originals[1].previous_hash);
+    }
+
+    #[test]
+    fn gc_with_a_zero_retention_does_not_erase_everything_silently() {
+        let (project, config) = project_with_ledger(&[("a", 2), ("b", 1)]);
+        let path = GoalAuditLedger::path_for(project.path());
+        let before = std::fs::read(&path).unwrap();
+
+        let err = execute_ledger(&gc_cmd("0d", false, false), &config).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--remove-all"), "names the way forward: {msg}");
+        assert!(msg.contains("empty ledger"), "{msg}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "ledger untouched");
+        assert!(archive_files(&project).is_empty());
+
+        // Deliberately emptying it still works, and keeps the entries.
+        execute_ledger(&gc_cmd("0d", false, true), &config).unwrap();
+        assert!(GoalAuditLedger::read_all(&path).unwrap().is_empty());
+        let archives = archive_files(&project);
+        assert_eq!(archives.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&archives[0])
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn gc_records_the_epoch_so_the_shorter_ledger_verifies() {
+        use ta_audit::{AuditEntry, AuditHmacKey};
+        let project = tempfile::tempdir().unwrap();
+        AuditHmacKey::load_or_generate_for_project(project.path()).unwrap();
+        let path = GoalAuditLedger::path_for(project.path());
+        let mut ledger = GoalAuditLedger::open(&path).unwrap();
+        let n = ta_audit::checkpoint::CHECKPOINT_EVERY;
+        for i in 0..(n + 2) {
+            let mut e = AuditEntry::abandoned(Uuid::new_v4(), &format!("g{i}"), "a", None);
+            // The first CHECKPOINT_EVERY entries are old; the last two are new.
+            let days = if i < n { 400 } else { 1 };
+            e.recorded_at = chrono::Utc::now() - chrono::Duration::days(days as i64);
+            ledger.append(&mut e).unwrap();
+        }
+        let config = GatewayConfig::for_project(project.path());
+        let (before, _) = verify_output(&config, false);
+        before.unwrap();
+
+        execute_ledger(&gc_cmd("1y", false, false), &config).unwrap();
+
+        assert_eq!(GoalAuditLedger::read_all(&path).unwrap().len(), 2);
+        let (after, out) = verify_output(&config, false);
+        after.unwrap_or_else(|e| panic!("shorter ledger must verify: {e:#}\n{out}"));
+        assert!(out.contains("signed checkpoint(s) verified"), "{out}");
     }
 }

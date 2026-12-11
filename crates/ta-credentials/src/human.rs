@@ -375,12 +375,19 @@ pub fn detect_agent_context() -> Option<AgentContext> {
     detect_agent_context_from(&|k| std::env::var(k).ok(), &cwd, interactive)
 }
 
-/// The one-line message shown when an approve/deny/apply is refused.
+/// The message shown when a gated action is refused. Nothing has been changed
+/// at that point: the gate runs before the action does anything.
 pub fn refusal_message(action: &str, ctx: &AgentContext) -> String {
+    // approve/deny/apply are `ta draft <verb>`; every other gated action is
+    // named exactly as it is typed (`credentials add`, `audit gc`, `rules`).
+    let command = match action {
+        "approve" | "deny" | "apply" => format!("ta draft {action} <id>"),
+        other => format!("ta {other} ..."),
+    };
     format!(
         "refusing to {action}: this looks like an agent context ({}) and no human credential \
-         is present. A person must run `ta login` once in their own terminal, then run the \
-         command themselves (inside a coding assistant: `! ta draft {action} <id>`). \
+         is present. Nothing was changed. A person must run `ta login` once in their own \
+         terminal, then run the command themselves (inside a coding assistant: `! {command}`). \
          These checks are advisory while agents run as your OS user; the OS sandbox phases \
          make them enforceable.",
         ctx.signals.join("; ")
@@ -1111,6 +1118,17 @@ mod tests {
         assert!(msg.contains("! ta draft approve <id>"));
         assert!(msg.contains("advisory"));
         assert!(!msg.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn refusal_message_for_a_non_draft_action_names_that_command() {
+        let ctx = AgentContext {
+            signals: vec!["no interactive terminal (headless launch)".into()],
+        };
+        let msg = refusal_message("credentials revoke", &ctx);
+        assert!(msg.contains("! ta credentials revoke ..."), "{msg}");
+        assert!(!msg.contains("ta draft"), "{msg}");
+        assert!(msg.contains("Nothing was changed"), "{msg}");
     }
 
     #[test]

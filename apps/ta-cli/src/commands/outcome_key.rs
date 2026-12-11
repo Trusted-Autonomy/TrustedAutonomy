@@ -27,8 +27,14 @@ pub enum OutcomeKeyCommands {
 }
 
 fn open(project_root: &Path) -> anyhow::Result<(OutcomeKeyStore, ProjectState)> {
-    let locator = StateLocator::from_env()?;
-    let ps = ProjectState::open(project_root, &locator).map_err(|e| {
+    open_at(project_root, &StateLocator::from_env()?)
+}
+
+fn open_at(
+    project_root: &Path,
+    locator: &StateLocator,
+) -> anyhow::Result<(OutcomeKeyStore, ProjectState)> {
+    let ps = ProjectState::open(project_root, locator).map_err(|e| {
         anyhow::anyhow!(
             "cannot open the TA state directory for {} ({e}). Run `ta show state` to see where it is."
             , project_root.display()
@@ -90,7 +96,22 @@ pub fn show(project_root: &Path) -> anyhow::Result<()> {
 }
 
 pub fn execute(cmd: &OutcomeKeyCommands, config: &GatewayConfig) -> anyhow::Result<()> {
-    let (store, _ps) = open(&config.workspace_root)?;
+    execute_at(cmd, config, &StateLocator::from_env()?)
+}
+
+/// Changing the daemon's signing keys needs a person: a new key, a promotion
+/// or a revocation changes which envelopes every poller trusts.
+fn execute_at(
+    cmd: &OutcomeKeyCommands,
+    config: &GatewayConfig,
+    locator: &StateLocator,
+) -> anyhow::Result<()> {
+    super::human_auth::require_human_for(match cmd {
+        OutcomeKeyCommands::Rotate => "outcome-key rotate",
+        OutcomeKeyCommands::Promote => "outcome-key promote",
+        OutcomeKeyCommands::Revoke { .. } => "outcome-key revoke",
+    })?;
+    let (store, _ps) = open_at(&config.workspace_root, locator)?;
     let now = chrono::Utc::now().timestamp();
     match cmd {
         OutcomeKeyCommands::Rotate => {

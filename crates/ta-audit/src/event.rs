@@ -39,6 +39,11 @@ pub enum AuditAction {
     /// An outcome signing key was staged, promoted or revoked (`ta outcome-key`).
     /// Records the key id and action, never key material.
     OutcomeKeyChanged,
+    /// The per-machine read lists of the chat-mode session were changed
+    /// (`ta chat-read machine set`). The metadata says whether the change
+    /// widened or narrowed what a chat session may read, and which entries
+    /// were added or removed.
+    ReadScopeChanged,
     /// A task-intake request changed state (`ta_request_task` queued,
     /// deduplicated or refused it; a drain claimed it; a consumer drafted,
     /// applied, rejected or expired it). The metadata carries `request_id`,

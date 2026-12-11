@@ -232,21 +232,29 @@ pub fn execute(cmd: &CredentialsCommands, config: &GatewayConfig) -> anyhow::Res
             secret,
             scope,
         } => {
+            super::human_auth::require_human_for("credentials add")?;
             let secret = secret.resolve()?;
             add_credential(config, name, service, &secret, scope)
         }
         CredentialsCommands::List => list_credentials(config),
         CredentialsCommands::Update { id, secret } => {
+            super::human_auth::require_human_for("credentials update")?;
             let secret = secret.resolve()?;
             update_credential(config, id, &secret)
         }
-        CredentialsCommands::Revoke { id } => revoke_credential(config, id),
+        CredentialsCommands::Revoke { id } => {
+            super::human_auth::require_human_for("credentials revoke")?;
+            revoke_credential(config, id)
+        }
         CredentialsCommands::Grant {
             id,
             agent,
             scope,
             ttl,
-        } => grant_token(config, id, agent, scope, *ttl),
+        } => {
+            super::human_auth::require_human_for("credentials grant")?;
+            grant_token(config, id, agent, scope, *ttl)
+        }
         CredentialsCommands::Custody { action } => custody(config, action.as_ref()),
     }
 }

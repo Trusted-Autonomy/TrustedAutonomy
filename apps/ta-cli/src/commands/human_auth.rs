@@ -183,6 +183,18 @@ pub(crate) fn test_support_set_gate(ctx: Option<human::AgentContext>, credential
     TEST_GATE.with(|g| *g.borrow_mut() = (ctx, credential_present));
 }
 
+/// Test hook: this thread now looks like a headless agent with no human
+/// credential, so every `require_human_for` is refused.
+#[cfg(test)]
+pub(crate) fn test_support_headless_agent() {
+    test_support_set_gate(
+        Some(human::AgentContext {
+            signals: vec!["no interactive terminal (headless launch)".to_string()],
+        }),
+        false,
+    );
+}
+
 fn require_human_with(
     action: &str,
     context: Option<human::AgentContext>,

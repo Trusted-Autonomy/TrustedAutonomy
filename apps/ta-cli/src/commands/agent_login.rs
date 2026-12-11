@@ -145,6 +145,7 @@ pub fn execute(cmd: &AgentLoginCommands, project_root: &Path) -> anyhow::Result<
     } = cmd
     {
         use std::io::IsTerminal;
+        require_human_to_approve_overrides(*yes, *revoke, std::io::stdin().is_terminal())?;
         let root = project.as_deref().unwrap_or(project_root);
         let user_file = ta_credentials::agent_login::user_override_path();
         let mut approvals = ta_credentials::agent_login_overrides::OverrideApprovals::open();
@@ -191,6 +192,21 @@ pub fn execute(cmd: &AgentLoginCommands, project_root: &Path) -> anyhow::Result<
         std::process::exit(code);
     }
     Ok(())
+}
+
+/// Approving a project's security-relevant overrides (where a stored login is
+/// sent, what TA runs) needs a person: `--yes`, or an interactive prompt that a
+/// pseudo-terminal could answer. Reviewing without approving, and `--revoke`
+/// (which only takes approvals away), stay open to everyone.
+fn require_human_to_approve_overrides(
+    yes: bool,
+    revoke: bool,
+    interactive: bool,
+) -> anyhow::Result<()> {
+    if revoke || !(yes || interactive) {
+        return Ok(());
+    }
+    super::human_auth::require_human_for("agent-login approve-overrides")
 }
 
 /// Run one command; returns the exit code.
@@ -1435,5 +1451,36 @@ auth = "bearer"
         assert_eq!(doc["verify_host"], "api.openai.com");
         assert_eq!(doc["unapproved_project_override"], json!(["verify.url"]));
         assert!(!err.contains(SENTINEL) && !out.contains(SENTINEL));
+    }
+
+    #[test]
+    fn a_headless_caller_cannot_approve_overrides_with_yes() {
+        super::super::human_auth::test_support_headless_agent();
+        let project = tempfile::tempdir().unwrap();
+        let cmd = AgentLoginCommands::ApproveOverrides {
+            project: Some(project.path().to_path_buf()),
+            yes: true,
+            revoke: false,
+        };
+        let err = execute(&cmd, project.path()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("refusing to agent-login approve-overrides"),
+            "{msg}"
+        );
+        assert!(msg.contains("ta login"), "{msg}");
+        assert!(msg.contains("Nothing was changed"), "{msg}");
+    }
+
+    #[test]
+    fn only_approving_is_gated_not_reviewing_or_revoking() {
+        super::super::human_auth::test_support_headless_agent();
+        // A prompt a pseudo-terminal could answer is gated too.
+        assert!(require_human_to_approve_overrides(false, false, true).is_err());
+        assert!(require_human_to_approve_overrides(true, false, false).is_err());
+        // Review only (no --yes, no terminal) and --revoke stay open.
+        assert!(require_human_to_approve_overrides(false, false, false).is_ok());
+        assert!(require_human_to_approve_overrides(true, true, false).is_ok());
+        assert!(require_human_to_approve_overrides(false, true, true).is_ok());
     }
 }

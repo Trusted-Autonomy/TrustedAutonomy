@@ -25,6 +25,7 @@ agent  ->  staging copy  ->  OS sandbox  ->  MCP gateway  ->  draft review  ->  
 
 - A person, in a terminal, with `ta draft approve <id>`. Or in the Studio, or from the Wayfinder attention queue.
 - When the CLI sees an agent context, it refuses approve, deny and apply unless the human credential is present. That detection is advisory: an agent can hide the markers it looks for.
+- The same check now guards the commands that change who or what is trusted: `ta credentials add|update|revoke|grant`, `ta agent-login approve-overrides` (when it approves), `ta outcome-key rotate|promote|revoke`, `ta audit ledger gc`, and `ta chat-read machine set` when it widens what a chat session may read. Narrowing the chat read lists does not need a person. A refused command changes nothing. This stops a sandboxed or headless agent that has no human credential. It is a speed bump against a process that runs as your OS user, not a wall.
 - Daemon routes that change state need the human credential, or a Write/Admin bearer token from a non-loopback caller. A relay (service-account) token is never enough on its own.
 - The MCP tool `ta_draft` has only `build`, `submit`, `status` and `list`. An agent cannot approve through MCP. `channels.review` is ignored by the MCP server.
 

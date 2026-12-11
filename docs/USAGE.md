@@ -6874,6 +6874,18 @@ refusing to approve: this looks like an agent context (CLAUDECODE is set; ...) a
 
 The commands the daemon runs for you (`POST /api/cmd`) run without a terminal, so the machine running the daemon must have had `ta login` run on it.
 
+#### Other commands that need a person
+
+The same check (agent context and no human credential: refused, nothing changed) guards the commands that change who or what TA trusts:
+
+- `ta credentials add`, `update`, `revoke` and `grant`. The refusal comes before any secret is read from standard input or the environment.
+- `ta agent-login approve-overrides` when it would approve (`--yes`, or the interactive prompt). Review-only runs and `--revoke` are not gated.
+- `ta outcome-key rotate`, `promote` and `revoke`.
+- `ta audit ledger gc` (a `--dry-run` is not gated).
+- `ta chat-read machine set`, only when the new lists widen what a chat session may read (a new allow entry, or a removed deny entry). A change that only narrows is applied at once. Every change is recorded in the audit log as a `read_scope_changed` event; a widening is recorded before it is written and is refused if the record cannot be written.
+
+The refusal names the command, says nothing was changed, and says how to run it yourself (`ta login` once, then run it in your own terminal). This is a speed bump against a process that runs as your OS user, not a wall: it stops a sandboxed or headless agent that has no human credential, nothing more.
+
 ### Letting a Coding Assistant Approve for You (Agent Delegation)
 
 While approvals do not yet happen in Wayfinder, you can run `ta login --file` and let a coding assistant run `ta draft approve`, `ta draft deny` and `ta draft apply` for you. Because your credential is present, the CLI accepts those commands from an agent context. TA records them honestly as delegated, not as something you did by hand.
@@ -9162,7 +9174,12 @@ ta audit ledger gc --older-than 6m   # 6 months
 ta audit ledger gc --older-than 90d  # 90 days
 ```
 
-GC rewrites the ledger atomically (temp file + rename) and re-anchors the hash chain so `verify` still passes after pruning.
+GC rewrites the ledger atomically (temp file + rename) and re-anchors the hash chain so `verify` still passes after pruning. It needs a person (see "Other commands that need a person") and works like this:
+
+- It verifies the ledger first (hash chain, signatures and signed checkpoints). If that fails, GC refuses and changes nothing, because re-chaining would hide the damage. Run `ta audit ledger verify` to see what is wrong.
+- The removed entries are written to `goal-audit-archive/goal-audit-<UTC time>.jsonl` next to the ledger before anything is deleted, and the path is printed.
+- A signed epoch checkpoint is recorded so the shorter ledger is the new baseline. If that cannot be recorded, GC exits with an error that says how to finish (`ta audit ledger checkpoint --epoch`).
+- A retention that covers every entry (for example `--older-than 0d`) is refused as it would empty the ledger. Pass `--remove-all` to do it on purpose; the entries are still archived.
 
 #### Migrating from goal-history.jsonl
 
