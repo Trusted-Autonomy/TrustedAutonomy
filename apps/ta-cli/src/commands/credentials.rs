@@ -1167,4 +1167,136 @@ mod tests {
         }
         assert_eq!(std::fs::read(&vault_path).unwrap(), planted);
     }
+
+    fn vault_secret(config: &GatewayConfig, id: uuid::Uuid) -> String {
+        FileVault::open(&cred_config(config))
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .secret
+    }
+
+    fn assert_refused(err: &anyhow::Error, action: &str) {
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&format!("refusing to {action}")), "{msg}");
+        assert!(msg.contains("ta login"), "says what to do: {msg}");
+        assert!(msg.contains("Nothing was changed"), "{msg}");
+    }
+
+    #[test]
+    fn a_headless_caller_cannot_add_a_credential() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        let cmd = parse(
+            &ADD.iter()
+                .copied()
+                .chain(["--secret", "x"])
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        super::super::human_auth::test_support_headless_agent();
+        let err = execute(&cmd, &config).unwrap_err();
+        assert_refused(&err, "credentials add");
+        let vault = FileVault::open(&cred_config(&config)).unwrap();
+        assert!(vault.list().unwrap().is_empty(), "nothing was stored");
+    }
+
+    #[test]
+    fn a_headless_caller_cannot_rotate_a_credential() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        add_credential(&config, "k", "svc", "old-secret", &[]).unwrap();
+        let id = FileVault::open(&cred_config(&config))
+            .unwrap()
+            .list()
+            .unwrap()[0]
+            .id;
+        let cmd = parse(&["update", &id.to_string(), "--secret", "new-secret"]).unwrap();
+        super::super::human_auth::test_support_headless_agent();
+        let err = execute(&cmd, &config).unwrap_err();
+        assert_refused(&err, "credentials update");
+        assert_eq!(vault_secret(&config, id), "old-secret");
+    }
+
+    #[test]
+    fn a_headless_caller_cannot_revoke_a_credential() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        add_credential(&config, "k", "svc", "s3", &[]).unwrap();
+        let id = FileVault::open(&cred_config(&config))
+            .unwrap()
+            .list()
+            .unwrap()[0]
+            .id;
+        let cmd = parse(&["revoke", &id.to_string()]).unwrap();
+        super::super::human_auth::test_support_headless_agent();
+        let err = execute(&cmd, &config).unwrap_err();
+        assert_refused(&err, "credentials revoke");
+        assert_eq!(
+            FileVault::open(&cred_config(&config))
+                .unwrap()
+                .list()
+                .unwrap()
+                .len(),
+            1,
+            "the credential is still there"
+        );
+    }
+
+    #[test]
+    fn a_headless_caller_cannot_mint_a_grant() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        add_credential(&config, "k", "svc", "s3", &["read".into()]).unwrap();
+        let id = FileVault::open(&cred_config(&config))
+            .unwrap()
+            .list()
+            .unwrap()[0]
+            .id;
+        let cmd = parse(&[
+            "grant",
+            &id.to_string(),
+            "--agent",
+            "a1",
+            "--scope",
+            "read",
+            "--ttl",
+            "60",
+        ])
+        .unwrap();
+        super::super::human_auth::test_support_headless_agent();
+        let err = execute(&cmd, &config).unwrap_err();
+        assert_refused(&err, "credentials grant");
+        assert!(
+            !dir.path().join(".ta").join("broker_root.key").exists(),
+            "no broker key was even opened"
+        );
+    }
+
+    #[test]
+    fn a_person_at_a_terminal_can_still_use_every_credential_command() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(&dir);
+        super::super::human_auth::test_support_set_gate(None, false);
+        let add = parse(
+            &ADD.iter()
+                .copied()
+                .chain(["--secret", "x"])
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        execute(&add, &config).unwrap();
+        let id = FileVault::open(&cred_config(&config))
+            .unwrap()
+            .list()
+            .unwrap()[0]
+            .id;
+        execute(
+            &parse(&["update", &id.to_string(), "--secret", "y"]).unwrap(),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(vault_secret(&config, id), "y");
+        execute(&parse(&["revoke", &id.to_string()]).unwrap(), &config).unwrap();
+    }
 }

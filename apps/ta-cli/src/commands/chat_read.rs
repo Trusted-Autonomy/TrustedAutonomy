@@ -1294,4 +1294,94 @@ mod tests {
             j.reason
         );
     }
+
+    #[test]
+    fn a_headless_caller_cannot_widen_the_machine_read_lists() {
+        let s = scratch();
+        let (notes, shared, private) = (s.p("notes"), s.p("shared"), s.p("notes/private"));
+        // A person sets the starting point: allow notes, deny notes/private.
+        s.set(std::slice::from_ref(&notes), std::slice::from_ref(&private));
+        let file = chat_launch::machine_lists_path(&s.root, &s.locator);
+        let before = std::fs::read(&file).unwrap();
+        let audited_before = s.recorded_changes().len();
+
+        super::super::human_auth::test_support_headless_agent();
+        // A new allow entry widens.
+        let err = s
+            .try_set(&[notes.clone(), shared], std::slice::from_ref(&private))
+            .err()
+            .expect("adding an allow entry must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("refusing to chat-read machine set"), "{msg}");
+        assert!(msg.contains("ta login"), "{msg}");
+        assert!(msg.contains("widen"), "{msg}");
+        assert!(msg.contains("Nothing was written"), "{msg}");
+        // Dropping a deny entry widens too.
+        let err = s.try_set(&[notes], &[]).err().expect("removing a deny");
+        assert!(format!("{err:#}").contains("refusing to chat-read machine set"));
+
+        assert_eq!(std::fs::read(&file).unwrap(), before, "overlay untouched");
+        assert_eq!(
+            s.recorded_changes().len(),
+            audited_before,
+            "nothing audited"
+        );
+    }
+
+    #[test]
+    fn narrowing_stays_immediate_for_a_headless_caller_and_is_audited() {
+        let s = scratch();
+        let (notes, shared, private) = (s.p("notes"), s.p("shared"), s.p("notes/private"));
+        s.set(&[notes.clone(), shared], &[]);
+
+        super::super::human_auth::test_support_headless_agent();
+        // Fewer allow entries and a new deny entry: narrower on both counts.
+        let out = s.try_set(&[notes], std::slice::from_ref(&private)).unwrap();
+        assert_eq!(out.change.label(), "narrowed");
+        let on_disk = chat_launch::read_machine_lists(&out.machine_file).unwrap();
+        assert_eq!(on_disk.deny, vec![private.clone()]);
+
+        let recorded = s.recorded_changes();
+        let last = recorded.last().expect("the narrowing is audited");
+        assert_eq!(last["change"], "narrowed");
+        assert_eq!(last["added_deny"], json!([private]));
+    }
+
+    #[test]
+    fn a_widening_by_a_person_is_audited_before_it_is_written() {
+        let s = scratch();
+        let notes = s.p("notes");
+        let out = s.set(std::slice::from_ref(&notes), &[]);
+        assert_eq!(out.change.label(), "widened");
+        let recorded = s.recorded_changes();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["change"], "widened");
+        assert_eq!(recorded[0]["added_allow"], json!([notes]));
+
+        // Setting the same lists again changes nothing and records nothing.
+        let again = s.set(&[notes], &[]);
+        assert_eq!(again.change.label(), "unchanged");
+        assert_eq!(s.recorded_changes().len(), 1);
+    }
+
+    #[test]
+    fn a_widening_that_cannot_be_audited_is_not_written() {
+        let s = scratch();
+        // A directory where the audit log should be makes appending fail.
+        std::fs::create_dir_all(s.audit_log()).unwrap();
+        let err = machine_set(&s.root, &s.locator, &[s.p("notes")], &[], &s.audit_log())
+            .err()
+            .expect("no audit record, no widening");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("could not write the audit record"), "{msg}");
+        assert!(msg.contains("nothing was written"), "{msg}");
+        let file = chat_launch::machine_lists_path(&s.root, &s.locator);
+        assert!(
+            chat_launch::read_machine_lists(&file)
+                .unwrap()
+                .allow
+                .is_empty(),
+            "the overlay must not have been written"
+        );
+    }
 }

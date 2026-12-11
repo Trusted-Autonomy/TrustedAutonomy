@@ -1119,6 +1119,62 @@ fn ledger_checkpoint(
     Ok(())
 }
 
+/// Where `ledger gc` keeps the entries it removes: `goal-audit-archive/` next
+/// to the ledger, one file per run.
+fn gc_archive_path(
+    ledger: &std::path::Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::path::PathBuf {
+    let stem = ledger
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "goal-audit".to_string());
+    ledger
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("goal-audit-archive")
+        .join(format!("{stem}-{}.jsonl", now.format("%Y%m%dT%H%M%SZ")))
+}
+
+/// Write the entries about to be removed, exactly as they were recorded (their
+/// original `previous_hash` included), and flush them to disk.
+fn write_gc_archive(
+    archive: &std::path::Path,
+    removed: &[ta_audit::AuditEntry],
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let dir = archive.parent().expect("archive path has a directory");
+    std::fs::create_dir_all(dir).map_err(|e| {
+        anyhow::anyhow!(
+            "could not create the archive directory {} ({e}); nothing was removed. Check \
+             permissions and free disk space, then re-run `ta audit ledger gc`.",
+            dir.display()
+        )
+    })?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(archive)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "could not create the archive file {} ({e}); nothing was removed. Check \
+                 permissions and free disk space, then re-run `ta audit ledger gc`.",
+                archive.display()
+            )
+        })?;
+    for entry in removed {
+        serde_json::to_writer(&mut file, entry)?;
+        file.write_all(b"\n")?;
+    }
+    file.sync_all().map_err(|e| {
+        anyhow::anyhow!(
+            "could not flush the archive file {} to disk ({e}); nothing was removed.",
+            archive.display()
+        )
+    })?;
+    Ok(())
+}
+
 fn ledger_gc(
     config: &GatewayConfig,
     older_than: &str,
@@ -1185,6 +1241,10 @@ fn ledger_gc(
             cutoff.format("%Y-%m-%d")
         );
         println!("[dry-run] Would retain {} entries.", retain.len());
+        println!(
+            "[dry-run] Would archive the removed entries to {}.",
+            archive.display()
+        );
         return Ok(());
     }
 

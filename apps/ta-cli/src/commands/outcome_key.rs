@@ -143,3 +143,99 @@ fn execute_at(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A project and a state directory, both temporary, with an active key.
+    fn setup() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        GatewayConfig,
+        StateLocator,
+        OutcomeKeyStore,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let config = GatewayConfig::for_project(project.path());
+        let locator = StateLocator::at(state.path());
+        let (store, _ps) = open_at(project.path(), &locator).unwrap();
+        (project, state, config, locator, store)
+    }
+
+    fn assert_refused(err: &anyhow::Error, action: &str) {
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&format!("refusing to {action}")), "{msg}");
+        assert!(msg.contains("ta login"), "says what to do: {msg}");
+        assert!(msg.contains("Nothing was changed"), "{msg}");
+    }
+
+    #[test]
+    fn a_headless_caller_cannot_stage_a_new_outcome_key() {
+        let (_p, _s, config, locator, store) = setup();
+        let now = chrono::Utc::now().timestamp();
+        store.ensure_active(now).unwrap();
+        let before = std::fs::read(store.registry_path()).unwrap();
+
+        super::super::human_auth::test_support_headless_agent();
+        let err = execute_at(&OutcomeKeyCommands::Rotate, &config, &locator).unwrap_err();
+
+        assert_refused(&err, "outcome-key rotate");
+        assert_eq!(std::fs::read(store.registry_path()).unwrap(), before);
+        assert!(!config.audit_log.exists(), "no key change was recorded");
+    }
+
+    #[test]
+    fn a_headless_caller_cannot_promote_or_revoke_an_outcome_key() {
+        let (_p, _s, config, locator, store) = setup();
+        let now = chrono::Utc::now().timestamp();
+        let active = store
+            .ensure_active(now)
+            .unwrap()
+            .active()
+            .unwrap()
+            .kid
+            .clone();
+        store.stage_rotation(now).unwrap();
+        let before = std::fs::read(store.registry_path()).unwrap();
+
+        super::super::human_auth::test_support_headless_agent();
+        let promote = execute_at(&OutcomeKeyCommands::Promote, &config, &locator).unwrap_err();
+        assert_refused(&promote, "outcome-key promote");
+        let revoke = execute_at(
+            &OutcomeKeyCommands::Revoke { kid: active },
+            &config,
+            &locator,
+        )
+        .unwrap_err();
+        assert_refused(&revoke, "outcome-key revoke");
+
+        assert_eq!(std::fs::read(store.registry_path()).unwrap(), before);
+        assert!(!config.audit_log.exists(), "no key change was recorded");
+    }
+
+    #[test]
+    fn a_person_at_a_terminal_can_still_rotate_promote_and_revoke() {
+        let (_p, _s, config, locator, store) = setup();
+        let now = chrono::Utc::now().timestamp();
+        let first = store
+            .ensure_active(now)
+            .unwrap()
+            .active()
+            .unwrap()
+            .kid
+            .clone();
+        super::super::human_auth::test_support_set_gate(None, false);
+
+        execute_at(&OutcomeKeyCommands::Rotate, &config, &locator).unwrap();
+        execute_at(&OutcomeKeyCommands::Promote, &config, &locator).unwrap();
+        execute_at(
+            &OutcomeKeyCommands::Revoke { kid: first },
+            &config,
+            &locator,
+        )
+        .unwrap();
+        assert!(config.audit_log.exists(), "each change is audited");
+    }
+}
