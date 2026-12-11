@@ -2791,4 +2791,248 @@ mod tests {
         assert!(audit.contains("gate://g1/workflow_gate"), "{audit}");
         assert!(audit.contains("refused"), "{audit}");
     }
+
+    // ── gates after approval: `ta draft apply` and `ta release-set cut` ──────────────
+
+    #[cfg(unix)]
+    fn host_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@localhost")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@localhost")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The world's project as a git repository with two commits.
+    #[cfg(unix)]
+    fn git_project(w: &GateWorld) {
+        host_git(&w.project, &["init", "-q"]);
+        std::fs::write(w.project.join(".gitignore"), ".ta/\n").unwrap();
+        std::fs::write(w.project.join("tracked.txt"), "first\n").unwrap();
+        host_git(&w.project, &["add", "-A"]);
+        host_git(&w.project, &["commit", "-q", "-m", "one"]);
+        std::fs::write(w.project.join("tracked.txt"), "committed\n").unwrap();
+        host_git(&w.project, &["commit", "-q", "-am", "two"]);
+    }
+
+    #[cfg(unix)]
+    fn approved<'a>(
+        gateway: &'a GatewayConfig,
+        w: &'a GateWorld,
+        source: CopySource,
+    ) -> PostApprovalGate<'a> {
+        PostApprovalGate {
+            gateway,
+            project_root: &w.project,
+            goal_id: "g-apply".to_string(),
+            what: APPLY_GATE,
+            source,
+        }
+    }
+
+    #[cfg(unix)]
+    fn copies_left(gateway: &GatewayConfig) -> Vec<String> {
+        std::fs::read_dir(&gateway.staging_dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with(".gate-copy-"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The post-approval gate runs on a copy of the merged tree, with its own git state,
+    /// and the copy is gone afterwards; the real tree is never written. The opt-out runs
+    /// in the real tree, as the gate always did before.
+    #[cfg(unix)]
+    #[test]
+    fn post_approval_gate_runs_in_a_copy_with_git_state_and_leaves_the_real_tree_alone() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        git_project(&w);
+        // The merged result: an edit and a new file, not committed yet.
+        std::fs::write(w.project.join("tracked.txt"), "merged\n").unwrap();
+        std::fs::write(w.project.join("added.txt"), "new\n").unwrap();
+        let gateway = GatewayConfig::for_project(&w.project);
+
+        // It sees the merged files, a clean one-commit git repository of them, and can
+        // write beside them.
+        let cmd = "touch made_by_gate && grep -q merged tracked.txt && test -f added.txt \
+                   && git diff --exit-code >/dev/null && test \"$(git rev-list --count HEAD)\" = 1";
+        let r = run_verification_post_approval_with(
+            &simple_config(vec![cmd], 120),
+            &approved(&gateway, &w, CopySource::WorkingTree),
+            verify_sandbox::detect_provider(),
+        );
+        assert!(r.passed, "{:?}", r.warnings);
+        assert!(
+            !w.project.join("made_by_gate").exists(),
+            "the gate wrote into the real project"
+        );
+        assert_eq!(
+            host_git(&w.project, &["rev-list", "--count", "HEAD"]),
+            "2",
+            "the real repository's history is not the copy's"
+        );
+        assert!(copies_left(&gateway).is_empty(), "the copy was not deleted");
+        let audit = std::fs::read_to_string(&gateway.audit_log).unwrap_or_default();
+        assert!(!audit.contains("unsandboxed"), "{audit}");
+
+        // Control: with the owner's opt-out the same command writes into the real tree.
+        let mut open = simple_config(vec!["touch made_by_gate"], 120);
+        open.unsandboxed = true;
+        let r = run_verification_post_approval_with(
+            &open,
+            &approved(&gateway, &w, CopySource::WorkingTree),
+            verify_sandbox::detect_provider(),
+        );
+        assert!(r.passed, "{:?}", r.warnings);
+        assert!(w.project.join("made_by_gate").exists());
+        let audit = std::fs::read_to_string(&gateway.audit_log).unwrap_or_default();
+        assert!(audit.contains("unsandboxed-opt-out"), "{audit}");
+        assert!(audit.contains("gate://g-apply/apply_verify"), "{audit}");
+    }
+
+    /// A gate that tries to write outside its copy (outside the project, into the real
+    /// project, into the real `.git/hooks`) is stopped: nothing lands there.
+    #[cfg(unix)]
+    #[test]
+    fn post_approval_gate_cannot_write_outside_its_copy() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        git_project(&w);
+        let gateway = GatewayConfig::for_project(&w.project);
+        let hook = w.project.join(".git/hooks/post-commit");
+        let targets = [w.outside.join("leak"), w.project.join("leak"), hook.clone()];
+        for target in &targets {
+            let cmd = format!("echo pwned > '{}'", target.display());
+            let r = run_verification_post_approval_with(
+                &simple_config(vec![&cmd], 120),
+                &approved(&gateway, &w, CopySource::WorkingTree),
+                verify_sandbox::detect_provider(),
+            );
+            // Seatbelt refuses the write, so the gate fails. Linux gives the command a
+            // private view of these paths, so it "succeeds" there and is discarded: the
+            // not-written check below holds on every platform.
+            if cfg!(target_os = "macos") {
+                assert!(!r.passed, "a write to {} succeeded", target.display());
+                assert!(!r.refused, "{:?}", r.warnings);
+            }
+            assert!(!target.exists(), "the gate wrote {}", target.display());
+        }
+        assert!(copies_left(&gateway).is_empty());
+
+        // Control: unconfined (the owner's opt-out), the same write lands.
+        let cmd = format!("echo pwned > '{}'", targets[0].display());
+        let mut open = simple_config(vec![&cmd], 120);
+        open.unsandboxed = true;
+        let r = run_verification_post_approval_with(
+            &open,
+            &approved(&gateway, &w, CopySource::WorkingTree),
+            verify_sandbox::detect_provider(),
+        );
+        assert!(r.passed, "{:?}", r.warnings);
+        assert!(targets[0].exists());
+    }
+
+    /// With no usable sandbox the gate is refused, audited, and nothing runs in its place.
+    #[cfg(unix)]
+    #[test]
+    fn post_approval_gate_without_a_sandbox_is_refused_and_runs_nothing() {
+        let w = gate_world();
+        git_project(&w);
+        let gateway = GatewayConfig::for_project(&w.project);
+        let cmd = format!(
+            "touch '{}' && touch ran_here",
+            w.outside.join("ran").display()
+        );
+        let r = run_verification_post_approval_with(
+            &simple_config(vec![&cmd], 60),
+            &approved(&gateway, &w, CopySource::WorkingTree),
+            SandboxProvider::None,
+        );
+        assert!(!r.passed);
+        assert!(r.refused);
+        assert!(
+            !w.outside.join("ran").exists(),
+            "the gate ran without a sandbox"
+        );
+        assert!(!w.project.join("ran_here").exists());
+        let text = &r.warnings.last().unwrap().output;
+        assert!(text.contains("was not run"), "{text}");
+        assert!(text.contains("unsandboxed = true"), "{text}");
+        assert!(text.contains("--skip-verify"), "{text}");
+        let audit = std::fs::read_to_string(&gateway.audit_log).unwrap_or_default();
+        assert!(audit.contains("gate://g-apply/apply_verify"), "{audit}");
+        assert!(audit.contains("refused"), "{audit}");
+        assert!(copies_left(&gateway).is_empty());
+    }
+
+    /// A copy that cannot be made refuses the gate too (it must not fall back to the
+    /// real tree), and says what to do.
+    #[cfg(unix)]
+    #[test]
+    fn post_approval_gate_refuses_when_the_copy_cannot_be_made() {
+        let w = gate_world();
+        git_project(&w);
+        let mut gateway = GatewayConfig::for_project(&w.project);
+        let blocker = w.outside.join("not_a_dir");
+        std::fs::write(&blocker, "file").unwrap();
+        gateway.staging_dir = blocker.join("staging");
+        let cmd = format!("touch '{}'", w.project.join("ran_here").display());
+        let r = run_verification_post_approval_with(
+            &simple_config(vec![&cmd], 60),
+            &approved(&gateway, &w, CopySource::WorkingTree),
+            verify_sandbox::detect_provider(),
+        );
+        assert!(r.refused, "{:?}", r.warnings);
+        assert!(
+            !w.project.join("ran_here").exists(),
+            "the gate ran in the real tree"
+        );
+        let text = &r.warnings.last().unwrap().output;
+        assert!(text.contains("could not be made"), "{text}");
+        assert!(text.contains("unsandboxed = true"), "{text}");
+        let audit = std::fs::read_to_string(&gateway.audit_log).unwrap_or_default();
+        assert!(audit.contains("gate://g-apply/apply_verify"), "{audit}");
+    }
+
+    /// The release gate checks what is committed on the release branch, not the local
+    /// edits and stray files of the working tree.
+    #[cfg(unix)]
+    #[test]
+    fn post_approval_gate_on_head_sees_only_committed_files() {
+        let w = gate_world();
+        if !sandbox_usable(&w) {
+            return;
+        }
+        git_project(&w);
+        std::fs::write(w.project.join("tracked.txt"), "local edit\n").unwrap();
+        std::fs::write(w.project.join("stray.txt"), "untracked\n").unwrap();
+        let gateway = GatewayConfig::for_project(&w.project);
+        let r = run_verification_post_approval_with(
+            &simple_config(
+                vec!["grep -q committed tracked.txt && ! test -e stray.txt"],
+                120,
+            ),
+            &approved(&gateway, &w, CopySource::Head),
+            verify_sandbox::detect_provider(),
+        );
+        assert!(r.passed, "{:?}", r.warnings);
+    }
 }
