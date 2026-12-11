@@ -26,6 +26,9 @@ use ta_runtime::verify_sandbox::{self, VerifyExtras, VerifyLimits, VerifyOutcome
 use ta_runtime::SandboxProvider;
 use ta_submit::config::{VerifyCommand, VerifyConfig};
 
+mod gate_copy;
+pub(crate) use gate_copy::CopySource;
+
 /// Result of running verification commands.
 #[derive(Debug)]
 pub struct VerificationResult {
@@ -127,14 +130,11 @@ pub(crate) enum GateRun {
     Refused(String),
 }
 
-/// Run the `[verify]` commands on the host, in `dir`, unconfined and with the caller's
-/// whole environment.
-///
-/// For the owner's own commands in the owner's own tree after approval (`ta draft apply`,
-/// a release gate). The gate that runs on a goal's staging copy before the draft exists
-/// ([`run_verification_in_staging`]) runs the agent-written code, so it uses the OS
-/// sandbox; this one does not.
-pub fn run_verification(config: &VerifyConfig, dir: &Path) -> VerificationResult {
+/// Run the `[verify]` commands on the host, in `dir`, unconfined. Test helper for the step
+/// runner: no production gate runs unconfined in the real tree except by the owner's
+/// `[verify] unsandboxed = true`, which goes through [`run_gate_command`].
+#[cfg(test)]
+fn run_verification(config: &VerifyConfig, dir: &Path) -> VerificationResult {
     run_steps(
         config,
         "unconfined, on the host",
@@ -175,6 +175,16 @@ fn run_verification_in_staging_with(
     ctx: &GateContext,
     provider: SandboxProvider,
 ) -> VerificationResult {
+    run_verification_as(config, ctx, "verify", provider)
+}
+
+/// [`run_verification_in_staging_with`] recorded in the audit log as `gate://<goal>/<what>`.
+fn run_verification_as(
+    config: &VerifyConfig,
+    ctx: &GateContext,
+    what: &'static str,
+    provider: SandboxProvider,
+) -> VerificationResult {
     if config.commands.is_empty() {
         return VerificationResult {
             passed: true,
@@ -182,13 +192,13 @@ fn run_verification_in_staging_with(
             refused: false,
         };
     }
-    announce_gate(ctx, config, "verify");
+    announce_gate(ctx, config, what);
     let mode = mode_line(config, &provider);
     run_steps(config, &mode, &mut |cmd, limits, position| {
         run_gate_command(
             ctx,
             config,
-            "verify",
+            what,
             &cmd.run,
             &cmd.run,
             limits,
@@ -196,6 +206,113 @@ fn run_verification_in_staging_with(
             provider.clone(),
         )
     })
+}
+
+/// The audit name of the `[verify]` gate `ta draft apply` runs after the merge.
+pub(crate) const APPLY_GATE: &str = "apply_verify";
+/// The audit name of the gate `ta release-set cut` runs before it pushes.
+pub(crate) const RELEASE_GATE: &str = "release_gate";
+
+/// A gate that runs after approval, against the owner's own tree.
+pub(crate) struct PostApprovalGate<'a> {
+    pub gateway: &'a GatewayConfig,
+    /// The owner's project directory. Never written by the gate commands.
+    pub project_root: &'a Path,
+    /// Names the run in the audit trail (`gate://<goal_id>/<what>`) and the sandbox's
+    /// denial log: a goal id for `ta draft apply`, the release name for a cut.
+    pub goal_id: String,
+    /// [`APPLY_GATE`] or [`RELEASE_GATE`].
+    pub what: &'static str,
+    pub source: CopySource,
+}
+
+/// Run the `[verify]`-style commands in `config` after approval: inside the OS sandbox,
+/// in a throwaway copy of the tree (see [`gate_copy`]), deleted afterwards.
+///
+/// The commands are the owner's, but they run the code that was just approved (build
+/// scripts, tests, proc macros), so they get the same confinement as the gates that run
+/// before the draft exists: no network unless `[verify] allow_hosts` lists hosts, no
+/// access to the real project, TA's state or the credential stores, writes only in the
+/// copy. The copy is made from [`CopySource`]; a gate that needs git state finds a fresh
+/// one-commit repository there.
+///
+/// A host with no usable sandbox, or a copy that cannot be made, refuses the gate
+/// (`refused`, audited): nothing runs in its place. `[verify] unsandboxed = true` is the
+/// owner's explicit opt-out: the commands then run in the real tree, with the owner's
+/// full environment, as they did before, and TA warns on every run.
+///
+/// Cost: the copy has no build cache, so a Rust project is compiled from scratch on every
+/// run; that is accepted in exchange for keeping the approved code away from the real tree.
+pub(crate) fn run_verification_post_approval(
+    config: &VerifyConfig,
+    gate: &PostApprovalGate<'_>,
+) -> VerificationResult {
+    run_verification_post_approval_with(config, gate, verify_sandbox::detect_provider())
+}
+
+fn run_verification_post_approval_with(
+    config: &VerifyConfig,
+    gate: &PostApprovalGate<'_>,
+    provider: SandboxProvider,
+) -> VerificationResult {
+    if config.commands.is_empty() {
+        return VerificationResult {
+            passed: true,
+            warnings: Vec::new(),
+            refused: false,
+        };
+    }
+    let mut ctx = GateContext::for_goal(gate.gateway, &gate.goal_id, gate.project_root);
+    ctx.project_root = gate.project_root.to_path_buf();
+    if config.unsandboxed {
+        // No copy: the owner chose to run the gates with full access, so the real tree
+        // (warm build cache, `./dev`, nix) is where they run, as before.
+        return run_verification_as(config, &ctx, gate.what, provider);
+    }
+    let copy = match gate_copy::make_gate_copy(
+        gate.project_root,
+        &gate.gateway.staging_dir,
+        gate.source,
+        &gate.goal_id,
+    ) {
+        Ok(copy) => copy,
+        Err(why) => {
+            let reason = format!(
+                "the gate commands were not run: the throwaway copy of {} they run in could not \
+                 be made ({why}). Nothing was run in its place. Free disk space or fix the \
+                 problem named above and run the gate again; `[verify] unsandboxed = true` in \
+                 .ta/workflow.toml runs the commands in the real tree without a copy or a sandbox.",
+                gate.project_root.display()
+            );
+            tracing::error!(gate = gate.what, goal_id = %gate.goal_id, "gate refused: {reason}");
+            audit_gate(&ctx, "refused", gate.what, "", &reason);
+            return VerificationResult {
+                passed: false,
+                warnings: vec![VerificationWarning {
+                    command: "(preparing the gate copy)".to_string(),
+                    exit_code: None,
+                    output: reason,
+                }],
+                refused: true,
+            };
+        }
+    };
+    ctx.staging = copy.path().to_path_buf();
+    println!(
+        "  Gate copy: {} file(s) from {} in {} ({}); deleted when the gates finish. The build \
+         cache starts empty, so a Rust project compiles from scratch.",
+        copy.files,
+        gate.source.describe(),
+        copy.path().display(),
+        if copy.git_state {
+            "with a fresh one-commit git repository of those files"
+        } else {
+            "no git state"
+        }
+    );
+    let result = run_verification_as(config, &ctx, gate.what, provider);
+    copy.remove();
+    result
 }
 
 /// The longest a workflow gate or golden check may run, however much progress it shows.
@@ -752,7 +869,7 @@ pub(crate) fn run_gate_command(
              a kernel with Landlock and seccomp; Windows: AppContainer), or accept the risk \
              by setting `unsandboxed = true` under [verify] in .ta/workflow.toml (the \
              commands then run with your full access, and TA warns on every run).{}",
-            if what == "verify" {
+            if what == "verify" || what == APPLY_GATE {
                 " Or skip the [verify] gates for one run with `--skip-verify`."
             } else {
                 ""

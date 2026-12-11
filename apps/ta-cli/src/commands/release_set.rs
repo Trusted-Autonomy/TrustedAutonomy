@@ -719,10 +719,36 @@ fn cut_on_release_branch(config: &GatewayConfig, rs: &ReleaseSet) -> Result<(Str
         let mut gate = wf.verify.clone();
         gate.commands = gate_cmds.clone();
         println!(
-            "[release-set] Running the release gate on {branch} ({} command(s))...",
-            gate_cmds.len()
+            "[release-set] Running the release gate on {branch} ({} command(s)) {}...",
+            gate_cmds.len(),
+            if gate.unsandboxed {
+                "UNSANDBOXED in the project tree (`[verify] unsandboxed = true`)"
+            } else {
+                "in the OS sandbox, on a clean copy of its committed files"
+            }
         );
-        let result = super::verify::run_verification(&gate, root);
+        let result = super::verify::run_verification_post_approval(
+            &gate,
+            &super::verify::PostApprovalGate {
+                gateway: config,
+                project_root: root,
+                goal_id: format!("release-{}", rs.name),
+                what: super::verify::RELEASE_GATE,
+                source: super::verify::CopySource::Head,
+            },
+        );
+        if result.refused {
+            let reason = result
+                .warnings
+                .last()
+                .map(|w| w.output.as_str())
+                .unwrap_or("no reason was recorded");
+            bail!(
+                "Release gate REFUSED: the gate commands did not run, so nothing failed and \
+                 nothing passed. {reason} Nothing was pushed and no PR was opened. Make the \
+                 change the message names, then run `ta release-set cut` again."
+            );
+        }
         if !result.passed {
             let failed: Vec<String> = result
                 .warnings
@@ -740,8 +766,7 @@ fn cut_on_release_branch(config: &GatewayConfig, rs: &ReleaseSet) -> Result<(Str
             bail!(
                 "Release gate FAILED: {}. Refusing to cut: nothing was pushed and no PR was \
                  opened. Fix it on {branch} (land a fix goal while the release is open), then run \
-                 `ta release-set cut` again. Re-run the failing command yourself on {branch} to \
-                 see its full output.",
+                 `ta release-set cut` again. The gate's output is printed above.",
                 if failed.is_empty() {
                     "a gate command failed".to_string()
                 } else {
@@ -1206,5 +1231,137 @@ mod tests {
         assert!(body.contains("Invoice export (`01234567`)"));
         assert!(body.contains("Fix crash: prod down"));
         assert!(body.contains("no keywords"));
+    }
+
+    // ── the cut's gate runs in the sandbox, on a copy, before anything is pushed ────
+
+    #[cfg(unix)]
+    fn host_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@localhost")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@localhost")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A project on `release/t` with one commit ahead of `main`, a local bare remote
+    /// named `origin`, and `workflow_toml` as its workflow file.
+    #[cfg(unix)]
+    struct CutFixture {
+        _root: tempfile::TempDir,
+        project: std::path::PathBuf,
+        remote: std::path::PathBuf,
+        config: GatewayConfig,
+        rs: ReleaseSet,
+    }
+
+    #[cfg(unix)]
+    fn cut_fixture(workflow_toml: &str) -> CutFixture {
+        let root = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let remote = base.join("origin.git");
+        let project = base.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&remote).unwrap();
+        host_git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+        host_git(&project, &["init", "-q", "-b", "main"]);
+        std::fs::write(project.join(".gitignore"), ".ta/\n").unwrap();
+        std::fs::write(project.join("base.txt"), "base\n").unwrap();
+        host_git(&project, &["add", "-A"]);
+        host_git(&project, &["commit", "-q", "-m", "base"]);
+        host_git(
+            &project,
+            &["remote", "add", "origin", &remote.display().to_string()],
+        );
+        host_git(&project, &["push", "-q", "origin", "main"]);
+        let base_commit = host_git(&project, &["rev-parse", "HEAD"]);
+        host_git(&project, &["checkout", "-q", "-b", "release/t"]);
+        std::fs::write(project.join("landed.txt"), "landed\n").unwrap();
+        host_git(&project, &["add", "-A"]);
+        host_git(&project, &["commit", "-q", "-m", "a landed goal"]);
+        std::fs::create_dir_all(project.join(".ta")).unwrap();
+        std::fs::write(project.join(".ta/workflow.toml"), workflow_toml).unwrap();
+        let rs = ReleaseSet::open_new(NewRelease {
+            name: "t".into(),
+            objective: "Test the cut gate".into(),
+            wayfinder_goal_id: None,
+            plan_phases: vec![],
+            base_branch: "main".into(),
+            base_commit,
+        })
+        .unwrap();
+        CutFixture {
+            config: GatewayConfig::for_project(&project),
+            _root: root,
+            project,
+            remote,
+            rs,
+        }
+    }
+
+    /// What a gate that is stopped leaves: no release branch on the remote.
+    #[cfg(unix)]
+    fn assert_nothing_pushed(fx: &CutFixture) {
+        assert_eq!(
+            host_git(&fx.remote, &["branch", "--list", "release/t"]),
+            "",
+            "the release branch was pushed although its gate did not pass"
+        );
+    }
+
+    /// A cut gate that writes outside its copy is stopped, and nothing is pushed.
+    #[cfg(unix)]
+    #[test]
+    fn cut_gate_that_writes_outside_its_copy_stops_the_cut_before_the_push() {
+        let outside = tempfile::tempdir().unwrap();
+        let leak = outside.path().join("leak");
+        let hook = format!("echo pwned > '{}'", leak.display());
+        let fx = cut_fixture(&format!("[verify]\ncommands = [\"{hook}\"]\n"));
+        let err = cut_on_release_branch(&fx.config, &fx.rs)
+            .expect_err("a gate that is stopped must stop the cut");
+        let text = err.to_string();
+        assert_nothing_pushed(&fx);
+        if text.contains("Release gate REFUSED")
+            && std::env::var("TA_REQUIRE_SANDBOX_CONFORMANCE").as_deref() != Ok("1")
+        {
+            eprintln!("SKIP: no usable OS sandbox on this host: {text}");
+            return;
+        }
+        // Seatbelt refuses the write. Linux gives the gate a private view of the path, so
+        // the cut can go on there; the write still never reaches the host.
+        assert!(!leak.exists(), "the gate wrote outside its copy");
+        assert!(text.contains("Release gate FAILED"), "{text}");
+        assert!(text.contains("nothing was pushed"), "{text}");
+    }
+
+    /// A refused cut gate (an `allow_hosts` entry that cannot be honoured) runs nothing,
+    /// pushes nothing, says what to do, and is audited as `gate://release-<name>/release_gate`.
+    #[cfg(unix)]
+    #[test]
+    fn cut_gate_refusal_runs_nothing_and_pushes_nothing() {
+        let fx = cut_fixture(
+            "[verify]\ncommands = [\"touch gate_ran\"]\nallow_hosts = [\"not a host\"]\n",
+        );
+        let err = cut_on_release_branch(&fx.config, &fx.rs)
+            .expect_err("a refused gate must stop the cut");
+        let text = err.to_string();
+        assert!(text.contains("Release gate REFUSED"), "{text}");
+        assert!(text.contains("allow_hosts"), "{text}");
+        assert!(text.contains("Nothing was pushed"), "{text}");
+        assert!(!fx.project.join("gate_ran").exists(), "the gate ran");
+        assert_nothing_pushed(&fx);
+        let audit = std::fs::read_to_string(&fx.config.audit_log).unwrap_or_default();
+        assert!(audit.contains("gate://release-t/release_gate"), "{audit}");
+        assert!(audit.contains("refused"), "{audit}");
     }
 }

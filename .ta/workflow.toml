@@ -1,18 +1,25 @@
 [workflow]
 context_budget_chars = 100000   # reviewer agent budget (default 40k is too small for this codebase)
 
+# The gates run in the OS sandbox (no network, writes only inside the throwaway copy), so
+# they call `cargo` directly: the `./dev` / `nix develop` wrapper starts a nix daemon client
+# the sandbox refuses. The toolchain comes from the PATH `ta` was started with (rustup,
+# pinned by rust-toolchain.toml); dependencies come from the offline `cargo vendor` the
+# gate prepares first. The build cache starts empty in every gate copy, so each gate is a
+# full compile; that cost is accepted.
 [verify]
 commands = [
-    "./dev 'cargo fmt --all -- --check'",
-    "./dev 'cargo clippy --workspace --all-targets -- -D warnings'",
+    "cargo fmt --all -- --check",
+    "cargo clippy --workspace --all-targets -- -D warnings",
     # Compile-only check for the Windows target (dead_code on cfg(unix) helpers etc.), so such
     # failures are found here and not 20 minutes into CI. Skips loudly when rustup or the
     # target is missing; `ta doctor` says how to install it.
     "scripts/check-windows.sh --skip-if-unavailable",
-    "./dev 'cargo test --workspace -- --test-threads=4'",
+    "cargo test --workspace -- --test-threads=4",
 ]
 on_failure = "block"     # "block" (fail draft), "warn", or "agent" (let agent fix)
 timeout = 2400           # seconds per command (workspace full test+compile ~20min)
+no_output_timeout_secs = 900   # a silent cold compile of a big crate; a hang is still caught
 
 # End-to-end smoke stage: runs before every draft is built (ta run, ta draft build), no human
 # needed. Each case runs the real command in a scratch git repo. `ta smoke` runs them by hand.

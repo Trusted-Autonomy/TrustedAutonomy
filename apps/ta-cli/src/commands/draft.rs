@@ -9807,14 +9807,46 @@ fn apply_package(
                         )
                     );
                     let verify_started = std::time::Instant::now();
-                    let verify_result =
-                        super::verify::run_verification(&workflow_config.verify, &target_dir);
+                    // Sandboxed, in a throwaway copy of the merged tree (version bump and
+                    // plan update included): the approved code never builds or tests in the
+                    // real project. A failure or refusal bails below and the rollback guard
+                    // restores the files the apply wrote.
+                    let verify_result = super::verify::run_verification_post_approval(
+                        &workflow_config.verify,
+                        &super::verify::PostApprovalGate {
+                            gateway: config,
+                            project_root: &target_dir,
+                            goal_id: goal.goal_run_id.to_string(),
+                            what: super::verify::APPLY_GATE,
+                            source: super::verify::CopySource::WorkingTree,
+                        },
+                    );
                     super::apply_base::record_verify_duration(
                         &target_dir,
                         verify_started.elapsed(),
                         workflow_config.verify.commands.len(),
                         verify_result.passed,
                     );
+                    if verify_result.refused {
+                        let reason = verify_result
+                            .warnings
+                            .last()
+                            .map(|w| w.output.as_str())
+                            .unwrap_or("no reason was recorded");
+                        eprintln!(
+                            "\nPre-submit verification was REFUSED: the [verify] commands did not run, \
+                             so nothing failed and nothing passed.\n{reason}"
+                        );
+                        eprintln!(
+                            "\nThe files this apply wrote are being restored and nothing was \
+                             committed. Make the change the message names and re-run \
+                             `ta draft apply`, or skip the [verify] gates for this run with \
+                             `ta draft apply --skip-verify`."
+                        );
+                        anyhow::bail!(
+                            "Pre-submit verification was refused (the gate commands did not run): {reason}"
+                        );
+                    }
                     if !verify_result.passed {
                         for w in &verify_result.warnings {
                             eprintln!(
@@ -9862,6 +9894,17 @@ fn apply_package(
                             );
                         } else {
                             eprintln!("\nFix the issues above and re-run `ta draft apply`.");
+                        }
+                        if workflow_config.verify.unsandboxed {
+                            eprintln!(
+                                "The files this apply wrote are being restored and nothing was \
+                                 committed."
+                            );
+                        } else {
+                            eprintln!(
+                                "The gate ran in a throwaway copy (now deleted); the files this \
+                                 apply wrote are being restored and nothing was committed."
+                            );
                         }
                         eprintln!("To skip verification: `ta draft apply --skip-verify`");
                         anyhow::bail!("Pre-submit verification failed");
@@ -16041,7 +16084,7 @@ fn run() {
         );
         let err_msg = result.unwrap_err().to_string();
         assert!(
-            err_msg.contains("verification failed"),
+            err_msg.contains("verification failed") || err_msg.contains("verification was refused"),
             "unexpected error: {err_msg}"
         );
 
@@ -16233,6 +16276,208 @@ fn run() {
             status_output.trim().is_empty(),
             "tracked files are dirty after rollback:\n{status_output}"
         );
+    }
+
+    /// A project with one goal whose draft modifies `README.md` and adds `NEW.md`, approved
+    /// and ready for `apply_package`, with `workflow_toml` as the project's workflow file.
+    #[cfg(unix)]
+    struct ApplyGateFixture {
+        project: TempDir,
+        config: GatewayConfig,
+        pkg_id: String,
+        goal_id: String,
+    }
+
+    #[cfg(unix)]
+    fn apply_gate_fixture(workflow_toml: &str) -> ApplyGateFixture {
+        let project = TempDir::new().unwrap();
+        for cmd_args in &[
+            vec!["init"],
+            vec!["config", "user.email", "test@test.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            clear_git_env(
+                std::process::Command::new("git")
+                    .args(cmd_args)
+                    .current_dir(project.path()),
+            )
+            .output()
+            .unwrap();
+        }
+        std::fs::write(project.path().join("README.md"), "# Original\n").unwrap();
+        std::fs::write(project.path().join(".gitignore"), ".ta/\n").unwrap();
+        for cmd_args in &[vec!["add", "-A"], vec!["commit", "-m", "initial"]] {
+            clear_git_env(
+                std::process::Command::new("git")
+                    .args(cmd_args)
+                    .current_dir(project.path()),
+            )
+            .output()
+            .unwrap();
+        }
+        let config = GatewayConfig::for_project(project.path());
+        super::super::goal::execute(
+            &super::super::goal::GoalCommands::Start {
+                title: "Apply gate test".to_string(),
+                source: Some(project.path().to_path_buf()),
+                objective: "Test the post-approval gate".to_string(),
+                agent: "test-agent".to_string(),
+                phase: None,
+                follow_up: None,
+                objective_file: None,
+            },
+            &config,
+        )
+        .unwrap();
+        let goal_store = GoalRunStore::new(&config.goals_dir).unwrap();
+        let goals = goal_store.list().unwrap();
+        let goal = &goals[0];
+        let goal_id = goal.goal_run_id.to_string();
+        std::fs::write(goal.workspace_path.join("README.md"), "# Modified\n").unwrap();
+        std::fs::write(goal.workspace_path.join("NEW.md"), "new content\n").unwrap();
+        std::fs::create_dir_all(project.path().join(".ta")).unwrap();
+        std::fs::write(project.path().join(".ta/workflow.toml"), workflow_toml).unwrap();
+        build_package(&config, &goal_id, "Modified README and new file", false).unwrap();
+        let packages = load_all_packages(&config).unwrap();
+        let pkg_id = packages[0].package_id.to_string();
+        approve_package(&config, &pkg_id, "tester", false).unwrap();
+        ApplyGateFixture {
+            project,
+            config,
+            pkg_id,
+            goal_id,
+        }
+    }
+
+    #[cfg(unix)]
+    fn apply_with_gate(fx: &ApplyGateFixture) -> anyhow::Result<()> {
+        apply_package(
+            &fx.config,
+            &fx.pkg_id,
+            None,
+            true,  // git_commit: the gate runs only on a committing apply
+            false, // git_push
+            false, // git_review
+            false, // skip_verify
+            false, // dry_run
+            ta_workspace::ConflictResolution::Abort,
+            SelectiveReviewPatterns::default(),
+            None,  // phase_override
+            false, // force_apply
+            false, // validate_version
+            false, // auto_repair
+            false, // skip_plan_merge
+        )
+    }
+
+    /// The tree an aborted apply must leave: the original files, nothing new.
+    #[cfg(unix)]
+    fn assert_nothing_applied(project: &Path) {
+        assert_eq!(
+            std::fs::read_to_string(project.join("README.md")).unwrap(),
+            "# Original\n",
+            "README.md was changed by an apply that did not pass its gate"
+        );
+        assert!(
+            !project.join("NEW.md").exists(),
+            "NEW.md was left behind by an apply that did not pass its gate"
+        );
+    }
+
+    /// The `[verify]` gate of `ta draft apply` runs on a throwaway copy of the merged tree,
+    /// so a gate that writes beside its sources leaves the real project alone.
+    #[cfg(unix)]
+    #[test]
+    fn apply_gate_runs_on_a_copy_of_the_merged_tree_not_the_real_project() {
+        let fx = apply_gate_fixture(
+            "[verify]\ncommands = [\"touch made_by_gate && grep -q Modified README.md && test -f NEW.md\"]\n",
+        );
+        let result = apply_with_gate(&fx);
+        if let Err(e) = &result {
+            if e.to_string().contains("was refused")
+                && std::env::var("TA_REQUIRE_SANDBOX_CONFORMANCE").as_deref() != Ok("1")
+            {
+                eprintln!("SKIP: no usable OS sandbox on this host: {e}");
+                return;
+            }
+        }
+        result.expect("a gate that passes on the merged copy lets the apply through");
+        // The apply commits onto a feature branch (the project is on `main`).
+        let git_out = |args: &[&str]| {
+            let out = clear_git_env(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(fx.project.path()),
+            )
+            .output()
+            .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let branch = git_out(&["branch", "--list", "ta/*", "--format=%(refname:short)"]);
+        assert!(!branch.is_empty(), "the apply made no feature branch");
+        assert_eq!(
+            git_out(&["show", &format!("{branch}:README.md")]),
+            "# Modified"
+        );
+        assert!(
+            !fx.project.path().join("made_by_gate").exists(),
+            "the gate wrote into the real project"
+        );
+        let audit = std::fs::read_to_string(&fx.config.audit_log).unwrap_or_default();
+        assert!(!audit.contains("refused"), "{audit}");
+    }
+
+    /// A gate that tries to write outside its copy fails the apply, and nothing the apply
+    /// wrote stays in the tree.
+    #[cfg(unix)]
+    #[test]
+    fn apply_gate_that_writes_outside_its_copy_fails_and_applies_nothing() {
+        let outside = TempDir::new().unwrap();
+        let leak = outside.path().join("leak");
+        let fx = apply_gate_fixture(&format!(
+            "[verify]\ncommands = [\"echo pwned > '{}'\"]\n",
+            leak.display()
+        ));
+        let result = apply_with_gate(&fx);
+        let err = result.expect_err("a gate that is stopped must fail the apply");
+        let text = err.to_string();
+        if text.contains("was refused")
+            && std::env::var("TA_REQUIRE_SANDBOX_CONFORMANCE").as_deref() != Ok("1")
+        {
+            eprintln!("SKIP: no usable OS sandbox on this host: {text}");
+            assert_nothing_applied(fx.project.path());
+            return;
+        }
+        // Seatbelt refuses the write. Linux gives the gate a private view of the path, so
+        // the apply can pass there; the write still never reaches the host.
+        assert!(!leak.exists(), "the gate wrote outside its copy");
+        assert!(text.contains("verification failed"), "{text}");
+        assert_nothing_applied(fx.project.path());
+    }
+
+    /// A refused gate (here: an `allow_hosts` entry that cannot be honoured) applies
+    /// nothing, runs nothing, says what to do, and is audited as `gate://<goal>/apply_verify`.
+    #[cfg(unix)]
+    #[test]
+    fn apply_gate_refusal_applies_nothing_and_is_audited() {
+        let fx = apply_gate_fixture(
+            "[verify]\ncommands = [\"touch gate_ran\"]\nallow_hosts = [\"not a host\"]\n",
+        );
+        let err = apply_with_gate(&fx).expect_err("a refused gate must stop the apply");
+        let text = err.to_string();
+        assert!(text.contains("was refused"), "{text}");
+        assert!(text.contains("allow_hosts"), "{text}");
+        assert!(
+            !fx.project.path().join("gate_ran").exists(),
+            "the gate ran although it was refused"
+        );
+        assert_nothing_applied(fx.project.path());
+        let audit = std::fs::read_to_string(&fx.config.audit_log).unwrap_or_default();
+        assert!(
+            audit.contains(&format!("gate://{}/apply_verify", fx.goal_id)),
+            "{audit}"
+        );
+        assert!(audit.contains("refused"), "{audit}");
     }
 
     /// v0.17.0.12.7: A real conflict on a shared file (memory/notes.md — both
