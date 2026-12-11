@@ -1347,6 +1347,14 @@ pub fn degraded_label(decision: &SandboxDecision) -> Option<String> {
 // ── Environment scrub ──────────────────────────────────────────────────────
 
 /// Variables never passed to a sandboxed agent, even when role config asks.
+///
+/// Names are compared without regard to case: Windows treats `github_token` and
+/// `GITHUB_TOKEN` as the same variable, so a case-sensitive list would let the lowercase
+/// spelling through. The three loader variables are denied by name because each makes a
+/// process load a library of the caller's choosing before its own code runs. The wider
+/// `LD_*` and `DYLD_*` families stay allowed: `LD_LIBRARY_PATH` and `DYLD_LIBRARY_PATH`
+/// are how nix and many toolchains find their libraries, and denying them would break
+/// those users.
 pub fn is_denied_env(key: &str) -> bool {
     const EXACT: &[&str] = &[
         "SSH_AUTH_SOCK",
@@ -1358,12 +1366,16 @@ pub fn is_denied_env(key: &str) -> bool {
         "DOCKER_HOST",
         "KUBECONFIG",
         "TA_PROJECT_ROOT",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
     ];
-    if EXACT.contains(&key) || key.starts_with("AWS_") {
+    let upper = key.to_ascii_uppercase();
+    if EXACT.contains(&upper.as_str()) || upper.starts_with("AWS_") {
         return true;
     }
     // TA_* is the control plane's own channel: only the launch handoff survives.
-    key.starts_with("TA_") && !TA_ALLOWED_ENV.contains(&key)
+    upper.starts_with("TA_") && !TA_ALLOWED_ENV.contains(&key)
 }
 
 /// `TA_*` variables a sandboxed agent legitimately needs.
@@ -2044,6 +2056,33 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[test]
+    fn denied_env_covers_loader_variables_and_every_spelling_of_a_name() {
+        // A variable that makes the process load the caller's library is never passed.
+        for name in ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"] {
+            assert!(is_denied_env(name), "{name} must be denied");
+        }
+        // Windows folds case, so the lowercase spelling is the same variable.
+        for name in [
+            "github_token",
+            "Gh_Token",
+            "aws_profile",
+            "ta_whiteboard_token",
+        ] {
+            assert!(is_denied_env(name), "{name} must be denied in any case");
+        }
+        // Library search paths stay allowed: nix and many toolchains need them.
+        for name in [
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+        ] {
+            assert!(!is_denied_env(name), "{name} must stay allowed");
+        }
+        // The launch handoff is exact-case, as before.
+        assert!(!is_denied_env("TA_GOAL_ID"));
     }
 
     #[test]
