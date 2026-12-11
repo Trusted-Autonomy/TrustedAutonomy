@@ -11706,6 +11706,7 @@ Items 9 to 13 moved to v0.17.12.45 (items 9 to 13 under "From v0.17.12.36", same
 5. [ ] The secret scan blocks at draft build by default and its known bypasses (encodings, file types) have tests.
 6. [ ] The poller's outcome signature is verified before the outcome is trusted.
 7. [ ] An injection corpus per route runs as a test in `escape-kit` tier 1; the ingress map in `docs/security/` is updated with what each route now does.
+8. [ ] The release pipeline's approval answer (the file under `.ta/interactions/answers/`) is accepted only when the daemon wrote it after checking a person, for example with a signature the pipeline verifies; a file anyone can write is not an answer. Needs a design note first, because the human-credential check alone would block the daemon and Studio route that legitimately answers it.
 
 **Exit**: each route in the ingress map has a control and a test that fails without it.
 
