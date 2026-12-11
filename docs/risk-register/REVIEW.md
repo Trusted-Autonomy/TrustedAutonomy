@@ -6,6 +6,8 @@ agent. It has not been confirmed by a maintainer. Nothing in it is evidence that
 unsafe, and it is not a compliance, certification or legal statement. It covers about 13 percent of
 the code (below). A risk missing from it is not a finding of safety.
 
+**Tooling.** The register is plain YAML and can be read and checked without any tool. The commands named below (`rr ...`) belong to RiskRated, a tool that is not public yet, so an outside reader cannot re-run them. Later review passes that are not in this register are held back until the root cause is fixed; each row is published when its fix has landed, with the commit that fixed it.
+
 Written 2026-12-06 from TA `main` at `81194e8`. Dates and commit are the only facts about the
 code state; re-run before relying on a line number.
 

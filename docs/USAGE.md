@@ -6565,6 +6565,8 @@ Project config can only tighten this: the effective posture is the stricter of t
 
 **What the agent can see.** The environment is reduced to an allowlist: `PATH` (without protected directories), locale and terminal settings, model credentials (`ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_*`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`), and what TA sets itself. `SSH_AUTH_SOCK`, `AWS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `DBUS_*`, `DOCKER_HOST`, `KUBECONFIG` and TA's own control variables are always removed, and `ta run` lists the names it withheld. `HOME` and the temp directories point at a fresh per-goal agent home, with a TA-owned Claude settings file instead of your global one. If you sign in to Claude Code through the macOS Keychain, that login is not available inside the box: set `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` in your shell first.
 
+Names are matched without regard to case, because Windows treats `github_token` and `GITHUB_TOKEN` as one variable. `LD_PRELOAD`, `LD_AUDIT` and `DYLD_INSERT_LIBRARIES` are also always removed: each makes a process load a library of the caller's choosing before its own code runs. `LD_LIBRARY_PATH` and `DYLD_LIBRARY_PATH` are not removed, because nix and many toolchains need them to find their libraries.
+
 **When a required capability is missing.** Each launch is compiled to a profile and checked against what the provider really enforces today:
 
 | Posture | Chat and reviewer roles | Worker and plugin roles |
